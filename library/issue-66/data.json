@@ -1,0 +1,22 @@
+{
+  "driveModel": "ASUS DRW-24D5MT 1.00",
+  "mediaId": "CMC MAG M01",
+  "stamperCode": "CPDR47G-CSMWP03-1239 AS114",
+  "brand": "飞利浦",
+  "totalSectors": 2295104,
+  "channelBitLengthNm": 133.3,
+  "innerRadiusMm": 24.157940813749125,
+  "outerRadiusMm": 57.88116480791019,
+  "pitchLinear": 0.00030460622211438967,
+  "pitchQuadratic": -0.0007818119260137927,
+  "pitchCubic": 0.0005466350045713978,
+  "basePitchUm": 0.734308108304397,
+  "rmsResidualDeg": 0.4810518233421927,
+  "measuredSpanMm": [
+    25.27726271656418,
+    56.91702114633209
+  ],
+  "createdAt": "2026-11-24T10:31:28.089Z",
+  "id": "issue-66",
+  "color": ""
+}

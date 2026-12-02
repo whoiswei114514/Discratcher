@@ -1,0 +1,23 @@
+{
+  "driveModel": "HL-DT-ST DVDRAM GUD1N 1.01",
+  "mediaId": "",
+  "stamperCode": "RFD80M-79243 80 W1",
+  "brand": "M&G",
+  "color": "#a4a887",
+  "media": "cd",
+  "totalSectors": 359779,
+  "channelBitLengthNm": 277.66208524226016,
+  "innerRadiusMm": 24.921500098814864,
+  "outerRadiusMm": 57.83462562726745,
+  "pitchLinear": 0.00018325299496098265,
+  "pitchQuadratic": -0.0004481814981668781,
+  "pitchCubic": 0.0002965515351658523,
+  "basePitchUm": 1.4864701426670337,
+  "rmsResidualDeg": 0.20447155766841044,
+  "measuredSpanMm": [
+    25.991684156596072,
+    56.884907721890144
+  ],
+  "createdAt": "2026-12-02T13:40:30.272Z",
+  "id": "issue-83"
+}

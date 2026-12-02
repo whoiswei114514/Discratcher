@@ -1,0 +1,22 @@
+{
+  "driveModel": "Lenovo Ultraslim DVD 7L3M",
+  "mediaId": "",
+  "stamperCode": "VJ300083DE404-S03251003432",
+  "brand": "MAXELL DVD+RW 4.7GB 120MIN 1-4xspeed",
+  "totalSectors": 2295104,
+  "channelBitLengthNm": 133.29999999999998,
+  "innerRadiusMm": 23.941665589452175,
+  "outerRadiusMm": 58.14378979129523,
+  "pitchLinear": -0.0001596257367343423,
+  "pitchQuadratic": 0.0003603732455525713,
+  "pitchCubic": -0.0002213300648959579,
+  "basePitchUm": 0.7451896986021456,
+  "rmsResidualDeg": 0.48565720959386727,
+  "measuredSpanMm": [
+    25.0869746953323,
+    57.169881582833895
+  ],
+  "createdAt": "2026-11-20T16:18:48.858Z",
+  "id": "issue-81",
+  "color": ""
+}

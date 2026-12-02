@@ -1,0 +1,22 @@
+{
+  "driveModel": "ASUS SDRW-08U9M-U A112",
+  "mediaId": "RITEKF1",
+  "stamperCode": "铼德RiDATA DVD-R 商务银系列 (DR5F6O-PW104)",
+  "brand": "铼德",
+  "totalSectors": 2295104,
+  "channelBitLengthNm": 133.3,
+  "innerRadiusMm": 24.063107752214275,
+  "outerRadiusMm": 58.19809863638164,
+  "pitchLinear": 0.000004602390315374062,
+  "pitchQuadratic": -0.000014406208183138728,
+  "pitchCubic": 0.000011952716198131473,
+  "basePitchUm": 0.7453078568062065,
+  "rmsResidualDeg": 0.1635765655171756,
+  "measuredSpanMm": [
+    25.02340993418262,
+    57.713566507993505
+  ],
+  "createdAt": "2026-11-29T06:14:22.683Z",
+  "id": "issue-77",
+  "color": ""
+}

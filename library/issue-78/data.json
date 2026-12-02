@@ -1,0 +1,22 @@
+{
+  "driveModel": "elei EL-R3K HJ10",
+  "mediaId": "MCC 004",
+  "stamperCode": "PR25014-P16",
+  "brand": "百诗嫚",
+  "totalSectors": 2295104,
+  "channelBitLengthNm": 133.3,
+  "innerRadiusMm": 24.098023556192555,
+  "outerRadiusMm": 58.02561127319774,
+  "pitchLinear": 0.0000064166725440175194,
+  "pitchQuadratic": -0.000014959842943259056,
+  "pitchCubic": 0.000008978356370305779,
+  "basePitchUm": 0.739540616080801,
+  "rmsResidualDeg": 0.3275370765392544,
+  "measuredSpanMm": [
+    25.227805985735827,
+    57.05714005952781
+  ],
+  "createdAt": "2026-11-29T09:13:51.730Z",
+  "id": "issue-78",
+  "color": ""
+}

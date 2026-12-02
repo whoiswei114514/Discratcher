@@ -1,0 +1,771 @@
+{
+  "calibrations": [
+    {
+      "number": 83,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"HL-DT-ST DVDRAM GUD1N 1.01\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"RFD80M-79243 80 W1\",\n  \"brand\": \"M&G\",\n  \"color\": \"#a4a887\",\n  \"media\": \"cd\",\n  \"totalSectors\": 359779,\n  \"channelBitLengthNm\": 277.66208524226016,\n  \"innerRadiusMm\": 24.921500098814864,\n  \"outerRadiusMm\": 57.83462562726745,\n  \"pitchLinear\": 0.00018325299496098265,\n  \"pitchQuadratic\": -0.0004481814981668781,\n  \"pitchCubic\": 0.0002965515351658523,\n  \"basePitchUm\": 1.4864701426670337,\n  \"rmsResidualDeg\": 0.20447155766841044,\n  \"measuredSpanMm\": [\n    25.991684156596072,\n    56.884907721890144\n  ],\n  \"createdAt\": \"2026-12-02T13:40:30.272Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "POPCORNBOOM"
+      }
+    },
+    {
+      "number": 81,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"Lenovo Ultraslim DVD 7L3M\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"VJ300083DE404-S03251003432\",\n  \"brand\": \"MAXELL DVD+RW 4.7GB 120MIN 1-4xspeed\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 23.941665589452175,\n  \"outerRadiusMm\": 58.14378979129523,\n  \"pitchLinear\": -0.0001596257367343423,\n  \"pitchQuadratic\": 0.0003603732455525713,\n  \"pitchCubic\": -0.0002213300648959579,\n  \"basePitchUm\": 0.7451896986021456,\n  \"rmsResidualDeg\": 0.48565720959386727,\n  \"measuredSpanMm\": [\n    25.0869746953323,\n    57.169881582833895\n  ],\n  \"createdAt\": \"2026-11-20T16:18:48.858Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n原图刻了更新没了，是SUNFADED　MV的部分图片合成，Sorry<( _ _ )>。\n实图展示：\n<img width=\"1862\" height=\"2216\" alt=\"IMG_20261130_234631\" src=\"https://github.com/user-attachments/assets/f44c75cb-66ca-41ff-b0ff-17f9ea7dad4c\" />\n<img width=\"1914\" height=\"2324\" alt=\"IMG_20261130_234701\" src=\"https://github.com/user-attachments/assets/df7460a5-d235-4b78-a59f-60d600612268\" />\n<img width=\"2324\" height=\"2294\" alt=\"IMG_20261130_234555\" src=\"https://github.com/user-attachments/assets/ad9d7b7b-bb0f-43ed-9bc1-2a449e1416f0\" />",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "Youdongnuohuaiman"
+      }
+    },
+    {
+      "number": 78,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"elei EL-R3K HJ10\",\n  \"mediaId\": \"MCC 004\",\n  \"stamperCode\": \"PR25014-P16\",\n  \"brand\": \"百诗嫚\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.098023556192555,\n  \"outerRadiusMm\": 58.02561127319774,\n  \"pitchLinear\": 0.0000064166725440175194,\n  \"pitchQuadratic\": -0.000014959842943259056,\n  \"pitchCubic\": 0.000008978356370305779,\n  \"basePitchUm\": 0.739540616080801,\n  \"rmsResidualDeg\": 0.3275370765392544,\n  \"measuredSpanMm\": [\n    25.227805985735827,\n    57.05714005952781\n  ],\n  \"createdAt\": \"2026-11-29T09:13:51.730Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n<!-- Failed to upload \"IMG20261129194916.jpg\" -->",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "Pyetty"
+      }
+    },
+    {
+      "number": 77,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"ASUS SDRW-08U9M-U A112\",\n  \"mediaId\": \"RITEKF1\",\n  \"stamperCode\": \"铼德RiDATA DVD-R 商务银系列 (DR5F6O-PW104)\",\n  \"brand\": \"铼德\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.063107752214275,\n  \"outerRadiusMm\": 58.19809863638164,\n  \"pitchLinear\": 0.000004602390315374062,\n  \"pitchQuadratic\": -0.000014406208183138728,\n  \"pitchCubic\": 0.000011952716198131473,\n  \"basePitchUm\": 0.7453078568062065,\n  \"rmsResidualDeg\": 0.1635765655171756,\n  \"measuredSpanMm\": [\n    25.02340993418262,\n    57.713566507993505\n  ],\n  \"createdAt\": \"2026-11-29T06:14:22.683Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n<img width=\"1024\" height=\"2048\" alt=\"1745134201862\" src=\"https://github.com/user-attachments/assets/923a1d4e-ddeb-4d86-b62a-716a98336d12\" />\n<img width=\"2304\" height=\"4096\" alt=\"IMG_20261129_144406\" src=\"https://github.com/user-attachments/assets/8507a976-6a40-43b0-b249-b4e2d024e687\" />\n<img width=\"2304\" height=\"4096\" alt=\"IMG_20261129_144425\" src=\"https://github.com/user-attachments/assets/0aca9653-69a9-469f-a0b8-b2ea5e619ab5\" />\n<img width=\"2304\" height=\"4096\" alt=\"IMG_20261129_144435\" src=\"https://github.com/user-attachments/assets/bebb06c5-b648-4537-b4b6-c30d494097d8\" />",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "yipianzhulin"
+      }
+    },
+    {
+      "number": 75,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"ASUS SDRW-08U7M-U A112\",\n  \"mediaId\": \"RITEKF1\",\n  \"stamperCode\": \"RITEKF1\",\n  \"brand\": \"Verbatim威宝\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.063107371952466,\n  \"outerRadiusMm\": 58.1980942964139,\n  \"pitchLinear\": -0.000002678586655391452,\n  \"pitchQuadratic\": 0.0000057102308301113656,\n  \"pitchCubic\": -0.0000032082635345080905,\n  \"basePitchUm\": 0.7453083098419281,\n  \"rmsResidualDeg\": 0.2551431360779173,\n  \"measuredSpanMm\": [\n    25.203080028342207,\n    57.22493797328078\n  ],\n  \"createdAt\": \"2026-11-27T13:54:56.131Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "47asdasd-a11y"
+      }
+    },
+    {
+      "number": 74,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"HL-DT-ST DVD-RAM GHC0N MA01\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"MCC 03RG20\",\n  \"brand\": \"XUYUDA-旭宇达\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.01242163413003,\n  \"outerRadiusMm\": 58.04597462941369,\n  \"pitchLinear\": 2.2214139635069426e-7,\n  \"pitchQuadratic\": 0.000005744869916524243,\n  \"pitchCubic\": -0.000009038061856145766,\n  \"basePitchUm\": 0.7412616910670499,\n  \"rmsResidualDeg\": 0.1415388226502322,\n  \"measuredSpanMm\": [\n    25.1486303576989,\n    57.07558404556\n  ],\n  \"createdAt\": \"2026-11-27T12:29:48.544Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n光驱标定的还是有误差，参数可以为大家作为参考，直接移步到精细标定",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "Ttspass"
+      }
+    },
+    {
+      "number": 73,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"Slimtype DVD A  DS8ACSH LC21\",\n  \"mediaId\": \"CMC MAG M01\",\n  \"stamperCode\": \"CPDR47G-CSMWP03-5001\",\n  \"brand\": \"\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 23.906602417155504,\n  \"outerRadiusMm\": 57.96076394840382,\n  \"pitchLinear\": -0.00016377750071022492,\n  \"pitchQuadratic\": 0.0008073932758347936,\n  \"pitchCubic\": -0.0008811172805922541,\n  \"basePitchUm\": 0.7400156997541405,\n  \"rmsResidualDeg\": 1.3008814544896263,\n  \"measuredSpanMm\": [\n    25.04572654747612,\n    56.99145443700133\n  ],\n  \"createdAt\": \"2026-11-27T10:16:49.463Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "FGWeiss"
+      }
+    },
+    {
+      "number": 72,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"Optiarc DVD RW AD-7280S 10D1\",\n  \"mediaId\": \"RITEKF1\",\n  \"stamperCode\": \"DR5F6O-PW104\",\n  \"brand\": \"莱德商务可打印_DVD-R\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.06311520992485,\n  \"outerRadiusMm\": 58.19808700857117,\n  \"pitchLinear\": -0.000008537943070260977,\n  \"pitchQuadratic\": 0.0000259294812392724,\n  \"pitchCubic\": -0.00002112274617544424,\n  \"basePitchUm\": 0.7453085737244004,\n  \"rmsResidualDeg\": 0.2928779793269937,\n  \"measuredSpanMm\": [\n    25.20308951887276,\n    57.22493970157047\n  ],\n  \"createdAt\": \"2026-11-27T03:59:12.714Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n<img width=\"1080\" height=\"1080\" alt=\"栗子头\" src=\"https://github.com/user-attachments/assets/c4569763-c8a9-4474-a39b-cf39cc2a56f5\" />\n<img width=\"775\" height=\"961\" alt=\"大蓝象\" src=\"https://github.com/user-attachments/assets/af94205f-848e-4350-9b4b-a43c716ceb82\" />\n<img width=\"314\" height=\"260\" alt=\"Image_1738480364848\" src=\"https://github.com/user-attachments/assets/3eea1478-ca75-4023-bd7d-1072df27b2dc\" />\n<img width=\"756\" height=\"858\" alt=\"棍母半身像\" src=\"https://github.com/user-attachments/assets/5f4a2253-3295-4464-a63f-833ddbd9235c\" />\n\n<img width=\"2304\" height=\"4096\" alt=\"dbb594148b5187d90020a0c4ab189ee2\" src=\"https://github.com/user-attachments/assets/a6b9f7d4-4251-4129-9e37-5749415c0fb0\" />",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "MrZombie233"
+      }
+    },
+    {
+      "number": 71,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"TSSTcorp DVD+-RW SH-216DB D200\",\n  \"mediaId\": \"CMC MAG. AM3\",\n  \"stamperCode\": \"cmdr47g-cfmwm03-0\",\n  \"brand\": \"\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.09596525818174,\n  \"outerRadiusMm\": 57.81442497590467,\n  \"pitchLinear\": 0.000025341426985045743,\n  \"pitchQuadratic\": -0.00005904485251053531,\n  \"pitchCubic\": 0.00003567042464038951,\n  \"basePitchUm\": 0.7330726491818407,\n  \"rmsResidualDeg\": 0.33217171375908894,\n  \"measuredSpanMm\": [\n    25.21617419350836,\n    56.85092431127229\n  ],\n  \"createdAt\": \"2026-11-26T15:11:35.442Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "wysllhc"
+      }
+    },
+    {
+      "number": 70,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"TSSTcorp DVD+-RW TS-U633F D500\",\n  \"mediaId\": \"MCC 03RG20\",\n  \"stamperCode\": \"MCC 03RG20\",\n  \"brand\": \"\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 23.931348062421964,\n  \"outerRadiusMm\": 57.95517872833592,\n  \"pitchLinear\": 0.00007702798610811763,\n  \"pitchQuadratic\": -0.0002466338088190438,\n  \"pitchCubic\": 0.00020717777037500032,\n  \"basePitchUm\": 0.7394906888609217,\n  \"rmsResidualDeg\": 1.1515009390666209,\n  \"measuredSpanMm\": [\n    25.068572913828444,\n    56.98546585229468\n  ],\n  \"createdAt\": \"2026-11-25T11:28:37.878Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "tdkwilight-max"
+      }
+    },
+    {
+      "number": 69,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"ASUS DRW-24D5MT 1.00\",\n  \"mediaId\": \"RITEKF1\",\n  \"stamperCode\": \"DR5F6O-50012\",\n  \"brand\": \"JVC 铼德代工蓝樱 DVD-R\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.015126226021756,\n  \"outerRadiusMm\": 58.088971976582954,\n  \"pitchLinear\": 0.000035086818589514494,\n  \"pitchQuadratic\": -0.00007344367702018108,\n  \"pitchCubic\": 0.00003866326952955519,\n  \"basePitchUm\": 0.742550482821688,\n  \"rmsResidualDeg\": 0.674001463646925,\n  \"measuredSpanMm\": [\n    25.153144327496427,\n    57.11761042759431\n  ],\n  \"createdAt\": \"2026-11-25T15:49:29.145Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "HaoGeOK"
+      }
+    },
+    {
+      "number": 68,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"ATAPI iHAS324   F CL8N\",\n  \"mediaId\": \"RITEKW04\",\n  \"stamperCode\": \"DW47K-00262\",\n  \"brand\": \"\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.04871247628633,\n  \"outerRadiusMm\": 58.07373912065073,\n  \"pitchLinear\": -5.3259375203712E-07,\n  \"pitchQuadratic\": -6.306087836575053E-06,\n  \"pitchCubic\": 7.500648269858513E-06,\n  \"basePitchUm\": 0.7416535626829415,\n  \"rmsResidualDeg\": 0.241426436376863,\n  \"measuredSpanMm\": [\n    25.183878093774965,\n    57.103269820207515\n  ],\n  \"createdAt\": \"2026-11-24T08:25:39.970Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n<img width=\"3000\" height=\"3000\" alt=\"IMG_20261125_181323\" src=\"https://github.com/user-attachments/assets/0088d339-c364-4509-92cd-a1e714333153\" />\n\n<img width=\"3000\" height=\"3000\" alt=\"A30F2C07E76E2CFD1C13CE0E3FF875F4\" src=\"https://github.com/user-attachments/assets/7b3f2bf9-dbb1-4a89-8c3b-de9e1d75e956\" />",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "bcqcdcqc"
+      }
+    },
+    {
+      "number": 67,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"HL-DT-ST DVD-RAM GHC0N MA01\",\n  \"mediaId\": \"MCC 03RG20\",\n  \"stamperCode\": \"111102-S1\",\n  \"brand\": \"宏基\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.012423302791124,\n  \"outerRadiusMm\": 58.045977186245054,\n  \"pitchLinear\": 0.000005093073960381897,\n  \"pitchQuadratic\": -0.000007493275839416672,\n  \"pitchCubic\": 0.0000010929714444840585,\n  \"basePitchUm\": 0.7412612983375675,\n  \"rmsResidualDeg\": 0.19915054666950935,\n  \"measuredSpanMm\": [\n    25.14863078979738,\n    57.075583838376616\n  ],\n  \"createdAt\": \"2026-11-24T12:55:19.616Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "shaoye0508"
+      }
+    },
+    {
+      "number": 66,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"ASUS DRW-24D5MT 1.00\",\n  \"mediaId\": \"CMC MAG M01\",\n  \"stamperCode\": \"CPDR47G-CSMWP03-1239 AS114\",\n  \"brand\": \"飞利浦\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.157940813749125,\n  \"outerRadiusMm\": 57.88116480791019,\n  \"pitchLinear\": 0.00030460622211438967,\n  \"pitchQuadratic\": -0.0007818119260137927,\n  \"pitchCubic\": 0.0005466350045713978,\n  \"basePitchUm\": 0.734308108304397,\n  \"rmsResidualDeg\": 0.4810518233421927,\n  \"measuredSpanMm\": [\n    25.27726271656418,\n    56.91702114633209\n  ],\n  \"createdAt\": \"2026-11-24T10:31:28.089Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "xiaowangtongz"
+      }
+    },
+    {
+      "number": 64,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"ASUS SDRW-08U9M-U TF02\",\n  \"mediaId\": \"CMC MAG M01\",\n  \"stamperCode\": \"CPDR47G-CSMWP03-6849 49CA0108\",\n  \"brand\": \"PHILIPS\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 23.908349145591036,\n  \"outerRadiusMm\": 57.962601956352266,\n  \"pitchLinear\": 0.00012324369755063115,\n  \"pitchQuadratic\": -0.0003322378778488218,\n  \"pitchCubic\": 0.00024283152006660905,\n  \"basePitchUm\": 0.7400089074054002,\n  \"rmsResidualDeg\": 0.43900640849977834,\n  \"measuredSpanMm\": [\n    25.047403524434415,\n    56.992361643944975\n  ],\n  \"createdAt\": \"2026-11-24T05:06:42.039Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "imanewpla"
+      }
+    },
+    {
+      "number": 63,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"ASUS DRW-24D5MT 1.00\",\n  \"mediaId\": \"RITEKF1\",\n  \"stamperCode\": \"DR5F6O-50013\",\n  \"brand\": \"铼德打印一号 DVD-R\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.015261594293133,\n  \"outerRadiusMm\": 58.089042178571255,\n  \"pitchLinear\": -0.00009834676489943284,\n  \"pitchQuadratic\": 0.0002091783492602982,\n  \"pitchCubic\": -0.00013777765578057975,\n  \"basePitchUm\": 0.7425637565222136,\n  \"rmsResidualDeg\": 1.12193082585903,\n  \"measuredSpanMm\": [\n    25.15332045340752,\n    57.1176959482172\n  ],\n  \"createdAt\": \"2026-11-24T04:07:11.992Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "SCrapperGL"
+      }
+    },
+    {
+      "number": 62,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"ASUS DRW-24D5MT 1.00\",\n  \"mediaId\": \"CMC MAG. AM3\",\n  \"stamperCode\": \"CMDR47G-CFMWM05-0083 R315\",\n  \"brand\": \"飞利浦\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.174202508646022,\n  \"outerRadiusMm\": 57.879325497099806,\n  \"pitchLinear\": 0.000032954840370386475,\n  \"pitchQuadratic\": -0.00007691835730439684,\n  \"pitchCubic\": 0.000046785945070888254,\n  \"basePitchUm\": 0.734062779470588,\n  \"rmsResidualDeg\": 0.10953337878049828,\n  \"measuredSpanMm\": [\n    25.29242691636503,\n    56.91561333317979\n  ],\n  \"createdAt\": \"2026-11-23T15:05:12.756Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "xiaowangtongz"
+      }
+    },
+    {
+      "number": 61,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"ASUS SBW-06D2X-U A102\",\n  \"mediaId\": \"CMC MAG M01\",\n  \"stamperCode\": \"CPDR47GCSMW03-1239 393T1317\",\n  \"brand\": \"THINKPLUS\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.157948699522287,\n  \"outerRadiusMm\": 57.88117310185063,\n  \"pitchLinear\": 0.00035335525893373103,\n  \"pitchQuadratic\": -0.0008907428232039419,\n  \"pitchCubic\": 0.0006172980418003264,\n  \"basePitchUm\": 0.7343038828295175,\n  \"rmsResidualDeg\": 0.5890608093287493,\n  \"measuredSpanMm\": [\n    25.277205083510975,\n    56.91705463427841\n  ],\n  \"createdAt\": \"2026-11-23T07:17:37.467Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "Maicon-Lee"
+      }
+    },
+    {
+      "number": 60,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"ASUS SBW-06D2X-U A102\",\n  \"mediaId\": \"CMC MAG M01\",\n  \"stamperCode\": \"CPDR47GCSMW03-1239 393T1317\",\n  \"brand\": \"THINKPLUS\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.157948699522287,\n  \"outerRadiusMm\": 57.88117310185063,\n  \"pitchLinear\": 0.00035335525893373103,\n  \"pitchQuadratic\": -0.0008907428232039419,\n  \"pitchCubic\": 0.0006172980418003264,\n  \"basePitchUm\": 0.7343038828295175,\n  \"rmsResidualDeg\": 0.5890608093287493,\n  \"measuredSpanMm\": [\n    25.277205083510975,\n    56.91705463427841\n  ],\n  \"createdAt\": \"2026-11-23T07:17:37.467Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "Maicon-Lee"
+      }
+    },
+    {
+      "number": 59,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"hp CDDVDW TS-H653T H6D1\",\n  \"mediaId\": \"MCC 03RG20\",\n  \"stamperCode\": \"MCC 03RG20 88AA0806 ZE5788-DVR-J47F4\",\n  \"brand\": \"Verbatim DigitalMovie\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 23.991499497808455,\n  \"outerRadiusMm\": 57.93583663910488,\n  \"pitchLinear\": 0.00006573574177166827,\n  \"pitchQuadratic\": -0.00016400389299679678,\n  \"pitchCubic\": 0.00011140627342838162,\n  \"basePitchUm\": 0.738132882000772,\n  \"rmsResidualDeg\": 0.41397839236844897,\n  \"measuredSpanMm\": [\n    25.123970584386893,\n    56.9676689776697\n  ],\n  \"createdAt\": \"2026-11-22T17:12:58.235Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n<img width=\"1854\" height=\"2622\" alt=\"Image_1795360675054_770\" src=\"https://github.com/user-attachments/assets/edbb3565-2f64-4b49-9e99-50355a1e0690\" />\n\n<img width=\"3072\" height=\"4096\" alt=\"IMG_20261123_013355\" src=\"https://github.com/user-attachments/assets/985322f2-7749-4951-ba98-e3e68e511339\" />",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "Steven868686868"
+      }
+    },
+    {
+      "number": 58,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"optodisc\",\n  \"driveModel\": \"Optiarc DVD RW AD-7280S 1.02\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"OPTODISC-516SP 022 020405\",\n  \"brand\": \"\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 23.9115457776833,\n  \"outerRadiusMm\": 57.903129757636144,\n  \"pitchLinear\": -0.00014128361046293443,\n  \"pitchQuadratic\": 0.0003152526502191104,\n  \"pitchCubic\": -0.0002096734709001004,\n  \"basePitchUm\": 0.7381624338707868,\n  \"rmsResidualDeg\": 0.7864221179841956,\n  \"measuredSpanMm\": [\n    25.04768539570742,\n    56.934459978376154\n  ],\n  \"createdAt\": \"2026-11-22T15:09:11.104Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "liyaonan2022-dot"
+      }
+    },
+    {
+      "number": 57,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"Dell DVD+/-RW DW316 A1C0\",\n  \"mediaId\": \"CMC MAG. AM3\",\n  \"stamperCode\": \"CMDR47G-CFMWM03-0237 M424\",\n  \"brand\": \"\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.17332345955956,\n  \"outerRadiusMm\": 57.878677770946275,\n  \"pitchLinear\": -0.00007629697545295154,\n  \"pitchQuadratic\": 0.0002596393835284471,\n  \"pitchCubic\": -0.0002314247417435124,\n  \"basePitchUm\": 0.734064122172535,\n  \"rmsResidualDeg\": 0.32710062375928184,\n  \"measuredSpanMm\": [\n    25.291580494401103,\n    56.915094020718186\n  ],\n  \"createdAt\": \"2026-11-22T10:26:00.351Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "BlueWhale235"
+      }
+    },
+    {
+      "number": 56,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"hp HLDS DVDRW  GUD1N LD02\",\n  \"mediaId\": \"CMC MAG M01\",\n  \"stamperCode\": \"CPDR47G-CSMWP03-792 1126\",\n  \"brand\": \"TDK\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.105005875553577,\n  \"outerRadiusMm\": 57.842010793626095,\n  \"pitchLinear\": 0.0004991292741916154,\n  \"pitchQuadratic\": -0.001313473573250183,\n  \"pitchCubic\": 0.0009562442906201606,\n  \"basePitchUm\": 0.7337655287960576,\n  \"rmsResidualDeg\": 0.7424554373857665,\n  \"measuredSpanMm\": [\n    25.225896232895984,\n    56.877760709593126\n  ],\n  \"createdAt\": \"2026-11-22T09:30:11.895Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "xtg44"
+      }
+    },
+    {
+      "number": 55,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"DR5F6O-00779\",\n  \"driveModel\": \"VBOX CD-ROM 1.0\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"DR5F6O-00779\",\n  \"brand\": \"Maxell DVD-R\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 24.05943324559948,\n  \"outerRadiusMm\": 57.998477528461784,\n  \"pitchLinear\": 0.0001756917310226802,\n  \"pitchQuadratic\": -0.00044490906247151294,\n  \"pitchCubic\": 0.00030611296463528933,\n  \"basePitchUm\": 0.7391864045613916,\n  \"rmsResidualDeg\": 0.3022438302422523,\n  \"measuredSpanMm\": [\n    25.190425274255016,\n    57.02994075546881\n  ],\n  \"createdAt\": \"2026-11-22T00:05:22.855Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "EliasJRH"
+      }
+    },
+    {
+      "number": 54,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"CMDR47G-CFMWM03-5003 83EA0309\",\n  \"driveModel\": \"TSSTcorp CDDVDW SH-222BB SB01\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"CMDR47G-CFMWM03-5003 83EA0309\",\n  \"brand\": \"铼德\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 23.967781064835325,\n  \"outerRadiusMm\": 57.92606050520141,\n  \"pitchLinear\": 0.00010386990263057516,\n  \"pitchQuadratic\": -0.00027882890602245363,\n  \"pitchCubic\": 0.0002065136908715455,\n  \"basePitchUm\": 0.7381303391896304,\n  \"rmsResidualDeg\": 0.5362174677189502,\n  \"measuredSpanMm\": [\n    25.101315238976625,\n    56.95768087457877\n  ],\n  \"createdAt\": \"2026-11-20T22:37:10.858Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "sakurailye"
+      }
+    },
+    {
+      "number": 52,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"DVD+R 4.7G 120min\",\n  \"driveModel\": \"PLDS DVD-RW DS8A8SH KL31\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"DVD+R 4.7G 120min\",\n  \"brand\": \"旭宇达 羽毛(拼夕夕买的杂牌）\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 24.098018820245056,\n  \"outerRadiusMm\": 58.025584309523246,\n  \"pitchLinear\": -0.00006368530309405697,\n  \"pitchQuadratic\": 0.0001637526246807872,\n  \"pitchCubic\": -0.00011932372773284018,\n  \"basePitchUm\": 0.7395457832802081,\n  \"rmsResidualDeg\": 0.6151782635927395,\n  \"measuredSpanMm\": [\n    25.690904929372003,\n    57.05714190762424\n  ],\n  \"createdAt\": \"2026-11-21T10:31:34.965Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n<img width=\"1254\" height=\"1254\" alt=\"004462b9bc931dc6404a635c1eb7da79\" src=\"https://github.com/user-attachments/assets/fa1198de-d77a-4254-9cd0-2262d73c5ad7\" />\n<img width=\"1254\" height=\"1254\" alt=\"74cb79d8bcb06e9918fa1730b3f7ffaa\" src=\"https://github.com/user-attachments/assets/f3486e12-0c84-411e-a991-52524924962b\" />\n<img width=\"1254\" height=\"1254\" alt=\"0607e4f78e8f79bd56c20337a14ec58e\" src=\"https://github.com/user-attachments/assets/9526b990-74a7-4eb1-8ae0-8bd9ec2b66f4\" />\n\n<img width=\"960\" height=\"1280\" alt=\"e07da26779d621c65b0e1f7d901ebd0a\" src=\"https://github.com/user-attachments/assets/2792c430-a8c6-4b3c-aade-9c6300a89f8d\" />",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "chunhuaqiuyue976"
+      }
+    },
+    {
+      "number": 51,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"CPDR47G-CSMWP03-1239 V601\",\n  \"driveModel\": \"ASUS DRW-24D5MT 2.00\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"CPDR47G-CSMWP03-1239 V601\",\n  \"brand\": \"飞利浦 PHILIPS DVD+R\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 24.157948631288416,\n  \"outerRadiusMm\": 57.88113443498966,\n  \"pitchLinear\": 0.00030847245982787034,\n  \"pitchQuadratic\": -0.000771083896613237,\n  \"pitchCubic\": 0.0005266347365570787,\n  \"basePitchUm\": 0.7343068723612333,\n  \"rmsResidualDeg\": 0.5624288594502723,\n  \"measuredSpanMm\": [\n    25.27728161192484,\n    56.91704215903181\n  ],\n  \"createdAt\": \"2026-11-19T15:46:50.913Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n成品颜色有点淡，拍起来不太好找角度，不过看着还行，光线得足一点，我用手电打的光。\n\n<img width=\"1073\" height=\"1109\" alt=\"20261120_003211\" src=\"https://github.com/user-attachments/assets/b0f6bd54-833f-4ff1-b478-9b8983e92709\" />\n\n<img width=\"852\" height=\"817\" alt=\"屏幕截图 2026-11-20 003038\" src=\"https://github.com/user-attachments/assets/4a973fb3-d2c9-4e77-9654-ac84b035e180\" />\n\n<img width=\"1898\" height=\"1896\" alt=\"20261120_002701\" src=\"https://github.com/user-attachments/assets/d8778630-3235-41b1-b6da-534bb6c8295b\" />",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "CHENYANMUAI"
+      }
+    },
+    {
+      "number": 50,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"VR5F16-01249\",\n  \"driveModel\": \"ThinkPad Ultraslim DVD PL3M\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"VR5F16-01249\",\n  \"brand\": \"铼德\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 24.048192507949288,\n  \"outerRadiusMm\": 58.02650596319,\n  \"pitchLinear\": 0.000049665454336012896,\n  \"pitchQuadratic\": -0.0001333458319296784,\n  \"pitchCubic\": 0.00009820519855189912,\n  \"basePitchUm\": 0.7402014034242672,\n  \"rmsResidualDeg\": 0.1792824107102434,\n  \"measuredSpanMm\": [\n    26.102028234172295,\n    57.057142323087064\n  ],\n  \"createdAt\": \"2026-11-19T04:48:42.538Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n<img width=\"1848\" height=\"4096\" alt=\"IMG_20261119_192302\" src=\"https://github.com/user-attachments/assets/962b75cd-3a97-49cd-81d2-01de14936673\" />",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "CC-1119Appo"
+      }
+    },
+    {
+      "number": 49,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"CPDR47G-CSMWP03-6813 13AA0578\",\n  \"driveModel\": \"HL-DT-ST DVD+-RW GHB0N A1B0\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"CPDR47G-CSMWP03-6813 13AA0578\",\n  \"brand\": \"联想\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 23.90654434079474,\n  \"outerRadiusMm\": 57.96183019142481,\n  \"pitchLinear\": 0.00008509744131960365,\n  \"pitchQuadratic\": -0.00022460130319920335,\n  \"pitchCubic\": 0.00016147894952814516,\n  \"basePitchUm\": 0.7400108712086069,\n  \"rmsResidualDeg\": 0.33327949242007116,\n  \"measuredSpanMm\": [\n    25.04567599761876,\n    56.991601093430326\n  ],\n  \"createdAt\": \"2026-11-19T10:34:07.572Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "Cloudldust"
+      }
+    },
+    {
+      "number": 46,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"HL-DT-ST DVDRAM GUD1N 1.01\",\n  \"mediaId\": \"MKM A02\",\n  \"stamperCode\": \"14AA0412\",\n  \"brand\": \"unis\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 23.980267491074905,\n  \"outerRadiusMm\": 57.99216791861617,\n  \"pitchLinear\": 0.000008279154506836382,\n  \"pitchQuadratic\": 0.000024301274258633765,\n  \"pitchCubic\": -0.000051622413213776247,\n  \"basePitchUm\": 0.7400149905236585,\n  \"rmsResidualDeg\": 0.5787141920742933,\n  \"measuredSpanMm\": [\n    27.36519919849514,\n    57.022520890625835\n  ],\n  \"createdAt\": \"2026-11-18T07:32:53.735Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "POPCORNBOOM"
+      }
+    },
+    {
+      "number": 45,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"LITEON DH-16AFSH PREMM2 NV9X\",\n  \"mediaId\": \"MCC 03RG20\",\n  \"stamperCode\": \"RITEK-F16-01\",\n  \"brand\": \"RITEK\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 23.93135573559526,\n  \"outerRadiusMm\": 57.95507540584851,\n  \"pitchLinear\": -0.000005296214208580659,\n  \"pitchQuadratic\": 0.000013841079344522236,\n  \"pitchCubic\": -0.000009710524793754208,\n  \"basePitchUm\": 0.7394946150848065,\n  \"rmsResidualDeg\": 0.11674723491308324,\n  \"measuredSpanMm\": [\n    25.06858076638505,\n    56.985462024901594\n  ],\n  \"createdAt\": \"2026-11-17T11:26:36.733Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n<img width=\"775\" height=\"774\" alt=\"image\" src=\"https://github.com/user-attachments/assets/59ef08c0-5464-49b0-b2e1-9813d923cc01\" />\n\n<img width=\"960\" height=\"1280\" alt=\"2a9c6f6ecc95eb89b33d82fbc37febc6\" src=\"https://github.com/user-attachments/assets/ee9a810e-0711-4464-a233-88f6fb12fc15\" />",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "timetheonce"
+      }
+    },
+    {
+      "number": 44,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"HL-DT-ST DVDRAM GUD1N 1.01\",\n  \"mediaId\": \"RITEK F16\",\n  \"stamperCode\": \"VR5F16-01294\",\n  \"brand\": \"RiTEK\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.04819171561359,\n  \"outerRadiusMm\": 58.02648539410113,\n  \"pitchLinear\": 0.000029787767002128376,\n  \"pitchQuadratic\": -0.00007586990915090608,\n  \"pitchCubic\": 0.00005228074175583158,\n  \"basePitchUm\": 0.7402026444599528,\n  \"rmsResidualDeg\": 0.12484862997712068,\n  \"measuredSpanMm\": [\n    25.181202798168577,\n    57.0571423824852\n  ],\n  \"createdAt\": \"2026-11-18T04:06:45.808Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "POPCORNBOOM"
+      }
+    },
+    {
+      "number": 36,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"LITEON DH-16AFSH PREMM2 NV9X\",\n  \"mediaId\": \"MCC 03RG20\",\n  \"stamperCode\": \"MCC 03RG20\",\n  \"brand\": \"CopyLife\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 23.93135573559526,\n  \"outerRadiusMm\": 57.95507540584851,\n  \"pitchLinear\": -0.000005296214208580659,\n  \"pitchQuadratic\": 0.000013841079344522236,\n  \"pitchCubic\": -0.000009710524793754208,\n  \"basePitchUm\": 0.7394946150848065,\n  \"rmsResidualDeg\": 0.11674723491308324,\n  \"measuredSpanMm\": [\n    25.06858076638505,\n    56.985462024901594\n  ],\n  \"createdAt\": \"2026-11-17T11:26:36.733Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n<img width=\"1025\" height=\"963\" alt=\"image\" src=\"https://github.com/user-attachments/assets/1f9f8e2d-2af3-4f5e-8c0a-18be42d6202b\" />\n\n<img width=\"1280\" height=\"960\" alt=\"2b6026fb795f151b4026997d932d2742\" src=\"https://github.com/user-attachments/assets/9efc9928-48b0-4c10-9ad4-cf9a52ed0e1f\" />\n\n<img width=\"1707\" height=\"1280\" alt=\"6a14f5ed59a0a77cb47ca0ea220aa6a2\" src=\"https://github.com/user-attachments/assets/377f013b-529c-4ccd-9c51-211975f0eaaa\" />\n\n<img width=\"1707\" height=\"1280\" alt=\"029a959fb0142df1dd6c7a6880fe5eea\" src=\"https://github.com/user-attachments/assets/47e1f66d-229a-4c23-a4b9-e610081c641a\" />",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "timetheonce"
+      }
+    },
+    {
+      "number": 35,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"VR5F16-01294\",\n  \"driveModel\": \"MATSHITA DVD+-RW UJ8D1 D.02\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"VR5F16-01294\",\n  \"brand\": \"thinkplus\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 24.048187646057546,\n  \"outerRadiusMm\": 58.02644722912044,\n  \"pitchLinear\": -0.00003900951888904638,\n  \"pitchQuadratic\": 0.0001139464151220244,\n  \"pitchCubic\": -0.00009018979659465572,\n  \"basePitchUm\": 0.740206880835671,\n  \"rmsResidualDeg\": 0.49118863123057094,\n  \"measuredSpanMm\": [\n    25.18119950341617,\n    57.05714559349832\n  ],\n  \"createdAt\": \"2026-11-16T10:43:52.677Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n<img width=\"1254\" height=\"1254\" alt=\"1test\" src=\"https://github.com/user-attachments/assets/e9e49ea8-9b6a-4891-8390-228c86798f31\" />\n\n<img width=\"1706\" height=\"1279\" alt=\"c0b6f80c92c1396ab106f77ad47f4ea5\" src=\"https://github.com/user-attachments/assets/931227ff-0c95-4b7c-94ac-fa9db923ad81\" />\n\n图片来自[这里](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio/issues/58)，我承诺这是我亲自标定、并已正式刻录验证的真实数据，编号和品牌如实填写。但是实际效果肉眼可见有轻微的扭曲，本人保证上传的数据均为真实的一手原始数据，没有经过任何修改",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "RT76"
+      }
+    },
+    {
+      "number": 32,
+      "body": "### 标定数据\n\n```json\n\"description\": \"用户预设：内半径 24.912 mm、外半径 57.931 mm、359,847 扇区。\",\n      \"sectors\": 359847,\n      \"innerRadiusMm\": 24.911663208191435,\n      \"outerRadiusMm\": 57.93146445404204,\n      \"linearVelocityMmPerSecond\": 1200,\n      \"pitchLinear\": -3.875159713197978E-06,\n      \"pitchQuadratic\": 1.1971108183553854E-05,\n      \"pitchCubic\": -9.629901678429283E-06,\n      \"usableSectors\": 359845\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "liubao779"
+      }
+    },
+    {
+      "number": 31,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"Slimtype eBAU108 6 L PL0M\",\n  \"mediaId\": \"MCC 03RG20\",\n  \"stamperCode\": \"DVD-R 111102-S1\",\n  \"brand\": \"宏碁 Acer\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.3,\n  \"innerRadiusMm\": 24.01242228368759,\n  \"outerRadiusMm\": 58.04598891132249,\n  \"pitchLinear\": -3.315381946899882e-08,\n  \"pitchQuadratic\": 6.633257839139599e-08,\n  \"pitchCubic\": -4.06901586295057e-08,\n  \"basePitchUm\": 0.7412618387400497,\n  \"rmsResidualDeg\": 0.16252677455761913,\n  \"measuredSpanMm\": [\n    25.698,\n    54.318\n  ],\n  \"createdAt\": \"2026-11-15T01:59:45.466Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "icarosmo"
+      }
+    },
+    {
+      "number": 30,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"VR5MDS\",\n  \"driveModel\": \"HL-DT-ST BD-RE BP71N 1.03\",\n  \"mediaId\": \"MILLENIA 001\",\n  \"stamperCode\": \"VR5MDS-00003-19\",\n  \"brand\": \"TRAXDATA\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 23.920089842502584,\n  \"outerRadiusMm\": 57.87084287436892,\n  \"pitchLinear\": -0.000060591327607598245,\n  \"pitchQuadratic\": 0.00018214570786839816,\n  \"pitchCubic\": -0.00014777163369302003,\n  \"basePitchUm\": 0.737053178190677,\n  \"rmsResidualDeg\": 0.28410431980812734,\n  \"measuredSpanMm\": [\n    25.05415306314238,\n    56.90309847522251\n  ],\n  \"createdAt\": \"2026-11-15T02:54:10.066Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "4sh0u0"
+      }
+    },
+    {
+      "number": 29,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"dr5f6o-pw\",\n  \"driveModel\": \"MATSHITA DVD-RAM SW810 8.05\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"dr5f6o-pw\",\n  \"brand\": \"RIDATA\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 24.063109089576457,\n  \"outerRadiusMm\": 58.1981016547975,\n  \"pitchLinear\": 0.0000017436570044428208,\n  \"pitchQuadratic\": -0.000008463857597729454,\n  \"pitchCubic\": 0.000009195641910226954,\n  \"basePitchUm\": 0.745308004673948,\n  \"rmsResidualDeg\": 0.1874788652850184,\n  \"measuredSpanMm\": [\n    25.203080894460435,\n    57.22494074080563\n  ],\n  \"createdAt\": \"2026-11-12T12:41:00.217Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "Xjrxjr"
+      }
+    },
+    {
+      "number": 28,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"0PT0DISC-516S 010 010220\",\n  \"driveModel\": \"HL-DT-ST BD-RE BP71N 1.03\",\n  \"mediaId\": \"OPTODISCR016\",\n  \"stamperCode\": \"OPTODISC-516S 010 010220\",\n  \"brand\": \"\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 23.91137657984739,\n  \"outerRadiusMm\": 57.903066908712994,\n  \"pitchLinear\": -0.000014995460034703554,\n  \"pitchQuadratic\": 0.00004182629305106481,\n  \"pitchCubic\": -0.000032017233838483484,\n  \"basePitchUm\": 0.7381498801668483,\n  \"rmsResidualDeg\": 0.21513875608992025,\n  \"measuredSpanMm\": [\n    25.047486758684386,\n    56.934358486374066\n  ],\n  \"createdAt\": \"2026-11-14T16:42:10.474Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "4sh0u0"
+      }
+    },
+    {
+      "number": 27,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"CPDR47G\",\n  \"driveModel\": \"hp CDDVDW SH-216DB HH10\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"CPDR47G-CSMWP03-6813\",\n  \"brand\": \"HP\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 23.906545015552613,\n  \"outerRadiusMm\": 57.96181496454207,\n  \"pitchLinear\": 0.00009547729086906586,\n  \"pitchQuadratic\": -0.0002425382339295303,\n  \"pitchCubic\": 0.00016744186588389426,\n  \"basePitchUm\": 0.740009987266642,\n  \"rmsResidualDeg\": 0.4203022987384778,\n  \"measuredSpanMm\": [\n    25.045673884698235,\n    56.99159825940579\n  ],\n  \"createdAt\": \"2026-11-14T15:37:12.869Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "cleveraingames"
+      }
+    },
+    {
+      "number": 26,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"DR5F6O-PW104\",\n  \"driveModel\": \"MATSHITA DVD-RAM SW810 8.05\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"DR5F6O-PW104\",\n  \"brand\": \"RIDATA\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 24.063109089576457,\n  \"outerRadiusMm\": 58.1981016547975,\n  \"pitchLinear\": 0.0000017436570044428208,\n  \"pitchQuadratic\": -0.000008463857597729454,\n  \"pitchCubic\": 0.000009195641910226954,\n  \"basePitchUm\": 0.745308004673948,\n  \"rmsResidualDeg\": 0.1874788652850184,\n  \"measuredSpanMm\": [\n    25.203080894460435,\n    57.22494074080563\n  ],\n  \"createdAt\": \"2026-11-12T12:41:00.217Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        }
+      ],
+      "user": {
+        "login": "Xjrxjr"
+      }
+    },
+    {
+      "number": 25,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"CPDR47G-CSMWP03-6849 49CA0304\",\n  \"driveModel\": \"TEAC DV-W28SS-B 1.2A\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"CPDR47G-CSMWP03-6849 49CA0304\",\n  \"brand\": \"紫光\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 23.908357219773592,\n  \"outerRadiusMm\": 57.96247238135107,\n  \"pitchLinear\": -0.00003269809306251855,\n  \"pitchQuadratic\": 0.0001248068898702313,\n  \"pitchCubic\": -0.00011733891328777572,\n  \"basePitchUm\": 0.740017592969726,\n  \"rmsResidualDeg\": 0.9570925675138864,\n  \"measuredSpanMm\": [\n    25.04741370769064,\n    56.992358205500075\n  ],\n  \"createdAt\": \"2026-11-14T10:16:03.184Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "yangtuohehe"
+      }
+    },
+    {
+      "number": 24,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"DR5F6O-PW104\",\n  \"driveModel\": \"PIONEER DVD-RW  DVR-221L 1.01\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"DR5F6O-PW104\",\n  \"brand\": \"JVC铼德蓝樱DVD-R\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 24.06310378932008,\n  \"outerRadiusMm\": 58.1980479734864,\n  \"pitchLinear\": -0.000017868999859837343,\n  \"pitchQuadratic\": 0.000068920597669368,\n  \"pitchCubic\": -0.00006471707049318697,\n  \"basePitchUm\": 0.7453087205256963,\n  \"rmsResidualDeg\": 0.6145475872539251,\n  \"measuredSpanMm\": [\n    25.203074223727583,\n    57.22494071035564\n  ],\n  \"createdAt\": \"2026-11-14T05:45:46.150Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "ajun123456"
+      }
+    },
+    {
+      "number": 23,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"Moserbaer-516S 003 030202\",\n  \"driveModel\": \"TSSTcorp CDDVDW TS-H653J LJ01\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"Moserbaer-516S 003 030202\",\n  \"brand\": \"\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 23.911434309595677,\n  \"outerRadiusMm\": 57.90310809918288,\n  \"pitchLinear\": -0.000028056164611009577,\n  \"pitchQuadratic\": 0.00006890697442723886,\n  \"pitchCubic\": -0.0000460351433478184,\n  \"basePitchUm\": 0.7381510857419498,\n  \"rmsResidualDeg\": 0.07927990639940068,\n  \"measuredSpanMm\": [\n    25.04754058635481,\n    56.93439525085607\n  ],\n  \"createdAt\": \"2026-11-13T15:12:59.043Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "muskf"
+      }
+    },
+    {
+      "number": 22,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"CPDR47G-CSMWP03-1239\",\n  \"driveModel\": \"TSSTcorp DVD+-RW TS-L633C DW50\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"CPDR47G-CSMWP03-1239 39M00005\",\n  \"brand\": \"联想thinkplus\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 24.157953515295947,\n  \"outerRadiusMm\": 57.88114311167101,\n  \"pitchLinear\": 0.0003050921130870978,\n  \"pitchQuadratic\": -0.0007664179499570739,\n  \"pitchCubic\": 0.0005278098700814983,\n  \"basePitchUm\": 0.7343068417547537,\n  \"rmsResidualDeg\": 0.5784877064259176,\n  \"measuredSpanMm\": [\n    25.27724916425819,\n    56.91703791105777\n  ],\n  \"createdAt\": \"2026-11-13T16:17:05.800Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n<img width=\"1842\" height=\"1064\" alt=\"mmexport1794586697171\" src=\"https://github.com/user-attachments/assets/b3e63673-a2a2-4a02-8de0-ca031b593285\" />\n\n<img width=\"3072\" height=\"4096\" alt=\"image\" src=\"https://github.com/user-attachments/assets/cf269ebb-773e-4788-bbf1-ff8a78674de8\" />",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "27704534"
+      }
+    },
+    {
+      "number": 21,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"Lenovo DVD+R 4.7GB/1-16X\",\n  \"driveModel\": \"PLDS DVD-RW DS8A9SH EL3A\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"Lenovo DVD+R 4.7GB/1-16X\",\n  \"brand\": \"Lenovo\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 24.04819472749099,\n  \"outerRadiusMm\": 58.02646679408733,\n  \"pitchLinear\": 0.000022411601449243422,\n  \"pitchQuadratic\": -0.00004792330504974494,\n  \"pitchCubic\": 0.000026699808014980235,\n  \"basePitchUm\": 0.7402027266336539,\n  \"rmsResidualDeg\": 0.3491683519821975,\n  \"measuredSpanMm\": [\n    25.181194284685564,\n    57.05713974930649\n  ],\n  \"createdAt\": \"2026-11-13T15:19:02.451Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "HHEENNGG"
+      }
+    },
+    {
+      "number": 19,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"CPDR47G-CSMWP03-1239 393T1411\",\n  \"driveModel\": \"HL-DT-ST DVD+-RW GU90N A1C2\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"CPDR47G-CSMWP03-1239 393T1411\",\n  \"brand\": \"Lenovo\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 24.157939411755784,\n  \"outerRadiusMm\": 57.881151984935094,\n  \"pitchLinear\": 0.0003000404508349229,\n  \"pitchQuadratic\": -0.0007681186968671006,\n  \"pitchCubic\": 0.0005339904534137256,\n  \"basePitchUm\": 0.7343084914939711,\n  \"rmsResidualDeg\": 0.4828080565646598,\n  \"measuredSpanMm\": [\n    25.277255732593886,\n    56.91702026700137\n  ],\n  \"createdAt\": \"2026-11-13T06:36:15.878Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "hocat"
+      }
+    },
+    {
+      "number": 18,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"CMDR47G-CFMWM03-6865\",\n  \"driveModel\": \"Min Yi U YZWY_TECH 10D1\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"CMDR47G-CFMWM03-6865\",\n  \"brand\": \"中环\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 23.966301688067,\n  \"outerRadiusMm\": 57.92540372242239,\n  \"pitchLinear\": 0.00007551189205438262,\n  \"pitchQuadratic\": -0.00018779790014208873,\n  \"pitchCubic\": 0.000127202385307051,\n  \"basePitchUm\": 0.7381321131980242,\n  \"rmsResidualDeg\": 0.3747189272440288,\n  \"measuredSpanMm\": [\n    25.099904316049074,\n    56.95706465485288\n  ],\n  \"createdAt\": \"2026-11-12T19:44:40.952Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "lockonkosking"
+      }
+    },
+    {
+      "number": 17,
+      "body": "### 标定数据\n\n```json\n{\n  \"driveModel\": \"HL-DT-ST DVDRAM GUD1N 1.01\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"RFD80M-79243\",\n  \"brand\": \"M&G\",\n  \"media\": \"cd\",\n  \"totalSectors\": 359779,\n  \"channelBitLengthNm\": 277.66208524226016,\n  \"innerRadiusMm\": 24.92149398095895,\n  \"outerRadiusMm\": 57.83465001298511,\n  \"pitchLinear\": 0.0002298197427726937,\n  \"pitchQuadratic\": -0.0005704052656581839,\n  \"pitchCubic\": 0.0003850462370725724,\n  \"basePitchUm\": 1.4864645201040068,\n  \"rmsResidualDeg\": 0.17653814435290946,\n  \"measuredSpanMm\": [\n    25.99167931907393,\n    56.88490935302352\n  ],\n  \"createdAt\": \"2026-11-12T15:52:35.039Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "POPCORNBOOM"
+      }
+    },
+    {
+      "number": 16,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"CPDR47G-CSMWP03-6813\",\n  \"driveModel\": \"ASUS SDRW-08V1M-U B101\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"CPDR47G-CSMWP03-6813\",\n  \"brand\": \"联想\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 23.906536429895795,\n  \"outerRadiusMm\": 57.96179970670045,\n  \"pitchLinear\": 0.00007985161046357981,\n  \"pitchQuadratic\": -0.00018881083573998045,\n  \"pitchCubic\": 0.00012103055599928212,\n  \"basePitchUm\": 0.7400109298037167,\n  \"rmsResidualDeg\": 1.5183417418123195,\n  \"measuredSpanMm\": [\n    25.045685171081583,\n    56.99161725034426\n  ],\n  \"createdAt\": \"2026-11-12T12:22:38.062Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "Lokitla"
+      }
+    },
+    {
+      "number": 14,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"PR25014-P16\",\n  \"driveModel\": \"HL-DT-ST DVD+-RW GU90N A1C1\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"PR25014-P16\",\n  \"brand\": \"KDA DVD+R\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 24.09801994833235,\n  \"outerRadiusMm\": 58.02558946325617,\n  \"pitchLinear\": -0.00001737426839359413,\n  \"pitchQuadratic\": 0.000046547496564699183,\n  \"pitchCubic\": -0.00003758647338041844,\n  \"basePitchUm\": 0.7395424478285675,\n  \"rmsResidualDeg\": 0.8183965055012965,\n  \"measuredSpanMm\": [\n    25.227819494389013,\n    57.05712605132837\n  ],\n  \"createdAt\": \"2026-11-11T13:55:01.886Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "Rehtt"
+      }
+    },
+    {
+      "number": 13,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"CPDR47G-CSMWP03-6849 49B00013\",\n  \"driveModel\": \"ThinkPad Ultraslim DVD YL31\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"CPDR47G-CSMWP03-6849 49B00013\",\n  \"brand\": \"PHILIPS DVD+R\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 23.908352032236813,\n  \"outerRadiusMm\": 57.9625205892318,\n  \"pitchLinear\": 0.00008632176321992399,\n  \"pitchQuadratic\": -0.0001993048184134585,\n  \"pitchCubic\": 0.00012109470999175413,\n  \"basePitchUm\": 0.7400104546632809,\n  \"rmsResidualDeg\": 0.6909169178068605,\n  \"measuredSpanMm\": [\n    25.04740408700984,\n    56.99236049090128\n  ],\n  \"createdAt\": \"2026-11-10T15:43:49.572Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "XxdMkbMark"
+      }
+    },
+    {
+      "number": 12,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"CPDR47G-CSMWP03-1239 393T1501\",\n  \"driveModel\": \"hp PLDS DVDRW  DU8AESH 6HS3\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"CPDR47G-CSMWP03-1239 393T1501\",\n  \"brand\": \"联想（thinkplus新包装）\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 24.157931967308837,\n  \"outerRadiusMm\": 57.881242819138286,\n  \"pitchLinear\": 0.0003438648658712075,\n  \"pitchQuadratic\": -0.000928954104999266,\n  \"pitchCubic\": 0.0006796393173190543,\n  \"basePitchUm\": 0.7343072096333488,\n  \"rmsResidualDeg\": 0.7985740703708044,\n  \"measuredSpanMm\": [\n    25.277262438470466,\n    56.917036556376075\n  ],\n  \"createdAt\": \"2026-11-11T01:57:25.108Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "knfic"
+      }
+    },
+    {
+      "number": 10,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"CMDR47G-CFMWM03-5001 651BH603\",\n  \"driveModel\": \"TSSTcorp CDDVDW SH-224DB CM00\",\n  \"mediaId\": \"\",\n  \"stamperCode\": \"CMDR47G-CFMWM03-5001 651BH603\",\n  \"brand\": \"Verbatim 63513\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 23.96629412145213,\n  \"outerRadiusMm\": 57.925408584522614,\n  \"pitchLinear\": 0.00008924890108923869,\n  \"pitchQuadratic\": -0.00022757187008871484,\n  \"pitchCubic\": 0.0001580206196867007,\n  \"basePitchUm\": 0.7381313015874468,\n  \"rmsResidualDeg\": 0.22594398874762953,\n  \"measuredSpanMm\": [\n    25.09989625505901,\n    56.95705215275993\n  ],\n  \"createdAt\": \"2026-11-09T09:21:51.787Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "daititii"
+      }
+    },
+    {
+      "number": 3,
+      "body": "### 标定数据\n\n```json\n{\n  \"name\": \"CMDR47G-CFMWM03-0237 L110\",\n  \"driveModel\": \"HL-DT-ST DVDRAM GUD1N 1.01\",\n  \"mediaId\": \"CMC MAG. AM3\",\n  \"stamperCode\": \"CMDR47G-CFMWM03-0237 L110\",\n  \"brand\": \"Iron Disc\",\n  \"totalSectors\": 2295104,\n  \"channelBitLengthNm\": 133.29999999999998,\n  \"innerRadiusMm\": 24.173323096131647,\n  \"outerRadiusMm\": 57.87867834233574,\n  \"pitchLinear\": -0.00007613386510913493,\n  \"pitchQuadratic\": 0.00025950925912743934,\n  \"pitchCubic\": -0.00023145766537902728,\n  \"basePitchUm\": 0.7340641222388145,\n  \"rmsResidualDeg\": 0.3145190700102741,\n  \"measuredSpanMm\": [\n    25.29157990483523,\n    56.91509689455397\n  ],\n  \"createdAt\": \"2026-11-07T11:56:00.937Z\"\n}\n```\n\n### 原图和效果图（选填）\n\n<img width=\"1351\" height=\"849\" alt=\"Image\" src=\"https://github.com/user-attachments/assets/f9d155a9-f781-458d-b1bd-c9d6c05f8a02\" />\n\n#### Mac\n<img width=\"3054\" height=\"3054\" alt=\"Image\" src=\"https://github.com/user-attachments/assets/699a6679-3f17-4c38-b335-296e125a3a6d\" />\n\n#### Windows\n<img width=\"2970\" height=\"2970\" alt=\"Image\" src=\"https://github.com/user-attachments/assets/ec2c6b0f-3a83-4bf2-9ba8-cd4e37c9e6ad\" />",
+      "labels": [
+        {
+          "name": "calibration"
+        },
+        {
+          "name": "verified"
+        }
+      ],
+      "user": {
+        "login": "POPCORNBOOM"
+      }
+    }
+  ],
+  "ratings": [
+    {
+      "number": 79,
+      "body": "### 评分数据\n\n```json\n{\"target\":\"35\",\"score\":5}\n```\n\n### 效果与说明（选填）\n\n_No response_",
+      "labels": [
+        {
+          "name": "rating"
+        }
+      ],
+      "user": {
+        "login": "zYANG7577"
+      }
+    },
+    {
+      "number": 76,
+      "body": "### 评分数据\n\n```json\n{\"target\":\"31\",\"score\":5}\n```\n\n### 效果与说明（选填）\n\n<img width=\"3072\" height=\"3072\" alt=\"1795884265102\" src=\"https://github.com/user-attachments/assets/34d4a0ba-4d76-4b68-9590-1fb69d1b1843\" />\n<img width=\"3072\" height=\"3072\" alt=\"1795884265186\" src=\"https://github.com/user-attachments/assets/8b536a3f-2214-4720-80b0-9a3a33d8c94b\" />\n<img width=\"3072\" height=\"3072\" alt=\"1795884265233\" src=\"https://github.com/user-attachments/assets/102b52c6-c78d-4366-bc5a-0ffc19081e1e\" />\n<img width=\"3072\" height=\"3072\" alt=\"1795884265271\" src=\"https://github.com/user-attachments/assets/e674911e-2324-4124-8f1b-e908142347c3\" />\n<img width=\"3072\" height=\"3072\" alt=\"1795884265315\" src=\"https://github.com/user-attachments/assets/514f3e32-d9c0-427a-9edc-e9d77308807d\" />\n<img width=\"3072\" height=\"3072\" alt=\"1795884265356\" src=\"https://github.com/user-attachments/assets/d0646023-66d3-4d29-8e4c-cac38543e8f2\" />\n<img width=\"3072\" height=\"3072\" alt=\"1795884265397\" src=\"https://github.com/user-attachments/assets/b1cdcfec-e171-4fe9-8d62-e144a0b6f6c3\" />",
+      "labels": [
+        {
+          "name": "rating"
+        }
+      ],
+      "user": {
+        "login": "infini2020"
+      }
+    }
+  ]
+}
