@@ -77,8 +77,8 @@ pub const DEFAULT_SEQUENCE_SUPPRESSION: f64 = 0.25;
 const DEAD_ZONE_REACH_LO: f64 = 0.02;
 const DEAD_ZONE_REACH_HI: f64 = 0.08;
 /// Nominal tangential diffraction parameter |g_t| range over which dead-zone cells feather to background.
-const DEAD_ZONE_GT_LO: f64 = 0.04;
-const DEAD_ZONE_GT_HI: f64 = 0.085;
+const DEAD_ZONE_GT_LO: f64 = 0.022;
+const DEAD_ZONE_GT_HI: f64 = 0.055;
 /// Cross-pitch spread (+-deg) and weight to reject cells whose hue shifts rapidly with head pitch.
 const ROBUST_PITCH_DEG: f64 = 0.5;
 const ROBUST_PITCH_WEIGHT: f64 = 0.25;
@@ -4340,7 +4340,7 @@ mod tests {
         let shared = design::shared_codebook(0.1333);
         let (cb, resp) = (&shared.0, &shared.1);
         let opts = Options { grid: 96, ..Default::default() };
-        let lamp = [0.0, 170.0, 350.0];
+        let lamp = [170.0, 0.0, 350.0];
         let seq = model3d::SceneSequence {
             id: "seq-joint".into(),
             name: "Joint".into(),
