@@ -983,16 +983,15 @@
                 </span>
               </div>
               <div class="bridge-actions">
-                <UiButton variant="soft" size="sm" :icon="mdiPlay" :disabled="bridgeBusy || !bridgeBlender?.blenderDetected" @click="launchBlenderApp">
+                <UiButton variant="soft" :icon="mdiPlay" :disabled="bridgeBusy || !bridgeBlender?.blenderDetected" @click="launchBlenderApp">
                   {{ t('holo.bridgeBlenderLaunch') }}
                 </UiButton>
-                <UiButton variant="soft" size="sm" :icon="mdiCubeOutline" :disabled="loadingMesh || !!s.job" @click="importBlendFromPicker">
+                <UiButton variant="soft" :icon="mdiCubeOutline" :disabled="loadingMesh || !!s.job" @click="importBlendFromPicker">
                   {{ t('holo.bridgeBlenderImport') }}
                 </UiButton>
                 <UiButton
                   v-if="bridgeBlender?.blenderDetected && !bridgeBlender?.addonInstalled"
                   variant="solid"
-                  size="sm"
                   :icon="mdiPuzzleOutline"
                   :disabled="bridgeBusy"
                   @click="installBlenderFromPanel"
@@ -1023,16 +1022,15 @@
                 </span>
               </div>
               <div class="bridge-actions">
-                <UiButton variant="soft" size="sm" :icon="mdiPlay" :disabled="bridgeBusy || !bridgeKoikatsu?.studioExe" @click="launchKoikatsuApp('studio')">
+                <UiButton variant="soft" :icon="mdiPlay" :disabled="bridgeBusy || !bridgeKoikatsu?.studioExe" @click="launchKoikatsuApp('studio')">
                   {{ t('settings.koikatsuLaunchStudio') }}
                 </UiButton>
-                <UiButton variant="soft" size="sm" :icon="mdiPlay" :disabled="bridgeBusy || !bridgeKoikatsu?.gameExe" @click="launchKoikatsuApp('game')">
+                <UiButton variant="soft" :icon="mdiPlay" :disabled="bridgeBusy || !bridgeKoikatsu?.gameExe" @click="launchKoikatsuApp('game')">
                   {{ t('settings.koikatsuLaunchGame') }}
                 </UiButton>
                 <UiButton
                   v-if="bridgeKoikatsu?.gameDetected && bridgeKoikatsu?.bepinexInstalled && !bridgeKoikatsu?.pluginInstalled"
                   variant="solid"
-                  size="sm"
                   :icon="mdiPuzzleOutline"
                   :disabled="bridgeBusy"
                   @click="installKoikatsuFromPanel"
