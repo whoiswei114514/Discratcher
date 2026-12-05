@@ -7,9 +7,9 @@
 
 <script setup lang="ts">
 // The solved disc as it would be seen (holo/simulatedDisc), turned and tilted by hand.
-import { Camera, PerspectiveCamera, Scene, WebGLRenderer } from 'three'
+import { Camera, PerspectiveCamera, Quaternion, Scene, Vector3, WebGLRenderer } from 'three'
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { DEFAULT_TRANSFORM_TILT_DEG, transformTiltDeg, type Vec3 } from '../holo/constants'
+import { DEFAULT_TRANSFORM_TILT_DEG, lampTiltAxisScene, transformTiltDeg, type Vec3 } from '../holo/constants'
 import type { HoloMode } from '../holo/scene'
 import { createSimulatedDisc, type SimulatedDisc } from '../holo/simulatedDisc'
 import { t } from '../i18n'
@@ -22,10 +22,12 @@ const props = withDefaults(defineProps<{
   outerRadiusMm: number
   lampMm: Vec3
   distanceMm: number
+  eyeOffsetMm?: [number, number]
   mode?: HoloMode
   /** How far the disc tilts either way in transform mode, degrees. */
   tiltDeg?: number
 }>(), {
+  eyeOffsetMm: () => [0, 0],
   mode: 'real',
   tiltDeg: DEFAULT_TRANSFORM_TILT_DEG,
 })
@@ -101,8 +103,12 @@ function tick(now: number) {
   }
   if (!dirty || !renderer || !scene || !camera || !disc?.ready() || !props.weights) return
   dirty = false
-  disc.group.rotation.set(0, (tilt * Math.PI) / 180, (shownTurn * Math.PI) / 180, 'YXZ')
-  disc.aim([0, 0, props.distanceMm], props.lampMm)
+  const [ax, ay, az] = lampTiltAxisScene(props.lampMm)
+  const qTilt = new Quaternion().setFromAxisAngle(new Vector3(ax, ay, az), (tilt * Math.PI) / 180)
+  const qTurn = new Quaternion().setFromAxisAngle(new Vector3(0, 0, 1), (shownTurn * Math.PI) / 180)
+  disc.group.quaternion.copy(qTilt).multiply(qTurn)
+  const [ox, oy] = props.eyeOffsetMm ?? [0, 0]
+  disc.aim([ox, oy, props.distanceMm], props.lampMm)
   renderer.render(scene, camera as Camera)
 }
 
@@ -135,9 +141,12 @@ function down(e: PointerEvent) {
   lastDeg = about(e).deg
   host.value?.setPointerCapture(e.pointerId)
 }
-/** Sway with the pointer: in transform mode across the animation's tilt, t from 0 to 1. */
-function sway(x: number) {
-  const at = Math.max(-1, Math.min(1, x))
+/** Sway with the pointer projected along the lamp axis: in transform mode across t from 0 to 1. */
+function sway(px: number, py: number) {
+  const [lx, ly] = props.lampMm
+  const lr = Math.hypot(lx, ly)
+  const [ux, uy] = lr < 1e-6 ? [1, 0] : [lx / lr, ly / lr]
+  const at = Math.max(-1, Math.min(1, px * ux + -py * uy))
   if (props.mode === 'transform') {
     previewT.value = Math.round(((at + 1) / 2) * 1000) / 1000
     dirty = true
@@ -148,7 +157,7 @@ function sway(x: number) {
 function move(e: PointerEvent) {
   const at = about(e)
   if (!dragging.value) {
-    sway(at.x)
+    sway(at.x, at.y)
     return
   }
   // The disc follows the hand round its centre, where a direction means nothing close in.
@@ -158,7 +167,8 @@ function move(e: PointerEvent) {
 }
 function up(e: PointerEvent) {
   dragging.value = false
-  sway(about(e).x)
+  const at = about(e)
+  sway(at.x, at.y)
 }
 function leave() {
   if (props.mode !== 'transform' && !dragging.value) wantTilt = 0
@@ -208,7 +218,7 @@ watch(previewT, () => {
 watch(() => props.weights, loadWeights)
 watch(() => props.tables, loadTables)
 watch(() => [props.innerRadiusMm, props.outerRadiusMm], buildDisc)
-watch(() => [props.lampMm, props.distanceMm], resize, { deep: true })
+watch(() => [props.lampMm, props.distanceMm, props.eyeOffsetMm], resize, { deep: true })
 onBeforeUnmount(() => {
   cancelAnimationFrame(raf)
   observer?.disconnect()

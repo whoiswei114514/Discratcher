@@ -581,6 +581,12 @@
                   :options="sequenceMultiplexOptions"
                   @update:model-value="setSelectedSequenceMultiplex($event as SequenceMultiplex)"
                 />
+                <p
+                  v-if="selectedSequence.colour && selectedSequence.frames.length > 3 && (selectedSequence.multiplex ?? 'angle') === 'angle'"
+                  class="small muted"
+                >
+                  {{ t('holo.seqColourFrameBudget') }}
+                </p>
               </div>
               <UiSlider
                 v-if="(selectedSequence.multiplex ?? 'angle') !== 'sectors'"
@@ -607,7 +613,6 @@
                 @update:model-value="setSelectedSequenceStripWidth"
               />
               <UiSlider
-                v-if="selectedSequence.multiplex === 'radialStrips' || selectedSequence.multiplex === 'hogelGrid' || selectedSequence.multiplex === 'sectors'"
                 :model-value="selectedSequence.suppression ?? DEFAULT_SEQUENCE_SUPPRESSION"
                 :label="t('holo.seqSuppression')"
                 :min="0"
@@ -928,6 +933,7 @@
               @update:model-value="setDistance"
             />
             <UiSwitch v-model="showEye">{{ t('holo.showEye') }}</UiSwitch>
+            <UiSwitch :model-value="opts.fiducial" @update:model-value="setFiducial">{{ t('holo.fiducial') }}</UiSwitch>
           </UiSection>
 
           <!-- External bridges: Blender and Koikatsu Sunshine live sync & quick actions. -->
@@ -1230,6 +1236,7 @@
           :show-light="openGroup === 'lighting' || selectedId === LAMP_ID"
           :show-eye="showEye"
           :distance-mm="opts.distanceMm"
+          :eye-offset-mm="opts.eyeOffsetMm"
           :preview-t="previewT"
           :images="drawnPictures"
           :sequences="drawnSequences"
@@ -1282,7 +1289,7 @@
       <!-- Preview: drag round the disc to turn it, move across it to tilt it -->
       <Transition name="stage">
       <div v-show="shownTab === 'preview'" class="stage-body">
-        <HoloPreview v-if="previewVisited" v-model:turn="lookTurn" v-model:preview-t="previewT" :mode="previewMode.mode" :active="tab === 'preview' && hasPreviewSource" :weights="weights" :tables="tables" :inner-radius-mm="radii.inner" :outer-radius-mm="radii.outer" :lamp-mm="opts.lampMm" :distance-mm="opts.distanceMm" :tilt-deg="previewMode.tiltDeg" />
+        <HoloPreview v-if="previewVisited" v-model:turn="lookTurn" v-model:preview-t="previewT" :mode="previewMode.mode" :active="tab === 'preview' && hasPreviewSource" :weights="weights" :tables="tables" :inner-radius-mm="radii.inner" :outer-radius-mm="radii.outer" :lamp-mm="opts.lampMm" :distance-mm="opts.distanceMm" :eye-offset-mm="opts.eyeOffsetMm" :tilt-deg="previewMode.tiltDeg" />
         <div v-if="!hasPreviewSource" class="hint">{{ t('holo.previewEmpty') }}</div>
         <div v-if="previewBusy" class="float small muted">{{ t('holo.previewSolve') }}</div>
         <div v-if="hasPreviewSource" class="float left small muted gestures">
@@ -1388,6 +1395,8 @@ import {
   DEFAULT_DATA_OUTER_MM,
   DEFAULT_DISTANCE_MM,
   DEFAULT_PICTURE_EXPOSURE,
+  EYE_OFFSET_FLASH_MM,
+  FLASH_DISTANCE_MM,
   REFERENCE_DVD_BIT_NM,
   LAMP_HELD_MM,
   LAMP_PRESETS,
@@ -1607,6 +1616,8 @@ const opts = reactive<{
   lampAzimuthDeg: number
   lampRadiusMm: number
   distanceMm: number
+  eyeOffsetMm: [number, number]
+  fiducial: boolean
   chromaWeight: number
   exposure: number
 }>({
@@ -1615,6 +1626,8 @@ const opts = reactive<{
   lampAzimuthDeg: 90,
   lampRadiusMm: LAMP_RIGHT_MM,
   distanceMm: DEFAULT_DISTANCE_MM,
+  eyeOffsetMm: [0, 0],
+  fiducial: false,
   chromaWeight: 1,
   exposure: 0.6,
 })
@@ -1699,6 +1712,7 @@ const tabOptions = computed(() => [
 ])
 const lampPresetOptions = computed<UiSelectOption[]>(() => [
   { value: 'far', label: t('holo.lampFar') },
+  { value: 'flash', label: t('holo.lampFlash') },
   { value: 'held', label: t('holo.lampHeld') },
   { value: 'farRight', label: t('holo.lampFarRight') },
   ...userLamps.value.map((l) => ({ value: l.id, label: l.name })),
@@ -1714,9 +1728,9 @@ const calcModeOptions = computed<UiSelectOption[]>(() => [
 ])
 const sequenceMultiplexOptions = computed<UiSelectOption[]>(() => [
   { value: 'angle', label: t('holo.seqMultiplexAngle') },
+  { value: 'sectors', label: t('holo.seqMultiplexSectors') },
   { value: 'hogelGrid', label: t('holo.seqMultiplexHogelGrid') },
   { value: 'radialStrips', label: t('holo.seqMultiplexRadialStrips') },
-  { value: 'sectors', label: t('holo.seqMultiplexSectors') },
 ])
 const sequenceMultiplexHints: Record<SequenceMultiplex, string> = {
   angle: 'holo.seqMultiplexHintAngle',
@@ -3283,31 +3297,56 @@ function syncCylindricalFromLampMm(at: Vec3) {
   opts.lampAzimuthDeg = azimuthDeg
 }
 
-function matchLampPreset(lampMm: Vec3, distanceMm: number): string {
-  return lampPresetOf({ lampMm, distanceMm })
+function matchLampPreset(lampMm: Vec3, distanceMm: number, eyeOffsetMm: [number, number] = opts.eyeOffsetMm): string {
+  return lampPresetOf({ lampMm, distanceMm, eyeOffsetMm })
 }
 
 function setLampPreset(preset: string) {
   const own = userLamps.value.find((l) => l.id === preset)
   if (own) {
-    if (String(own.lampMm) !== String(opts.lampMm) || own.distanceMm !== opts.distanceMm) pushHistory()
+    if (
+      String(own.lampMm) !== String(opts.lampMm) ||
+      own.distanceMm !== opts.distanceMm ||
+      opts.eyeOffsetMm[0] !== 0 ||
+      opts.eyeOffsetMm[1] !== 0
+    ) pushHistory()
     opts.lampMm = [...own.lampMm]
     syncCylindricalFromLampMm(opts.lampMm)
     opts.distanceMm = own.distanceMm
+    opts.eyeOffsetMm = [0, 0]
     opts.lampPreset = own.id
     return
   }
   if (!(preset in LAMP_PRESETS)) return
-  if (String(LAMP_PRESETS[preset as LampPresetId]) !== String(opts.lampMm)) pushHistory()
+  const nextDist = preset === 'flash' ? FLASH_DISTANCE_MM : DEFAULT_DISTANCE_MM
+  const nextEye = preset === 'flash' ? EYE_OFFSET_FLASH_MM : [0, 0]
+  if (
+    String(LAMP_PRESETS[preset as LampPresetId]) !== String(opts.lampMm) ||
+    opts.distanceMm !== nextDist ||
+    opts.eyeOffsetMm[0] !== nextEye[0] ||
+    opts.eyeOffsetMm[1] !== nextEye[1]
+  ) pushHistory()
   applyLampPreset(preset as LampPresetId)
 }
 
-/** Puts the lamp at `preset` and the eye at the usual distance, without an undo step. */
+/** Puts the lamp at `preset` and configures its matching distance and eye offset, without an undo step. */
 function applyLampPreset(preset: LampPresetId) {
   opts.lampPreset = preset
   opts.lampMm = [...LAMP_PRESETS[preset]]
   syncCylindricalFromLampMm(opts.lampMm)
-  opts.distanceMm = DEFAULT_DISTANCE_MM
+  if (preset === 'flash') {
+    opts.distanceMm = FLASH_DISTANCE_MM
+    opts.eyeOffsetMm = [...EYE_OFFSET_FLASH_MM]
+  } else {
+    opts.distanceMm = DEFAULT_DISTANCE_MM
+    opts.eyeOffsetMm = [0, 0]
+  }
+}
+
+function setFiducial(v: boolean) {
+  if (opts.fiducial === v) return
+  pushHistory()
+  opts.fiducial = v
 }
 
 const lampNaming = ref(false)
@@ -3358,13 +3397,26 @@ function setDistance(v: number) {
 
 const cm = (x: number) => t('holo.cm', { n: Math.round(Math.abs(x) / 5) / 2 })
 
-// The lamp and the eye's distance belong to the scene, so they are saved, opened and undone with
+// The lamp, eye offset, fiducial, and distance belong to the scene, so they are saved, opened and undone with
 // it; a preset's name is only read off them.
+const sameEyeOffset = (a?: [number, number], b?: [number, number]) =>
+  (a?.[0] ?? 0) === (b?.[0] ?? 0) && (a?.[1] ?? 0) === (b?.[1] ?? 0)
 watch(() => [...opts.lampMm], (v) => {
   if (String(v) !== String(scene.value.lampMm)) scene.value.lampMm = [...v] as Vec3
 }, { immediate: true })
 watch(() => opts.distanceMm, (v) => {
   if (scene.value.distanceMm !== v) scene.value.distanceMm = v
+}, { immediate: true })
+watch(() => [...opts.eyeOffsetMm], (v) => {
+  const next = v as [number, number]
+  if (sameEyeOffset(next, scene.value.eyeOffsetMm)) return
+  if (next[0] !== 0 || next[1] !== 0) scene.value.eyeOffsetMm = [...next] as [number, number]
+  else delete scene.value.eyeOffsetMm
+}, { immediate: true })
+watch(() => opts.fiducial, (v) => {
+  if (Boolean(scene.value.fiducial) === v) return
+  if (v) scene.value.fiducial = true
+  else delete scene.value.fiducial
 }, { immediate: true })
 watch(() => scene.value, (sc) => {
   if (sc.distanceMm == null) sc.distanceMm = opts.distanceMm
@@ -3374,7 +3426,11 @@ watch(() => scene.value, (sc) => {
     opts.lampMm = [...sc.lampMm]
     syncCylindricalFromLampMm(sc.lampMm)
   }
-  opts.lampPreset = matchLampPreset(opts.lampMm, opts.distanceMm)
+  const scEye: [number, number] = sc.eyeOffsetMm ? [...sc.eyeOffsetMm] : [0, 0]
+  if (!sameEyeOffset(scEye, opts.eyeOffsetMm)) opts.eyeOffsetMm = scEye
+  const scFid = Boolean(sc.fiducial)
+  if (scFid !== opts.fiducial) opts.fiducial = scFid
+  opts.lampPreset = matchLampPreset(opts.lampMm, opts.distanceMm, opts.eyeOffsetMm)
 })
 
 // ---- Designs: a folder holding design.json and every file the design uses ----
@@ -3761,7 +3817,7 @@ async function designShots(px: number) {
   const solved = await settledWeights()
   const q = position.value
   const look = solved && tables.value
-    ? { weights: solved, tables: tables.value, innerRadiusMm: radii.value.inner, outerRadiusMm: radii.value.outer, turnDeg: q.spin ? 0 : q.phiDeg, lampMm: opts.lampMm, distanceMm: opts.distanceMm }
+    ? { weights: solved, tables: tables.value, innerRadiusMm: radii.value.inner, outerRadiusMm: radii.value.outer, turnDeg: q.spin ? 0 : q.phiDeg, lampMm: opts.lampMm, distanceMm: opts.distanceMm, eyeOffsetMm: opts.eyeOffsetMm }
     : null
   return viewportRef.value?.portraits(px, look) ?? null
 }
@@ -3778,7 +3834,7 @@ async function keepThumb(dir: string) {
     // As seen: from the solve of this very design, already done or done soon; else it waits for the next save.
     const solved = solvedVersion === version ? weights.value : await Promise.race([settledWeights(), wait(SEEN_WAIT_MS).then(() => null)])
     const look = solved && tables.value && sceneVersion === version
-      ? { weights: solved, tables: tables.value, innerRadiusMm: radii.value.inner, outerRadiusMm: radii.value.outer, turnDeg, lampMm: opts.lampMm, distanceMm: opts.distanceMm }
+      ? { weights: solved, tables: tables.value, innerRadiusMm: radii.value.inner, outerRadiusMm: radii.value.outer, turnDeg, lampMm: opts.lampMm, distanceMm: opts.distanceMm, eyeOffsetMm: opts.eyeOffsetMm }
       : null
     const seen = look ? viewportRef.value?.portraits(THUMB_PX, look)?.simulated : null
     await call('design_thumb_save', { dir, png: now.design.toDataURL('image/png'), seen: seen?.toDataURL('image/png') ?? null })
@@ -3950,6 +4006,7 @@ async function startDesign(start: DesignStart, target: DesignTarget) {
     const fresh = emptyScene(defaultSize)
     fresh.lampMm = [...LAMP_HELD_MM] as Vec3
     fresh.distanceMm = DEFAULT_DISTANCE_MM
+    fresh.fiducial = true
     await applyLoadedScene(fresh, null)
   } else if (start.kind === 'thanks') {
     const made = await thanksScene({ login: start.login, others: start.others, innerMm: radii.value.inner, outerMm: radii.value.outer, thanks: t('thanks.line'), lotusName: t('thanks.lotus'), leafName: t('thanks.leaf') })
@@ -4096,6 +4153,7 @@ function activePresetForPreview(): DiscGeometryPreset {
 
 const sceneOptions = () => ({
   distanceMm: opts.distanceMm,
+  eyeOffsetMm: opts.eyeOffsetMm,
   chromaWeight: opts.chromaWeight,
   exposure: opts.exposure,
   grid: GRID,
@@ -4194,7 +4252,7 @@ function discImage() {
 /** How the burn page shows the disc being looked at, from `guidePos`. */
 function viewingOf(guidePos: HoloPosition | null): ViewingSetup | undefined {
   return guidePos
-    ? { ...lookOf(guidePos), lampMm: [...opts.lampMm] as Vec3, distanceMm: opts.distanceMm, discOuterMm: physicalOuterOfSize(designSize.value) }
+    ? { ...lookOf(guidePos), lampMm: [...opts.lampMm] as Vec3, distanceMm: opts.distanceMm, eyeOffsetMm: opts.eyeOffsetMm, discOuterMm: physicalOuterOfSize(designSize.value) }
     : undefined
 }
 
@@ -4577,6 +4635,7 @@ async function handleSceneCommand(cmd: BlenderSceneCommand) {
     const fresh = emptyScene(size)
     fresh.lampMm = [...LAMP_HELD_MM] as Vec3
     fresh.distanceMm = DEFAULT_DISTANCE_MM
+    fresh.fiducial = true
     scene.value = fresh
     positionId.value = fresh.positions[0].id
     lookTurn.value = fresh.positions[0].phiDeg
@@ -4614,20 +4673,7 @@ async function handleSceneCommand(cmd: BlenderSceneCommand) {
     if (typeof cmd.lampPreset === 'string' && cmd.lampPreset in LAMP_PRESETS) {
       applyLampPreset(cmd.lampPreset as LampPresetId)
     }
-    if (Array.isArray(cmd.lampMm) && cmd.lampMm.length === 3 && cmd.lampMm.every((n) => typeof n === 'number' && Number.isFinite(n))) {
-      opts.lampMm = [...cmd.lampMm] as Vec3
-      syncCylindricalFromLampMm(opts.lampMm)
-    }
-    if (typeof cmd.distanceMm === 'number' && Number.isFinite(cmd.distanceMm)) {
-      opts.distanceMm = Math.round(Math.min(1200, Math.max(120, cmd.distanceMm)))
-    }
-    if (typeof cmd.chromaWeight === 'number' && Number.isFinite(cmd.chromaWeight)) {
-      opts.chromaWeight = Math.min(10, Math.max(0, cmd.chromaWeight))
-    }
-    if (typeof cmd.exposure === 'number' && Number.isFinite(cmd.exposure)) {
-      opts.exposure = Math.min(3, Math.max(0.05, cmd.exposure))
-    }
-    opts.lampPreset = matchLampPreset(opts.lampMm, opts.distanceMm)
+    applyLightingCommand(cmd)
     if (cmd.discSizeCm === 8 || cmd.discSizeCm === 12) {
       scene.value.discSizeCm = cmd.discSizeCm
     }
@@ -4928,21 +4974,50 @@ async function handleSceneCommand(cmd: BlenderSceneCommand) {
 
   if (cmd.op === 'set_lighting') {
     pushHistory()
-    if (Array.isArray(cmd.lampMm) && cmd.lampMm.length === 3 && cmd.lampMm.every((n) => typeof n === 'number' && Number.isFinite(n))) {
-      opts.lampMm = [...cmd.lampMm] as Vec3
-      syncCylindricalFromLampMm(opts.lampMm)
-    }
-    if (typeof cmd.distanceMm === 'number' && Number.isFinite(cmd.distanceMm)) {
-      opts.distanceMm = Math.round(Math.min(1200, Math.max(120, cmd.distanceMm)))
-    }
-    if (typeof cmd.chromaWeight === 'number' && Number.isFinite(cmd.chromaWeight)) {
-      opts.chromaWeight = Math.min(10, Math.max(0, cmd.chromaWeight))
-    }
-    if (typeof cmd.exposure === 'number' && Number.isFinite(cmd.exposure)) {
-      opts.exposure = Math.min(3, Math.max(0.05, cmd.exposure))
-    }
-    opts.lampPreset = matchLampPreset(opts.lampMm, opts.distanceMm)
+    applyLightingCommand(cmd)
   }
+}
+
+function applyLightingCommand(cmd: {
+  lampMm?: unknown
+  distanceMm?: unknown
+  eyeOffsetMm?: unknown
+  fiducial?: unknown
+  chromaWeight?: unknown
+  exposure?: unknown
+}) {
+  if (Array.isArray(cmd.lampMm) && cmd.lampMm.length === 3 && cmd.lampMm.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+    opts.lampMm = [...cmd.lampMm] as Vec3
+    syncCylindricalFromLampMm(opts.lampMm)
+  }
+  if (typeof cmd.distanceMm === 'number' && Number.isFinite(cmd.distanceMm)) {
+    opts.distanceMm = Math.round(Math.min(1200, Math.max(120, cmd.distanceMm)))
+  }
+  if (cmd.eyeOffsetMm === null) {
+    opts.eyeOffsetMm = [0, 0]
+  } else if (
+    Array.isArray(cmd.eyeOffsetMm) &&
+    cmd.eyeOffsetMm.length >= 2 &&
+    typeof cmd.eyeOffsetMm[0] === 'number' &&
+    typeof cmd.eyeOffsetMm[1] === 'number' &&
+    Number.isFinite(cmd.eyeOffsetMm[0]) &&
+    Number.isFinite(cmd.eyeOffsetMm[1])
+  ) {
+    opts.eyeOffsetMm = [
+      Math.round(Math.min(300, Math.max(-300, cmd.eyeOffsetMm[0])) * 10) / 10,
+      Math.round(Math.min(300, Math.max(-300, cmd.eyeOffsetMm[1])) * 10) / 10,
+    ]
+  }
+  if (typeof cmd.fiducial === 'boolean') {
+    opts.fiducial = cmd.fiducial
+  }
+  if (typeof cmd.chromaWeight === 'number' && Number.isFinite(cmd.chromaWeight)) {
+    opts.chromaWeight = Math.min(10, Math.max(0, cmd.chromaWeight))
+  }
+  if (typeof cmd.exposure === 'number' && Number.isFinite(cmd.exposure)) {
+    opts.exposure = Math.min(3, Math.max(0.05, cmd.exposure))
+  }
+  opts.lampPreset = matchLampPreset(opts.lampMm, opts.distanceMm, opts.eyeOffsetMm)
 }
 
 let drainingImports = false
@@ -4986,6 +5061,8 @@ function scheduleLiveSync() {
           ...cloneScene(scene.value),
           lampMm: [...opts.lampMm] as Vec3,
           distanceMm: opts.distanceMm,
+          ...(opts.eyeOffsetMm[0] !== 0 || opts.eyeOffsetMm[1] !== 0 ? { eyeOffsetMm: [...opts.eyeOffsetMm] as [number, number] } : {}),
+          ...(opts.fiducial ? { fiducial: true } : {}),
         }
     void call('holo_sync_live_scene', {
       scene: syncedScene,
@@ -5014,6 +5091,8 @@ watch(
     home,
     () => opts.lampMm,
     () => opts.distanceMm,
+    () => opts.eyeOffsetMm,
+    () => opts.fiducial,
     () => opts.chromaWeight,
     () => opts.exposure,
     () => s.config.servoSafeDither,

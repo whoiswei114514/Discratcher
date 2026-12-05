@@ -182,6 +182,7 @@ const props = withDefaults(defineProps<{
   /** Draw the eye colour pictures are solved for, as a camera above the disc. */
   showEye: boolean
   distanceMm: number
+  eyeOffsetMm?: [number, number]
   previewT: number
   /** The flat positions' pictures, and their thumbnails by path. */
   images: Picture[]
@@ -513,6 +514,7 @@ function updateZones() {
   const u = (usabilityMesh?.material as ShaderMaterial | undefined)?.uniforms
   if (!u) return
   ;(u.lamp.value as Vector3).set(...props.lampMm)
+  ;(u.eyeOffset.value as Vector2).set(...(props.eyeOffsetMm ?? [0, 0]))
   u.distance.value = props.distanceMm
   u.kind.value = ZONE_KIND_VALUE[props.zones]
   u.inner.value = pictureInner()
@@ -1968,7 +1970,7 @@ onMounted(() => {
   eyeCamera = createEyeCamera()
   eyeFade = props.showEye ? 1 : 0
   eyeCamera.fade(eyeFade)
-  eyeCamera.place(props.distanceMm)
+  eyeCamera.place(props.distanceMm, props.eyeOffsetMm)
   scene!.add(eyeCamera.group)
   ensureDropIndicator()
   applyThemeColors()
@@ -1993,10 +1995,10 @@ watch(() => [props.positions, props.positionId, props.thumbnails], () => {
   updateZones()
   syncPictures()
 }, { deep: true })
-watch(() => [props.lampMm, props.distanceMm, props.zones], () => {
+watch(() => [props.lampMm, props.distanceMm, props.eyeOffsetMm, props.zones], () => {
   updateZones()
   syncLamp()
-  eyeCamera?.place(props.distanceMm)
+  eyeCamera?.place(props.distanceMm, props.eyeOffsetMm)
 }, { deep: true })
 /** Shown, the eye's camera is brought into view when it is out of it: back and to the side, disc and camera together. */
 watch(() => props.showEye, (on) => {
@@ -2163,7 +2165,8 @@ function portraits(px: number, look: SimulatedLook | null): { design: HTMLCanvas
       sim.setTables(look.tables)
       sim.setRing(look.innerRadiusMm, look.outerRadiusMm)
       sim.group.rotation.set(0, 0, MathUtils.degToRad(look.turnDeg))
-      sim.aim([0, 0, look.distanceMm], look.lampMm)
+      const [ox, oy] = look.eyeOffsetMm ?? [0, 0]
+      sim.aim([ox, oy, look.distanceMm], look.lampMm)
       const stage = new Scene()
       stage.add(sim.group)
       simulated = shoot(stage)

@@ -6,8 +6,8 @@ import { tint } from '../theme'
 
 export interface EyeCamera {
   group: Group
-  /** Stand `mm` from the disc. */
-  place: (mm: number) => void
+  /** Stand `mm` from the disc, optionally offset by `offsetMm` in the viewer plane. */
+  place: (mm: number, offsetMm?: [number, number]) => void
   /** 0 hidden to 1 shown, eased by the caller. */
   fade: (f: number) => void
   dispose: () => void
@@ -46,12 +46,13 @@ export function createEyeCamera(): EyeCamera {
   group.add(...parts, line)
   group.renderOrder = 12
 
-  function place(mm: number) {
-    group.position.set(0, 0, mm)
+  function place(mm: number, offsetMm: [number, number] = [0, 0]) {
+    const [ox, oy] = offsetMm
+    group.position.set(ox, oy, mm)
     // From the lens down to the disc's centre.
     const at = line.geometry.getAttribute('position') as Float32BufferAttribute
     at.setXYZ(0, 0, 0, -13.05)
-    at.setXYZ(1, 0, 0, -mm)
+    at.setXYZ(1, -ox, -oy, -mm)
     at.needsUpdate = true
     line.geometry.computeBoundingSphere()
   }

@@ -240,6 +240,10 @@ export interface HoloScene {
   lampMm?: Vec3
   /** How far the eye is from the disc, mm. With `lampMm`, the lighting the design is solved for. */
   distanceMm?: number
+  /** Optional eye XY offset in scene space (mm), e.g. [0, 70] for co-located phone flash. */
+  eyeOffsetMm?: [number, number]
+  /** Burn a physical outer-rim alignment arrow pointing toward the lamp azimuth. */
+  fiducial?: boolean
   /** A line about the design, saved with it; absent when empty. */
   description?: string
   /** Files written in the inner ring (`data_area::DataArea`); absent when the disc is all picture. */
@@ -342,6 +346,8 @@ export function cloneScene(scene: HoloScene): HoloScene {
     discSizeCm: sceneDiscSize(scene),
     ...(scene.lampMm ? { lampMm: [...scene.lampMm] as Vec3 } : {}),
     ...(scene.distanceMm != null ? { distanceMm: scene.distanceMm } : {}),
+    ...(scene.eyeOffsetMm ? { eyeOffsetMm: [...scene.eyeOffsetMm] as [number, number] } : {}),
+    ...(scene.fiducial ? { fiducial: true } : {}),
     ...(scene.description ? { description: scene.description } : {}),
     ...(tidyData(scene.data) ? { data: tidyData(scene.data) } : {}),
     positions: scene.positions.map((p) => ({ ...p, crops: p.crops.map((c) => cloneCrop(c)), items: p.items.map(cloneItem) })),
@@ -733,6 +739,10 @@ export function validateScene(raw: unknown): HoloScene {
     ...(Array.isArray(rec.lampMm) ? { lampMm: asVec3(rec.lampMm, LAMP_HELD_MM) } : {}),
     // A design from before the distance was saved was solved at the usual one.
     distanceMm: typeof rec.distanceMm === 'number' && Number.isFinite(rec.distanceMm) ? Math.round(Math.min(600, Math.max(150, rec.distanceMm))) : DEFAULT_DISTANCE_MM,
+    ...(Array.isArray(rec.eyeOffsetMm) && rec.eyeOffsetMm.length >= 2 && rec.eyeOffsetMm.slice(0, 2).every((v) => typeof v === 'number' && Number.isFinite(v))
+      ? { eyeOffsetMm: [Math.round(rec.eyeOffsetMm[0] * 10) / 10, Math.round(rec.eyeOffsetMm[1] * 10) / 10] as [number, number] }
+      : {}),
+    ...(rec.fiducial === true ? { fiducial: true } : {}),
     ...(typeof rec.description === 'string' && rec.description.trim() ? { description: rec.description.trim() } : {}),
     ...(asData(rec.data) ? { data: asData(rec.data) } : {}),
   }

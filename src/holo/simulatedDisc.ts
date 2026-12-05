@@ -69,6 +69,7 @@ export interface SimulatedLook {
   turnDeg: number
   lampMm: Vec3
   distanceMm: number
+  eyeOffsetMm?: [number, number]
 }
 
 export interface SimulatedDisc {

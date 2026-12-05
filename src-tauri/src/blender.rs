@@ -1928,6 +1928,9 @@ fn parameters_guide_json() -> Value {
             "held": [150.0, 0.0, 400.0],
             "far": [0.0, 150.0, 400.0],
             "farRight": [106.1, 106.1, 400.0],
+            "flash": [0.0, 70.0, 300.0],
+            "flashDistanceMm": 300.0,
+            "flashEyeOffsetMm": [0.0, 70.0],
             "limits": { "maxRadiusMm": 400.0, "minUpMm": 100.0, "maxUpMm": 800.0 },
         },
         "discSizes": {
@@ -1936,6 +1939,8 @@ fn parameters_guide_json() -> Value {
         },
         "globalOptions": {
             "distanceMm": { "default": 350.0, "range": [150.0, 1000.0] },
+            "eyeOffsetMm": { "default": [0.0, 0.0], "note": "Viewer eye XY offset (mm); e.g. [0, 70] for phone flash co-located above camera lens." },
+            "fiducial": { "default": false, "note": "Optional outer-rim triangular arrow pointing toward the lamp azimuth (recommended true for overhead/flash viewing)." },
             "chromaWeight": { "default": 1.0, "range": [0.0, 6.0], "note": "0 = brightness only; higher holds grey/white neutral at the cost of peak luminance." },
             "exposure": { "default": 0.6, "range": [0.1, 2.0], "note": "Target brightness scale; 0.55..0.85 for 3D models, 0.6..1.0 for colour pictures." },
         },
@@ -2043,9 +2048,11 @@ fn mcp_tools_list() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "lampPreset": { "type": "string", "enum": ["held", "far", "farRight"] },
+                    "lampPreset": { "type": "string", "enum": ["held", "far", "farRight", "flash"] },
                     "lampMm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "distanceMm": { "type": "number", "minimum": 120, "maximum": 1200 },
+                    "eyeOffsetMm": { "type": ["array", "null"], "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                    "fiducial": { "type": "boolean" },
                     "chromaWeight": { "type": "number", "minimum": 0, "maximum": 10 },
                     "exposure": { "type": "number", "minimum": 0.05, "maximum": 3 },
                     "discSizeCm": { "type": "number", "enum": [12, 8] },
@@ -2292,6 +2299,8 @@ fn mcp_tools_list() -> Vec<Value> {
                 "properties": {
                     "lampMm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "distanceMm": { "type": "number" },
+                    "eyeOffsetMm": { "type": ["array", "null"], "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                    "fiducial": { "type": "boolean" },
                     "chromaWeight": { "type": "number" },
                     "exposure": { "type": "number" }
                 },
@@ -2471,7 +2480,7 @@ fn execute_mcp_tool(app: &AppHandle, name: &str, args: Value) -> Result<McpToolO
         }
         "discratcher_set_lighting" => {
             let mut cmd = json!({ "op": "set_lighting" });
-            for key in ["lampMm", "distanceMm", "chromaWeight", "exposure"] {
+            for key in ["lampMm", "distanceMm", "eyeOffsetMm", "fiducial", "chromaWeight", "exposure"] {
                 if let Some(v) = args.get(key) {
                     cmd[key] = v.clone();
                 }
@@ -2690,6 +2699,15 @@ fn execute_optical_advisor(app: &AppHandle, args: Value) -> Result<Value, String
     Ok(out)
 }
 
+fn apply_scene_view_opts(opts: &mut turntable::Options, scene: &model3d::Scene) {
+    if let Some(d) = scene.distance_mm {
+        opts.distance_mm = d;
+    }
+    if let Some(eo) = scene.eye_offset_mm {
+        opts.eye_offset_mm = eo;
+    }
+}
+
 fn execute_render_preview(app: &AppHandle, args: Value) -> Result<McpToolOutput, String> {
     let scene_val = if let Some(dir) = args.get("designDir").and_then(Value::as_str) {
         let (val, _) = project::open(Path::new(dir))?;
@@ -2752,9 +2770,7 @@ fn execute_render_preview(app: &AppHandle, args: Value) -> Result<McpToolOutput,
             .unwrap_or(turntable::Options::default().exposure),
         ..Default::default()
     };
-    if let Some(d) = scene.distance_mm {
-        opts.distance_mm = d;
-    }
+    apply_scene_view_opts(&mut opts, &scene);
 
     let sol = crate::solved_scene(&scene, &opts, &preset)?;
     let planned = scene
@@ -2778,12 +2794,13 @@ fn execute_render_preview(app: &AppHandle, args: Value) -> Result<McpToolOutput,
         .unwrap_or(0.35);
 
     let lamp_mm = scene.lamp_mm.unwrap_or(turntable::LAMP_MM);
-    let render = advisor::render_solution_preview_png(
+    let render = advisor::render_solution_preview_png_with_eye(
         &sol.solved,
         &shared.1,
         &drawn,
         lamp_mm,
         opts.distance_mm,
+        opts.eye_offset_mm,
         turn_deg,
         tilt_deg,
         head_x_mm,
@@ -2815,6 +2832,8 @@ fn execute_render_preview(app: &AppHandle, args: Value) -> Result<McpToolOutput,
         "turnDeg": turn_deg,
         "tiltDeg": tilt_deg,
         "headXMm": head_x_mm,
+        "eyeOffsetMm": opts.eye_offset_mm,
+        "fiducial": scene.fiducial,
         "grid": opts.grid,
         "chromaWeight": opts.chroma_weight,
         "exposure": opts.exposure,
@@ -2893,6 +2912,7 @@ fn execute_export_iso(app: &AppHandle, args: Value) -> Result<Value, String> {
     }
 
     let mut opts = turntable::Options::default();
+    apply_scene_view_opts(&mut opts, &scene);
     if let Some(cw) = args.get("chromaWeight").and_then(Value::as_f64) {
         opts.chroma_weight = cw;
     }
@@ -3060,6 +3080,7 @@ fn execute_burn_design(app: &AppHandle, args: Value) -> Result<Value, String> {
             opts = parsed;
         }
     }
+    apply_scene_view_opts(&mut opts, &scene);
     opts.stride = 1;
     if let Some(cw) = args.get("chromaWeight").and_then(Value::as_f64) {
         opts.chroma_weight = cw;

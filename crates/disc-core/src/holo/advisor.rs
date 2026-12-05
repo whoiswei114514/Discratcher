@@ -403,8 +403,15 @@ pub fn analyze_scene_optics(
 
     let shared = design::shared_codebook(preset.channel_bit_length_nm * 1e-3);
     let resp = &shared.1;
+    let opts = turntable::Options {
+        distance_mm: distance_mm.max(120.0),
+        eye_offset_mm: scene.and_then(|s| s.eye_offset_mm).unwrap_or([0.0, 0.0]),
+        ..Default::default()
+    };
+    let lamp_disc = model3d::scene_to_disc(lamp_mm);
+    let (eye_center, _) = turntable::eye_and_lamp(&opts, lamp_mm, 0.0, 0.0);
     let pose = Pose {
-        lamp_mm: model3d::scene_to_disc(lamp_mm),
+        lamp_mm: lamp_disc,
         distance_mm: distance_mm.max(120.0),
         tilt_deg: 0.0,
     };
@@ -421,8 +428,8 @@ pub fn analyze_scene_optics(
     ];
 
     let probe_scene = scene::Scene {
-        light_mm: model3d::scene_to_disc(lamp_mm),
-        camera_mm: [0.0, 0.0, distance_mm.max(120.0)],
+        light_mm: lamp_disc,
+        camera_mm: eye_center,
         ..Default::default()
     };
 
@@ -653,13 +660,15 @@ pub struct PreviewRenderResult {
 }
 
 /// Render an already-solved hologram `Solved` buffer from `(turn_deg, tilt_deg, head_x_mm)`
-/// into RGBA PNG bytes plus optical luminance statistics.
-pub fn render_solution_preview_png(
+/// using the generalized lamp-orthogonal tilt axis and optional `eye_offset_mm`,
+/// returning RGBA PNG bytes plus optical luminance statistics.
+pub fn render_solution_preview_png_with_eye(
     solved: &Solved,
     resp: &Responses,
     preset: &DiscGeometryPreset,
     lamp_mm: [f64; 3],
     distance_mm: f64,
+    eye_offset_mm: [f64; 2],
     turn_deg: f64,
     tilt_deg: f64,
     head_x_mm: f64,
@@ -670,18 +679,21 @@ pub fn render_solution_preview_png(
     let groove = groove.clamp(0.0, 1.0);
     let angle_rad = turn_deg.to_radians();
     let tilt_rad = tilt_deg.to_radians();
-
-    let roll = |p: [f64; 3]| -> [f64; 3] {
-        if tilt_rad.abs() <= 1e-9 {
-            p
-        } else {
-            let (s, c) = tilt_rad.sin_cos();
-            [p[0] * c - p[2] * s, p[1], p[0] * s + p[2] * c]
-        }
+    let opts = turntable::Options {
+        distance_mm: distance_mm.max(100.0),
+        eye_offset_mm,
+        ..Default::default()
     };
-
-    let eye = turntable::turn(roll([head_x_mm, 0.0, distance_mm.max(100.0)]), angle_rad);
-    let lamp = turntable::turn(roll(model3d::scene_to_disc(lamp_mm)), angle_rad);
+    let (eye, lamp) = if tilt_rad.abs() <= 1e-9 {
+        turntable::eye_and_lamp(&opts, lamp_mm, head_x_mm, angle_rad)
+    } else if head_x_mm.abs() > 1e-6 {
+        let (e_t, l_t) = turntable::tilted_eye_and_lamp(&opts, lamp_mm, tilt_rad, angle_rad);
+        let e_hx = turntable::eye_and_lamp(&opts, lamp_mm, head_x_mm, angle_rad).0;
+        let e_0 = turntable::eye_and_lamp(&opts, lamp_mm, 0.0, angle_rad).0;
+        ([e_t[0] + e_hx[0] - e_0[0], e_t[1] + e_hx[1] - e_0[1], e_t[2] + e_hx[2] - e_0[2]], l_t)
+    } else {
+        turntable::tilted_eye_and_lamp(&opts, lamp_mm, tilt_rad, angle_rad)
+    };
     let view = ViewSpec::lamp("", eye, lamp);
     let rgba = design::render(solved, resp, preset, &view, size, groove);
 
@@ -751,12 +763,41 @@ pub fn render_scene_preview_png(
     let sol = turntable::solve(scene, opts, &shared.0, &shared.1, preset)?;
     let lamp = scene.lamp_mm.unwrap_or(turntable::LAMP_MM);
     let dist = scene.distance_mm.unwrap_or(opts.distance_mm);
-    render_solution_preview_png(
+    render_solution_preview_png_with_eye(
         &sol.solved,
         &shared.1,
         preset,
         lamp,
         dist,
+        scene.eye_offset_mm.unwrap_or([0.0, 0.0]),
+        turn_deg,
+        tilt_deg,
+        head_x_mm,
+        size,
+        groove,
+    )
+}
+
+#[allow(dead_code)]
+pub fn render_solution_preview_png(
+    solved: &Solved,
+    resp: &Responses,
+    preset: &DiscGeometryPreset,
+    lamp_mm: [f64; 3],
+    distance_mm: f64,
+    turn_deg: f64,
+    tilt_deg: f64,
+    head_x_mm: f64,
+    size: usize,
+    groove: f32,
+) -> Result<PreviewRenderResult, String> {
+    render_solution_preview_png_with_eye(
+        solved,
+        resp,
+        preset,
+        lamp_mm,
+        distance_mm,
+        [0.0, 0.0],
         turn_deg,
         tilt_deg,
         head_x_mm,
@@ -816,6 +857,8 @@ mod tests {
             ],
             lamp_mm: Some(turntable::LAMP_MM),
             distance_mm: Some(350.0),
+            eye_offset_mm: None,
+            fiducial: false,
             description: None,
             data: None,
         };
@@ -862,6 +905,8 @@ mod tests {
             }],
             lamp_mm: Some(turntable::LAMP_MM),
             distance_mm: Some(350.0),
+            eye_offset_mm: None,
+            fiducial: false,
             description: None,
             data: None,
         };

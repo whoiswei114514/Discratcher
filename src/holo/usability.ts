@@ -47,6 +47,7 @@ export function zonesMaterial(initialCropMap: Texture | null = null): ShaderMate
     uniforms: {
       lamp: { value: new Vector3(...LAMP_HELD_MM) },
       distance: { value: DEFAULT_DISTANCE_MM },
+      eyeOffset: { value: new Vector2() },
       span: { value: DEFAULT_HEAD_SPAN_MM },
       phi: { value: 0 },
       cropMap: { value: initialCropMap },
@@ -72,6 +73,7 @@ export function zonesMaterial(initialCropMap: Texture | null = null): ShaderMate
       varying vec2 at;
       uniform sampler2D cropMap;
       uniform vec3 lamp;
+      uniform vec2 eyeOffset;
       uniform float distance, span, colourMix, phi, hasCrop, kind, inner, outer, hatchMm, spin, lookRad;
       // With nothing selected, how much the places that suit models and colour pictures are shown.
       uniform vec2 suit;
@@ -104,7 +106,7 @@ export function zonesMaterial(initialCropMap: Texture | null = null): ShaderMate
         return vec4(turnHue(accent, turn), mix(0.2, 0.47, grade / 2.0));
       }
       vec2 gAt(vec3 p, vec2 r, float eyeX) {
-        vec3 g = normalize(lamp - p) + normalize(vec3(eyeX, 0.0, distance) - p);
+        vec3 g = normalize(lamp - p) + normalize(vec3(eyeOffset.x + eyeX, eyeOffset.y, distance) - p);
         return vec2(-g.x * r.y + g.y * r.x, dot(g.xy, r));
       }
       float depthAt(vec3 p, vec2 r) {

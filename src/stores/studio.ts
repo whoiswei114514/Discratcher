@@ -58,7 +58,7 @@ export type BlenderSceneCommand =
   | { op: 'new_design'; discSizeCm?: number; name?: string }
   | { op: 'update_item'; id: string; patch: Record<string, unknown> }
   | { op: 'remove_item'; id: string }
-  | { op: 'set_lighting'; lampMm?: [number, number, number]; distanceMm?: number; chromaWeight?: number; exposure?: number }
+  | { op: 'set_lighting'; lampMm?: [number, number, number]; distanceMm?: number; eyeOffsetMm?: [number, number] | null; fiducial?: boolean; chromaWeight?: number; exposure?: number }
   | { op: 'set_params'; [key: string]: unknown }
   | { op: 'manage_position'; action: string; [key: string]: unknown }
   | { op: 'manage_crop'; action: string; [key: string]: unknown }

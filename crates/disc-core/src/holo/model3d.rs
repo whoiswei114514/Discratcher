@@ -877,6 +877,12 @@ pub struct Scene {
     /// How far the eye is from the disc, mm; the solve's own when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distance_mm: Option<f64>,
+    /// Optional viewer eye XY offset in scene space (mm), e.g. `[0.0, 70.0]` for co-located phone flash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eye_offset_mm: Option<[f64; 2]>,
+    /// Write a small high-contrast rim fiducial pointing toward the design lamp azimuth.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fiducial: bool,
     /// A line about the design, for the person who opens it; never used to build anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -889,7 +895,16 @@ pub struct Scene {
 impl Scene {
     /// `positions` and nothing else: the default lamp and eye.
     pub(crate) fn of(positions: Vec<Position>) -> Self {
-        Scene { version: SCENE_VERSION, positions, lamp_mm: None, distance_mm: None, description: None, data: None }
+        Scene {
+            version: SCENE_VERSION,
+            positions,
+            lamp_mm: None,
+            distance_mm: None,
+            eye_offset_mm: None,
+            fiducial: false,
+            description: None,
+            data: None,
+        }
     }
 
     /// `models` at one position, not turned.

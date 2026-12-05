@@ -53,6 +53,7 @@ export interface ViewingSetup {
   tiltDeg: number
   lampMm: Vec3
   distanceMm: number
+  eyeOffsetMm?: [number, number]
   /** Physical disc outer radius in mm (40 for 8 cm, 60 for 12 cm); defaults to 60. */
   discOuterMm?: number
 }
