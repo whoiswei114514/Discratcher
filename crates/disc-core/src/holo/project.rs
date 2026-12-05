@@ -914,7 +914,7 @@ mod tests {
                 tilt_deg: 8.0,
                 colour: false,
                 exposure: None,
-                multiplex: super::model3d::SequenceMultiplex::Angle,
+                multiplex: crate::holo::model3d::SequenceMultiplex::Angle,
                 strip_width_mm: None,
                 suppression: None,
                 source_key: None,

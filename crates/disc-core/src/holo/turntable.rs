@@ -2562,7 +2562,9 @@ mod tests {
         assert_eq!(parsed.strip_width_mm, None);
         assert_eq!(parsed.suppression, None);
 
-        let dir = temp_dir("seq-spatial");
+        let dir = std::env::temp_dir().join(format!("discratcher-seq-spatial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let cols = [[255u8, 40, 40, 255], [40, 90, 255, 255]];
         let col_paths: Vec<String> = cols
             .iter()
@@ -2621,7 +2623,9 @@ mod tests {
 
     #[test]
     fn sequence_spatial_multiplex_sectors_solves_each_wedge_at_full_colour() {
-        let dir = temp_dir("seq-sectors");
+        let dir = std::env::temp_dir().join(format!("discratcher-seq-sectors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let palette = [
             [255u8, 40, 40, 255],
             [40, 220, 40, 255],
