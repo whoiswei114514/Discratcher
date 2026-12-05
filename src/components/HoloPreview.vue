@@ -131,7 +131,7 @@ function about(e: PointerEvent) {
   const box = host.value!.getBoundingClientRect()
   const [x, y] = [e.clientX - box.left - box.width / 2, e.clientY - box.top - box.height / 2]
   const r = Math.min(box.width, box.height) / 2 || 1
-  return { x: x / r, r: Math.hypot(x, y) / r, deg: (Math.atan2(y, x) * 180) / Math.PI }
+  return { x: x / r, y: y / r, r: Math.hypot(x, y) / r, deg: (Math.atan2(y, x) * 180) / Math.PI }
 }
 
 let lastDeg = 0

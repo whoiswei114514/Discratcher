@@ -4978,14 +4978,7 @@ async function handleSceneCommand(cmd: BlenderSceneCommand) {
   }
 }
 
-function applyLightingCommand(cmd: {
-  lampMm?: unknown
-  distanceMm?: unknown
-  eyeOffsetMm?: unknown
-  fiducial?: unknown
-  chromaWeight?: unknown
-  exposure?: unknown
-}) {
+function applyLightingCommand(cmd: Record<string, unknown>) {
   if (Array.isArray(cmd.lampMm) && cmd.lampMm.length === 3 && cmd.lampMm.every((n) => typeof n === 'number' && Number.isFinite(n))) {
     opts.lampMm = [...cmd.lampMm] as Vec3
     syncCylindricalFromLampMm(opts.lampMm)
