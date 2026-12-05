@@ -1,6 +1,8 @@
 //! Tauri shell: thin commands over disc-core. Long jobs run on blocking threads and report
 //! through events, so the window stays live.
 
+#![recursion_limit = "256"]
+
 mod blender;
 mod community;
 mod koikatsu;
