@@ -463,10 +463,10 @@ pub fn analyze_scene_optics(
     let max_scale = (band_width * 0.72).clamp(10.0, 26.0);
     let rec_scale = round1(if disc_size_cm == 8 { 12.0_f64.min(max_scale) } else { 24.0_f64.min(max_scale) });
 
-    let mut rec_lamp = lamp_mm;
+    let rec_lamp;
     let mut rec_distance = distance_mm.max(150.0);
-    let mut chroma_weight = 0.8;
-    let mut exposure = 0.65;
+    let chroma_weight;
+    let exposure;
     let mut neutral = None;
     let mut mode = "real";
     let mut colour = false;

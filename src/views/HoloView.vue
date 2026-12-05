@@ -607,7 +607,7 @@
                 @update:model-value="setSelectedSequenceStripWidth"
               />
               <UiSlider
-                v-if="selectedSequence.multiplex === 'radialStrips' || selectedSequence.multiplex === 'hogelGrid'"
+                v-if="selectedSequence.multiplex === 'radialStrips' || selectedSequence.multiplex === 'hogelGrid' || selectedSequence.multiplex === 'sectors'"
                 :model-value="selectedSequence.suppression ?? DEFAULT_SEQUENCE_SUPPRESSION"
                 :label="t('holo.seqSuppression')"
                 :min="0"

@@ -3060,6 +3060,7 @@ fn execute_burn_design(app: &AppHandle, args: Value) -> Result<Value, String> {
             opts = parsed;
         }
     }
+    opts.stride = 1;
     if let Some(cw) = args.get("chromaWeight").and_then(Value::as_f64) {
         opts.chroma_weight = cw;
     }
