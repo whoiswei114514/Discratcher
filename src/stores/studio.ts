@@ -6,8 +6,61 @@ import { isCd } from '../etaModel'
 import { notifyError } from '../notices'
 import { useComposition } from './composition'
 import type { DiscSizeCm } from '../holo/constants'
-import type { DiscGeometryPreset, OpticalDriveInfo, PresetLook } from '../types'
+import type { ArtworkAnalysis, DiscGeometryPreset, OpticalDriveInfo, PresetLook } from '../types'
 import type { BurnPlan } from './process'
+
+export type BlenderImportPayload =
+  | {
+      kind: 'model'
+      path: string
+      name?: string
+      colour?: boolean
+      mode?: 'real' | 'transform'
+      tiltDeg?: number
+      motion?: Record<string, unknown>
+      positionMm?: [number, number, number]
+      rotationDeg?: [number, number, number]
+      scaleMm?: [number, number, number]
+      sourceKey?: string
+      liveUpdate?: boolean
+      focusWindow?: boolean
+    }
+  | {
+      kind: 'picture'
+      path: string
+      name?: string
+      colour?: boolean
+      exposure?: number
+      analysis?: ArtworkAnalysis
+      sourceKey?: string
+      liveUpdate?: boolean
+      focusWindow?: boolean
+    }
+  | {
+      kind: 'sequence'
+      frames: string[]
+      path: string
+      name?: string
+      colour?: boolean
+      tiltDeg?: number
+      exposure?: number
+      analysis?: ArtworkAnalysis
+      sourceKey?: string
+      liveUpdate?: boolean
+      focusWindow?: boolean
+    }
+
+export type BlenderSceneCommand =
+  | { op: 'new_design'; discSizeCm?: number; name?: string }
+  | { op: 'update_item'; id: string; patch: Record<string, unknown> }
+  | { op: 'remove_item'; id: string }
+  | { op: 'set_lighting'; lampMm?: [number, number, number]; distanceMm?: number; chromaWeight?: number; exposure?: number }
+  | { op: 'set_params'; [key: string]: unknown }
+  | { op: 'manage_position'; action: string; [key: string]: unknown }
+  | { op: 'manage_crop'; action: string; [key: string]: unknown }
+  | { op: 'reorder_item'; id: string; positionId?: string; index?: number }
+  | { op: 'save_design'; dir?: string }
+  | { op: 'open_design'; path: string }
 
 export type View = 'home' | 'models' | 'calibrate' | 'carve' | 'holo' | 'settings' | 'process'
 
@@ -107,6 +160,8 @@ export const useStudio = defineStore('studio', () => {
   const codeFocus = ref(false)
   /** False where WebGL is unavailable, so the page falls back to a plain image. */
   const discRendered = ref(false)
+  const pendingBlenderImports = ref<BlenderImportPayload[]>([])
+  const pendingSceneCommands = ref<BlenderSceneCommand[]>([])
 
   const drive = computed(() => drives.value.find((d) => keyOf(d) === driveKey.value) ?? null)
   const preset = computed(() => presets.value.find((p) => p.id === presetId.value) ?? presets.value[0] ?? null)
@@ -263,5 +318,5 @@ export const useStudio = defineStore('studio', () => {
     }
   }
 
-  return { view, drives, driveStuck, driveBusy, presets, driveKey, presetId, drive, preset, config, designLocation, error, job, carve, holo, carveReady, canBack, back, pendingCode, discPreview, thanksOpen, discZoom, discPan, discRendered, codeFocus, keyOf, refreshDrives, refreshPresets, markBurned, run }
+  return { view, drives, driveStuck, driveBusy, presets, driveKey, presetId, drive, preset, config, designLocation, error, job, carve, holo, carveReady, canBack, back, pendingCode, discPreview, thanksOpen, discZoom, discPan, discRendered, codeFocus, pendingBlenderImports, pendingSceneCommands, keyOf, refreshDrives, refreshPresets, markBurned, run }
 })

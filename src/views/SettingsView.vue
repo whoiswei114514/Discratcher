@@ -138,6 +138,162 @@
 
         <section class="card">
           <header class="card-header">
+            <UiIcon :path="mdiConnection" :size="16" class="card-icon" />
+            <span>{{ t('settings.blenderMcp') }}</span>
+          </header>
+          <div class="card-body">
+            <div class="setting-row">
+              <div class="setting-label">
+                <span>{{ t('settings.bridgeStatus') }}</span>
+                <span class="small muted mono selectable">
+                  {{
+                    blenderStatus?.bridgeRunning
+                      ? t('settings.bridgeRunning', { url: blenderStatus.bridgeUrl ?? `http://127.0.0.1:${blenderStatus.port ?? 47821}` })
+                      : blenderStatus?.lastError || t('settings.bridgeStopped')
+                  }}
+                </span>
+              </div>
+              <div class="setting-control">
+                <UiButton
+                  icon-only
+                  variant="ghost"
+                  :icon="mdiRefresh"
+                  :disabled="blenderBusy"
+                  :aria-label="t('settings.bridgeRefresh')"
+                  :data-tooltip="t('settings.bridgeRefresh')"
+                  @click="refreshBlenderStatus"
+                />
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-label">
+                <span>{{ t('settings.mcpEndpoint') }}</span>
+                <span class="small muted ellipsis selectable" :data-tooltip="mcpHintText" data-tooltip-overflow>{{ mcpHintText }}</span>
+              </div>
+              <div class="setting-control">
+                <UiButton variant="soft" :icon="mcpCopied ? mdiCheck : mdiContentCopy" @click="copyMcpConfig">
+                  {{ t(mcpCopied ? 'settings.mcpCopied' : 'settings.mcpCopy') }}
+                </UiButton>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-label">
+                <span>{{ t('settings.blenderExe') }}</span>
+                <span class="small muted ellipsis selectable" :data-tooltip="blenderStatus?.blenderPath || undefined" data-tooltip-overflow>
+                  {{ blenderStatus?.blenderPath || t('settings.blenderNotFound') }}
+                </span>
+              </div>
+              <div class="setting-control">
+                <UiButton variant="soft" :icon="mdiFolderOutline" :disabled="blenderBusy" @click="chooseBlenderExe">
+                  {{ t('settings.blenderBrowse') }}
+                </UiButton>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-label">
+                <span>{{ t('settings.blenderAddon') }}</span>
+                <span class="small muted ellipsis selectable" :data-tooltip="blenderStatus?.addonDir || undefined" data-tooltip-overflow>
+                  {{
+                    blenderStatus?.addonInstalled
+                      ? t('settings.blenderAddonReady', { dir: blenderStatus.addonDir ?? '' })
+                      : t('settings.blenderAddonHint')
+                  }}
+                </span>
+              </div>
+              <div class="setting-control">
+                <UiButton
+                  variant="solid"
+                  :icon="mdiPuzzleOutline"
+                  :disabled="blenderBusy || !blenderStatus?.blenderPath"
+                  @click="installBlenderAddon"
+                >
+                  {{ t(blenderInstalling ? 'settings.blenderInstalling' : 'settings.blenderInstallAddon') }}
+                </UiButton>
+              </div>
+            </div>
+
+            <div v-if="blenderFeedback" class="notice" :class="blenderFeedback.tone === 'error' ? 'danger' : 'good'">
+              <UiIcon :path="blenderFeedback.tone === 'error' ? mdiAlertOctagonOutline : mdiCheck" />
+              <div class="grow selectable">{{ blenderFeedback.message }}</div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <header class="card-header">
+            <UiIcon :path="mdiPuzzleOutline" :size="16" class="card-icon" />
+            <span>{{ t('settings.koikatsuBridge') }}</span>
+          </header>
+          <div class="card-body">
+            <div class="setting-row">
+              <div class="setting-label">
+                <span>{{ t('settings.koikatsuDir') }}</span>
+                <span class="small muted ellipsis selectable" :data-tooltip="koikatsuStatus?.gameDir || undefined" data-tooltip-overflow>
+                  {{ koikatsuStatus?.gameDir || t('settings.koikatsuNotFound') }}
+                </span>
+              </div>
+              <div class="setting-control">
+                <UiButton icon-only variant="ghost" :icon="mdiRefresh" :disabled="koikatsuBusy" :aria-label="t('settings.bridgeRefresh')" :data-tooltip="t('settings.bridgeRefresh')" @click="refreshKoikatsuStatus" />
+                <UiButton variant="soft" :icon="mdiFolderOutline" :disabled="koikatsuBusy" @click="chooseKoikatsuDir">
+                  {{ t('settings.blenderBrowse') }}
+                </UiButton>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-label">
+                <span>{{ t('settings.koikatsuPlugin') }}</span>
+                <span class="small muted ellipsis selectable" :data-tooltip="koikatsuStatus?.pluginPath || undefined" data-tooltip-overflow>
+                  {{
+                    !koikatsuStatus?.gameDetected
+                      ? t('settings.koikatsuNotFound')
+                      : !koikatsuStatus.bepinexInstalled
+                        ? t('settings.koikatsuNoBepInEx')
+                        : koikatsuStatus.pluginInstalled
+                          ? t('settings.koikatsuPluginReady')
+                          : t('settings.koikatsuPluginHint')
+                  }}
+                </span>
+              </div>
+              <div class="setting-control">
+                <UiButton
+                  variant="solid"
+                  :icon="mdiPuzzleOutline"
+                  :disabled="koikatsuBusy || !koikatsuStatus?.gameDetected || !koikatsuStatus?.bepinexInstalled"
+                  @click="installKoikatsuPlugin"
+                >
+                  {{ t(koikatsuInstalling ? 'settings.blenderInstalling' : 'settings.koikatsuInstallPlugin') }}
+                </UiButton>
+              </div>
+            </div>
+
+            <div v-if="koikatsuStatus?.studioExe || koikatsuStatus?.gameExe" class="setting-row">
+              <div class="setting-label">
+                <span>{{ t('settings.koikatsuLaunchLabel') }}</span>
+                <span class="small muted">{{ t('settings.koikatsuLaunchHint') }}</span>
+              </div>
+              <div class="setting-control">
+                <UiButton v-if="koikatsuStatus?.studioExe" variant="soft" :icon="mdiPlay" :disabled="koikatsuBusy" @click="launchKoikatsu('studio')">
+                  {{ t('settings.koikatsuLaunchStudio') }}
+                </UiButton>
+                <UiButton v-if="koikatsuStatus?.gameExe" variant="soft" :icon="mdiPlay" :disabled="koikatsuBusy" @click="launchKoikatsu('game')">
+                  {{ t('settings.koikatsuLaunchGame') }}
+                </UiButton>
+              </div>
+            </div>
+
+            <div v-if="koikatsuFeedback" class="notice" :class="koikatsuFeedback.tone === 'error' ? 'danger' : 'good'">
+              <UiIcon :path="koikatsuFeedback.tone === 'error' ? mdiAlertOctagonOutline : mdiCheck" />
+              <div class="grow selectable">{{ koikatsuFeedback.message }}</div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <header class="card-header">
             <UiIcon :path="mdiUpdate" :size="16" class="card-icon" />
             <span>{{ t('settings.updates') }}</span>
           </header>
@@ -173,9 +329,24 @@
 </template>
 
 <script setup lang="ts">
-import { mdiAlertOctagonOutline, mdiCogOutline, mdiFolderOpenOutline, mdiFolderOutline, mdiPaletteOutline, mdiRefresh, mdiShieldCheckOutline, mdiUpdate } from '@mdi/js'
+import {
+  mdiAlertOctagonOutline,
+  mdiCheck,
+  mdiCogOutline,
+  mdiConnection,
+  mdiContentCopy,
+  mdiFolderOpenOutline,
+  mdiFolderOutline,
+  mdiPaletteOutline,
+  mdiPlay,
+  mdiPuzzleOutline,
+  mdiRefresh,
+  mdiShieldCheckOutline,
+  mdiUpdate,
+} from '@mdi/js'
 import { computed, onMounted, ref } from 'vue'
-import { defaultDesignLocation, pickFolder, revealPath } from '../api'
+import { call, defaultDesignLocation, pickBlenderExe, pickFolder, revealPath } from '../api'
+import { notifyError, notifySuccess } from '../notices'
 import UiButton from '../components/UiButton.vue'
 import UiColorPicker from '../components/UiColorPicker.vue'
 import UiIcon from '../components/UiIcon.vue'
@@ -226,8 +397,173 @@ async function chooseDesignLocation() {
   if (picked) s.designLocation = picked
 }
 
+interface BlenderStatus {
+  bridgeRunning: boolean
+  port: number | null
+  bridgeUrl: string | null
+  mcpUrl: string | null
+  lastError: string | null
+  blenderPath: string | null
+  blenderDetected: boolean
+  addonInstalled: boolean
+  addonDir: string | null
+}
+
+const blenderStatus = ref<BlenderStatus | null>(null)
+const blenderBusy = ref(false)
+const blenderInstalling = ref(false)
+const blenderFeedback = ref<{ tone: 'success' | 'error'; message: string } | null>(null)
+const mcpCopied = ref(false)
+
+const mcpEndpointUrl = computed(
+  () => blenderStatus.value?.mcpUrl ?? `http://127.0.0.1:${blenderStatus.value?.port ?? 47821}/mcp`,
+)
+const mcpHintText = computed(() => t('settings.mcpHint', { url: mcpEndpointUrl.value }))
+
+async function refreshBlenderStatus() {
+  blenderBusy.value = true
+  try {
+    blenderStatus.value = await call<BlenderStatus>('blender_status')
+  } catch (e) {
+    blenderFeedback.value = { tone: 'error', message: String(e) }
+  } finally {
+    blenderBusy.value = false
+  }
+}
+
+async function copyMcpConfig() {
+  const json = JSON.stringify(
+    {
+      mcpServers: {
+        discratcher: {
+          type: 'http',
+          url: mcpEndpointUrl.value,
+        },
+      },
+    },
+    null,
+    2,
+  )
+  try {
+    await navigator.clipboard.writeText(json)
+    mcpCopied.value = true
+    window.setTimeout(() => (mcpCopied.value = false), 2000)
+    notifySuccess(t('settings.mcpCopied'))
+  } catch (e) {
+    notifyError(String(e))
+  }
+}
+
+async function chooseBlenderExe() {
+  const picked = await pickBlenderExe()
+  if (!picked) return
+  blenderBusy.value = true
+  blenderFeedback.value = null
+  try {
+    blenderStatus.value = await call<BlenderStatus>('blender_set_path', { path: picked })
+  } catch (e) {
+    blenderFeedback.value = { tone: 'error', message: String(e) }
+  } finally {
+    blenderBusy.value = false
+  }
+}
+
+async function installBlenderAddon() {
+  blenderBusy.value = true
+  blenderInstalling.value = true
+  blenderFeedback.value = null
+  try {
+    const next = await call<BlenderStatus>('blender_install_addon')
+    blenderStatus.value = next
+    const msg = t('settings.blenderAddonReady', { dir: next.addonDir ?? '' })
+    blenderFeedback.value = { tone: 'success', message: msg }
+    notifySuccess(msg)
+  } catch (e) {
+    const msg = String(e)
+    blenderFeedback.value = { tone: 'error', message: msg }
+    notifyError(msg)
+  } finally {
+    blenderBusy.value = false
+    blenderInstalling.value = false
+  }
+}
+
+interface KoikatsuStatus {
+  gameDir: string | null
+  gameDetected: boolean
+  studioExe: string | null
+  gameExe: string | null
+  bepinexInstalled: boolean
+  pluginInstalled: boolean
+  pluginPath: string | null
+  cscAvailable: boolean
+}
+
+const koikatsuStatus = ref<KoikatsuStatus | null>(null)
+const koikatsuBusy = ref(false)
+const koikatsuInstalling = ref(false)
+const koikatsuFeedback = ref<{ tone: 'success' | 'error'; message: string } | null>(null)
+
+async function refreshKoikatsuStatus() {
+  koikatsuBusy.value = true
+  try {
+    koikatsuStatus.value = await call<KoikatsuStatus>('koikatsu_status')
+  } catch (e) {
+    koikatsuFeedback.value = { tone: 'error', message: String(e) }
+  } finally {
+    koikatsuBusy.value = false
+  }
+}
+
+async function chooseKoikatsuDir() {
+  const picked = await pickFolder(koikatsuStatus.value?.gameDir || undefined)
+  if (!picked) return
+  koikatsuBusy.value = true
+  koikatsuFeedback.value = null
+  try {
+    koikatsuStatus.value = await call<KoikatsuStatus>('koikatsu_set_dir', { path: picked })
+  } catch (e) {
+    koikatsuFeedback.value = { tone: 'error', message: String(e) }
+  } finally {
+    koikatsuBusy.value = false
+  }
+}
+
+async function installKoikatsuPlugin() {
+  koikatsuBusy.value = true
+  koikatsuInstalling.value = true
+  koikatsuFeedback.value = null
+  try {
+    const next = await call<KoikatsuStatus>('koikatsu_install_plugin')
+    koikatsuStatus.value = next
+    const msg = t('settings.koikatsuPluginReady')
+    koikatsuFeedback.value = { tone: 'success', message: msg }
+    notifySuccess(msg)
+  } catch (e) {
+    const msg = String(e)
+    koikatsuFeedback.value = { tone: 'error', message: msg }
+    notifyError(msg)
+  } finally {
+    koikatsuBusy.value = false
+    koikatsuInstalling.value = false
+  }
+}
+
+async function launchKoikatsu(target: 'studio' | 'game') {
+  koikatsuFeedback.value = null
+  try {
+    await call('koikatsu_launch', { target })
+  } catch (e) {
+    const msg = String(e)
+    koikatsuFeedback.value = { tone: 'error', message: msg }
+    notifyError(msg)
+  }
+}
+
 onMounted(async () => {
   fallbackLocation.value = await defaultDesignLocation()
+  void refreshBlenderStatus()
+  void refreshKoikatsuStatus()
 })
 
 </script>

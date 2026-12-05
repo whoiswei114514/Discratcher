@@ -1,7 +1,9 @@
 //! Tauri shell: thin commands over disc-core. Long jobs run on blocking threads and report
 //! through events, so the window stays live.
 
+mod blender;
 mod community;
+mod koikatsu;
 
 use disc_core::artwork::{self, ArtworkAnalysis, Composition, Picture};
 use disc_core::composition;
@@ -20,12 +22,24 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Default)]
-struct Studio {
+pub(crate) struct Studio {
     cancel: Arc<AtomicBool>,
     /// Jobs holding a drive exclusively. Quitting waits for them to let go.
     holding: Arc<AtomicUsize>,
     /// Pictures decoded for the fallback preview, by path.
     pictures: Mutex<std::collections::HashMap<String, Arc<Picture>>>,
+    pub(crate) live_scene: Mutex<Option<serde_json::Value>>,
+    pub(crate) live_options: Mutex<Option<serde_json::Value>>,
+    pub(crate) live_design_dir: Mutex<Option<String>>,
+    pub(crate) live_preset_id: Mutex<Option<String>>,
+    pub(crate) bridge: std::sync::OnceLock<Arc<blender::BridgeState>>,
+}
+
+impl Studio {
+    pub(crate) fn bridge(&self) -> &Arc<blender::BridgeState> {
+        self.bridge
+            .get_or_init(|| Arc::new(blender::BridgeState::default()))
+    }
 }
 
 /// Long edge of the pictures the previews work from.
@@ -42,13 +56,13 @@ fn presets_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 /// Temp file then rename: a crash mid-write must not cost hours of measuring.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-fn user_presets(app: &AppHandle) -> Result<Vec<DiscGeometryPreset>, String> {
+pub(crate) fn user_presets(app: &AppHandle) -> Result<Vec<DiscGeometryPreset>, String> {
     match std::fs::read(presets_path(app)?) {
         Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("预设文件已损坏：{e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -517,7 +531,7 @@ async fn holo_load_mesh(path: String) -> Result<tauri::ipc::Response, String> {
     .map(tauri::ipc::Response::new)
 }
 
-fn solved_scene(
+pub(crate) fn solved_scene(
     scene: &disc_core::holo::model3d::Scene,
     options: &disc_core::holo::turntable::Options,
     preset: &DiscGeometryPreset,
@@ -867,6 +881,75 @@ async fn burn_iso_to_drive(
     .await
 }
 
+#[tauri::command]
+fn holo_sync_live_scene(
+    state: State<'_, Studio>,
+    scene: Option<serde_json::Value>,
+    design_dir: Option<String>,
+    preset_id: Option<String>,
+    options: Option<serde_json::Value>,
+) {
+    *state.live_scene.lock().unwrap() = scene.filter(|v| !v.is_null());
+    *state.live_design_dir.lock().unwrap() = design_dir;
+    *state.live_preset_id.lock().unwrap() = preset_id;
+    *state.live_options.lock().unwrap() = options.filter(|v| !v.is_null());
+}
+
+#[tauri::command]
+async fn blender_status(
+    app: AppHandle,
+    state: State<'_, Studio>,
+) -> Result<blender::BlenderStatus, String> {
+    let _ = state.bridge();
+    blocking(move || Ok(blender::get_status(&app))).await
+}
+
+#[tauri::command]
+async fn blender_set_path(
+    app: AppHandle,
+    path: String,
+) -> Result<blender::BlenderStatus, String> {
+    blocking(move || blender::set_blender_path(&app, path)).await
+}
+
+#[tauri::command]
+async fn blender_install_addon(app: AppHandle) -> Result<blender::BlenderStatus, String> {
+    blocking(move || blender::install_addon(&app)).await
+}
+
+#[tauri::command]
+async fn blender_import_blend(
+    app: AppHandle,
+    req: blender::BlendImportReq,
+) -> Result<serde_json::Value, String> {
+    blocking(move || blender::import_blend_file(&app, req)).await
+}
+
+#[tauri::command]
+async fn list_sequence_dir(dir: String) -> Result<Vec<String>, String> {
+    blocking(move || blender::list_sequence_dir(&dir)).await
+}
+
+#[tauri::command]
+async fn koikatsu_status(app: AppHandle) -> Result<koikatsu::KoikatsuStatus, String> {
+    blocking(move || Ok(koikatsu::get_status(&app))).await
+}
+
+#[tauri::command]
+async fn koikatsu_set_dir(app: AppHandle, path: String) -> Result<koikatsu::KoikatsuStatus, String> {
+    blocking(move || koikatsu::set_game_dir(&app, path)).await
+}
+
+#[tauri::command]
+async fn koikatsu_install_plugin(app: AppHandle) -> Result<koikatsu::KoikatsuStatus, String> {
+    blocking(move || koikatsu::install_plugin(&app)).await
+}
+
+#[tauri::command]
+async fn koikatsu_launch(app: AppHandle, target: String) -> Result<(), String> {
+    blocking(move || koikatsu::launch_game(&app, target)).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -875,6 +958,10 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Studio::default())
+        .setup(|app| {
+            blender::start(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             list_optical_drives,
             get_presets,
@@ -926,6 +1013,16 @@ pub fn run() {
             quit_app,
             cache_iso_path,
             remove_cached_iso,
+            holo_sync_live_scene,
+            blender_status,
+            blender_set_path,
+            blender_install_addon,
+            blender_import_blend,
+            list_sequence_dir,
+            koikatsu_status,
+            koikatsu_set_dir,
+            koikatsu_install_plugin,
+            koikatsu_launch,
         ])
         .on_window_event(|w, e| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = e {

@@ -67,6 +67,24 @@ export async function pickImage(): Promise<string | null> {
   return typeof r === 'string' ? r : null
 }
 
+export async function pickSequenceFiles(): Promise<string[]> {
+  if (mock) return ['/Users/demo/seq_0001.png', '/Users/demo/seq_0002.png', '/Users/demo/seq_0003.png', '/Users/demo/seq_0004.png']
+  const r = await open({
+    multiple: true,
+    filters: [{ name: t('dialog.imageFilter'), extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'tiff'] }],
+  })
+  return Array.isArray(r) ? r : typeof r === 'string' ? [r] : []
+}
+
+export async function pickBlenderExe(): Promise<string | null> {
+  if (mock) return 'D:\\SteamLibrary\\steamapps\\common\\Blender\\blender.exe'
+  const r = await open({
+    multiple: false,
+    filters: [{ name: 'Blender', extensions: ['exe', 'app', ''] }],
+  })
+  return typeof r === 'string' ? r : null
+}
+
 let mockModels = 0
 
 export async function pickModel(): Promise<string | null> {

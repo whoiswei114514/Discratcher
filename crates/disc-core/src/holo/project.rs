@@ -46,6 +46,16 @@ pub fn folder_state(dir: &Path) -> Result<FolderState, String> {
     }
 }
 
+fn sync_sequence_layer_paths(scene: &mut Scene) {
+    for pos in &mut scene.positions {
+        for item in &mut pos.items {
+            if let super::model3d::Item::Sequence(seq) = item {
+                seq.layer.path = seq.frames.first().cloned().unwrap_or_default();
+            }
+        }
+    }
+}
+
 /// Save `scene` into the design folder `dir`, making it if need be. Returns the scene as it now
 /// stands, its paths pointing at the copies inside the folder.
 pub fn save(dir: &Path, scene: &Scene) -> Result<Scene, String> {
@@ -70,10 +80,12 @@ pub fn save(dir: &Path, scene: &Scene) -> Result<Scene, String> {
     for path in kept.paths_mut() {
         *path = adopt(path)?;
     }
+    sync_sequence_layer_paths(&mut kept);
     let mut on_disk = kept.clone();
     for path in on_disk.paths_mut() {
         *path = relative(&dir, path);
     }
+    sync_sequence_layer_paths(&mut on_disk);
     let text = serde_json::to_vec_pretty(&on_disk).map_err(|e| e.to_string())?;
     let file = dir.join(DESIGN_FILE);
     let tmp = dir.join(format!("{DESIGN_FILE}.tmp"));
@@ -102,10 +114,22 @@ pub fn open(path: &Path) -> Result<(serde_json::Value, Option<PathBuf>), String>
         v => return Err(format!("不支持的场景版本：{}", v.map_or("?".into(), |v| v.to_string()))),
     }
     let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+    let resolve_str = |p: &str| -> Option<String> {
+        if !p.is_empty() && p != BUILTIN_SAMPLE_PATH && !Path::new(p).is_absolute() {
+            Some(dir.join(p).to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    };
     let resolve = |item: &mut serde_json::Value| {
-        if let Some(p) = item.get("path").and_then(|p| p.as_str()) {
-            if p != BUILTIN_SAMPLE_PATH && !Path::new(p).is_absolute() {
-                item["path"] = dir.join(p).to_string_lossy().into_owned().into();
+        if let Some(abs) = item.get("path").and_then(|p| p.as_str()).and_then(resolve_str) {
+            item["path"] = abs.into();
+        }
+        if let Some(frames) = item.get_mut("frames").and_then(|f| f.as_array_mut()) {
+            for frame in frames {
+                if let Some(abs) = frame.as_str().and_then(resolve_str) {
+                    *frame = abs.into();
+                }
             }
         }
     };
@@ -534,11 +558,13 @@ mod tests {
             mode: Default::default(),
             parallax: 2.0,
             tilt_deg: 0.0,
+            colour: false,
+            source_key: None,
         }
     }
 
     fn picture(path: &str, id: &str) -> SceneImage {
-        SceneImage { id: id.into(), name: "p".into(), width: 4, height: 4, colour: false, exposure: None, layer: Layer { path: path.into(), ..Layer::plain() } }
+        SceneImage { id: id.into(), name: "p".into(), width: 4, height: 4, colour: false, exposure: None, source_key: None, layer: Layer { path: path.into(), ..Layer::plain() } }
     }
 
     /// A model and the built-in star (which is never copied) at one position, a picture at another.
@@ -852,6 +878,76 @@ mod tests {
         assert!(resaved.positions[0].crops.len() == 1);
         assert!(moved.join("assets/m1.png").exists());
         assert!(!moved.join("assets/m2.png").exists());
+
+        for d in [outside, moved.parent().unwrap().to_path_buf()] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn sequence_frames_are_adopted_resolved_and_pruned() {
+        use crate::holo::model3d::SceneSequence;
+
+        let outside = dir("seq-outside");
+        let frames: Vec<String> = (0..4)
+            .map(|i| {
+                let p = outside.join(format!("f{i}.png"));
+                std::fs::write(&p, [i as u8 + 1, 2, 3]).unwrap();
+                p.to_string_lossy().into_owned()
+            })
+            .collect();
+
+        let pos = Position {
+            id: "a".into(),
+            name: String::new(),
+            phi_deg: 0.0,
+            crops: vec![],
+            neutral: None,
+            spin: false,
+            items: vec![Item::Sequence(SceneSequence {
+                id: "seq1".into(),
+                name: "Anim".into(),
+                visible: true,
+                frames: frames.clone(),
+                width: 16,
+                height: 16,
+                tilt_deg: 8.0,
+                colour: false,
+                exposure: None,
+                source_key: None,
+                layer: Layer { path: String::new(), ..Layer::plain() },
+            })],
+        };
+        let s = Scene::of(vec![pos]);
+        let design = dir("seq-design");
+        let saved = save(&design, &s).unwrap();
+        let design = design.canonicalize().unwrap();
+        let saved_seq = saved.sequences().next().unwrap();
+        assert_eq!(saved_seq.layer.path, saved_seq.frames[0]);
+        for i in 0..4 {
+            assert!(design.join(format!("assets/f{i}.png")).exists());
+        }
+        let written: serde_json::Value = serde_json::from_slice(&std::fs::read(design.join(DESIGN_FILE)).unwrap()).unwrap();
+        assert_eq!(written["positions"][0]["items"][0]["path"], "assets/f0.png");
+        assert_eq!(written["positions"][0]["items"][0]["frames"][3], "assets/f3.png");
+
+        let moved = dir("seq-moved").join("d");
+        std::fs::rename(&design, &moved).unwrap();
+        let (opened, _) = open(&moved).unwrap();
+        for i in 0..4 {
+            let fp = opened["positions"][0]["items"][0]["frames"][i].as_str().unwrap();
+            assert_eq!(std::fs::read(fp).unwrap(), [i as u8 + 1, 2, 3]);
+        }
+        let mut reopened: Scene = serde_json::from_value(opened).unwrap();
+        if let Item::Sequence(ref mut seq) = reopened.positions[0].items[0] {
+            seq.frames.truncate(2);
+        }
+        let resaved = save(&moved, &reopened).unwrap();
+        assert_eq!(resaved.sequences().next().unwrap().frames.len(), 2);
+        assert!(moved.join("assets/f0.png").exists());
+        assert!(moved.join("assets/f1.png").exists());
+        assert!(!moved.join("assets/f2.png").exists());
+        assert!(!moved.join("assets/f3.png").exists());
 
         for d in [outside, moved.parent().unwrap().to_path_buf()] {
             std::fs::remove_dir_all(d).unwrap();

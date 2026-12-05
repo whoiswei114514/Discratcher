@@ -31,7 +31,7 @@
 <script setup lang="ts">
 import { mdiAlertCircleOutline, mdiBookshelf, mdiCheckCircleOutline, mdiCogOutline, mdiHomeOutline, mdiLaserPointer, mdiProgressPencil, mdiRulerSquareCompass } from '@mdi/js'
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { call } from './api'
+import { call, on } from './api'
 import { REFERENCE_DVD_BIT_NM } from './holo/constants'
 import { say, t } from './i18n'
 import DiscStage from './components/DiscStage.vue'
@@ -40,7 +40,7 @@ import ThanksPrompt from './components/ThanksPrompt.vue'
 import { poseTuner } from './discPose'
 import UiIcon from './components/UiIcon.vue'
 import { useProcess } from './stores/process'
-import { useStudio, type View } from './stores/studio'
+import { useStudio, type BlenderImportPayload, type BlenderSceneCommand, type View } from './stores/studio'
 import { startUpdater } from './updater'
 import { reloadUserLocales } from './userLocales'
 import CalibrateView from './views/CalibrateView.vue'
@@ -91,7 +91,24 @@ const nav = computed<{ id: View; label: string; icon: string }[]>(() => [
   ...(jobIcon.value && process.request ? [{ id: 'process' as View, label: say(process.request.title), icon: jobIcon.value }] : []),
 ])
 let poll = 0
+let unmounted = false
+let unlistenBlenderImport: (() => void) | null = null
+let unlistenSceneCmd: (() => void) | null = null
 onMounted(async () => {
+  void on<BlenderImportPayload>('blender://import', (payload) => {
+    s.pendingBlenderImports.push(payload)
+    s.view = 'holo'
+  }).then((u) => {
+    if (unmounted) u()
+    else unlistenBlenderImport = u
+  })
+  void on<BlenderSceneCommand>('blender://scene-command', (cmd) => {
+    s.pendingSceneCommands.push(cmd)
+    s.view = 'holo'
+  }).then((u) => {
+    if (unmounted) u()
+    else unlistenSceneCmd = u
+  })
   void reloadUserLocales()
   await s.refreshPresets()
   await s.refreshDrives(true)
@@ -103,7 +120,12 @@ onMounted(async () => {
   }
   poll = window.setTimeout(tick, DRIVE_POLL_MS)
 })
-onBeforeUnmount(() => clearTimeout(poll))
+onBeforeUnmount(() => {
+  unmounted = true
+  clearTimeout(poll)
+  unlistenBlenderImport?.()
+  unlistenSceneCmd?.()
+})
 </script>
 
 <style scoped>

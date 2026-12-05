@@ -339,6 +339,86 @@ export async function call(cmd: string, a: Record<string, any>): Promise<unknown
       }
       throw '这个文件夹不是设计'
     }
+    case 'holo_sync_live_scene':
+      return null
+    case 'blender_status':
+      return {
+        bridgeRunning: true,
+        port: 47821,
+        bridgeUrl: 'http://127.0.0.1:47821',
+        mcpUrl: 'http://127.0.0.1:47821/mcp',
+        lastError: null,
+        blenderPath: 'D:\\SteamLibrary\\steamapps\\common\\Blender\\blender.exe',
+        blenderDetected: true,
+        addonInstalled: false,
+        addonDir: 'C:\\Users\\demo\\AppData\\Roaming\\Blender Foundation\\Blender\\4.5\\scripts\\addons\\discratcher_bridge',
+      }
+    case 'blender_set_path':
+      return {
+        bridgeRunning: true,
+        port: 47821,
+        bridgeUrl: 'http://127.0.0.1:47821',
+        mcpUrl: 'http://127.0.0.1:47821/mcp',
+        lastError: null,
+        blenderPath: String(a.path ?? ''),
+        blenderDetected: true,
+        addonInstalled: false,
+        addonDir: 'C:\\Users\\demo\\AppData\\Roaming\\Blender Foundation\\Blender\\4.5\\scripts\\addons\\discratcher_bridge',
+      }
+    case 'blender_install_addon':
+      return {
+        bridgeRunning: true,
+        port: 47821,
+        bridgeUrl: 'http://127.0.0.1:47821',
+        mcpUrl: 'http://127.0.0.1:47821/mcp',
+        lastError: null,
+        blenderPath: 'D:\\SteamLibrary\\steamapps\\common\\Blender\\blender.exe',
+        blenderDetected: true,
+        addonInstalled: true,
+        addonDir: 'C:\\Users\\demo\\AppData\\Roaming\\Blender Foundation\\Blender\\4.5\\scripts\\addons\\discratcher_bridge',
+      }
+    case 'blender_import_blend': {
+      const payload = { ok: true, kind: 'model', path: '/Users/demo/star.obj', name: a.req?.name ?? 'blend' }
+      emit('blender://import', payload)
+      return payload
+    }
+    case 'list_sequence_dir':
+      return ['/Users/demo/seq_0001.png', '/Users/demo/seq_0002.png', '/Users/demo/seq_0003.png', '/Users/demo/seq_0004.png']
+    case 'koikatsu_status':
+      return {
+        gameDir: 'E:\\恋活\\KoikatsuSunshine',
+        gameDetected: true,
+        studioExe: 'E:\\恋活\\KoikatsuSunshine\\CharaStudio.exe',
+        gameExe: 'E:\\恋活\\KoikatsuSunshine\\KoikatsuSunshine.exe',
+        bepinexInstalled: true,
+        pluginInstalled: false,
+        pluginPath: null,
+        cscAvailable: true,
+      }
+    case 'koikatsu_set_dir':
+      return {
+        gameDir: String(a.path ?? ''),
+        gameDetected: true,
+        studioExe: `${String(a.path ?? '')}\\CharaStudio.exe`,
+        gameExe: `${String(a.path ?? '')}\\KoikatsuSunshine.exe`,
+        bepinexInstalled: true,
+        pluginInstalled: false,
+        pluginPath: null,
+        cscAvailable: true,
+      }
+    case 'koikatsu_install_plugin':
+      return {
+        gameDir: 'E:\\恋活\\KoikatsuSunshine',
+        gameDetected: true,
+        studioExe: 'E:\\恋活\\KoikatsuSunshine\\CharaStudio.exe',
+        gameExe: 'E:\\恋活\\KoikatsuSunshine\\KoikatsuSunshine.exe',
+        bepinexInstalled: true,
+        pluginInstalled: true,
+        pluginPath: 'E:\\恋活\\KoikatsuSunshine\\BepInEx\\plugins\\DiscratcherBridge\\DiscratcherKoikatsuBridge.dll',
+        cscAvailable: true,
+      }
+    case 'koikatsu_launch':
+      return null
     case 'cache_iso_path': return `/cache/${a.name}`
     case 'burn_iso_to_drive':
       stop = false

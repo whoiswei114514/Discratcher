@@ -28,6 +28,7 @@ import {
   AmbientLight,
   BufferGeometry,
   CircleGeometry,
+  ClampToEdgeWrapping,
   Color,
   type ColorSpace,
   Euler,
@@ -54,11 +55,14 @@ import {
   PerspectiveCamera,
   Plane,
   Raycaster,
+  RepeatWrapping,
   RingGeometry,
   Scene,
   ShaderMaterial,
   LinearSRGBColorSpace,
   ShadowMaterial,
+  SRGBColorSpace,
+  Texture,
   Uint32BufferAttribute,
   Vector2,
   Vector3,
@@ -94,7 +98,7 @@ import {
   type PictureHandleKind,
 } from '../holo/pictureFrame'
 import type { DisplayMeshData } from '../holo/sampleMesh'
-import { round1, type HoloImage, type HoloPosition, type HoloSceneObject, type HoloShapeCrop, type Placed } from '../holo/scene'
+import { round1, type HoloImage, type HoloPosition, type HoloSceneObject, type HoloSequence, type HoloShapeCrop, type Placed } from '../holo/scene'
 
 /** What the viewport draws: each model and picture with the position holding it. */
 type Model = Placed<HoloSceneObject>
@@ -161,7 +165,7 @@ const DATA_TRACK_MM = 1.2
 /** Where pictures and models may be drawn from: past the data ring, if there is one. */
 const pictureInner = () => Math.max(props.innerRadiusMm, props.dataOuterMm ?? 0)
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   objects: Model[]
   positions: HoloPosition[]
   positionId: string
@@ -181,6 +185,8 @@ const props = defineProps<{
   previewT: number
   /** The flat positions' pictures, and their thumbnails by path. */
   images: Picture[]
+  /** Optional tilt-driven animation sequences drawn onto the disc at `previewT`. */
+  sequences?: Placed<HoloSequence>[]
   thumbnails: Record<string, string>
   selectedImageId: string | null
   /** Selected shape crop (circle, polygon, mask) shown with 2D disc handles. */
@@ -191,7 +197,9 @@ const props = defineProps<{
   groupIds: string[]
   /** What the zones on the disc show. */
   zones: ZoneKind
-}>()
+}>(), {
+  sequences: () => [],
+})
 
 const emit = defineEmits<{
   select: [id: string | null]
@@ -265,6 +273,7 @@ let lastFrameMs = 0
 type ObjectEntry = { mesh: Mesh; ghost: Mesh; wrapper: Group; path: string }
 const objectMeshes = new Map<string, ObjectEntry>()
 const geometryCache = new Map<string, BufferGeometry>()
+const textureCache = new Map<string, Texture>()
 const matPos = new Matrix4()
 const matNeg = new Matrix4()
 const matT = new Matrix4()
@@ -563,11 +572,75 @@ function getOrCreateGeometry(path: string, data: DisplayMeshData): BufferGeometr
   geo = new BufferGeometry()
   geo.setAttribute('position', new Float32BufferAttribute(data.positions, 3))
   geo.setAttribute('normal', new Float32BufferAttribute(data.normals, 3))
+  const vCount = data.positions.length / 3
+  if (data.uvs && data.uvs.length === vCount * 2) {
+    geo.setAttribute('uv', new Float32BufferAttribute(data.uvs, 2))
+  }
+  if (data.colors && data.colors.length === data.positions.length) {
+    geo.setAttribute('color', new Float32BufferAttribute(data.colors, 3))
+  }
   geo.setIndex(new Uint32BufferAttribute(data.indices, 1))
   geo.computeBoundingSphere()
   geo.computeBoundingBox()
   geometryCache.set(path, geo)
   return geo
+}
+
+function getOrCreateTexture(path: string, data: DisplayMeshData): Texture | null {
+  if (!data.atlasPng || data.atlasPng.byteLength === 0) return null
+  const existing = textureCache.get(path)
+  if (existing) return existing
+  const tex = new Texture()
+  tex.flipY = false
+  tex.colorSpace = SRGBColorSpace
+  tex.wrapS = tex.wrapT = data.singleTextureRepeat ? RepeatWrapping : ClampToEdgeWrapping
+  textureCache.set(path, tex)
+  const blob = new Blob([new Uint8Array(data.atlasPng)], { type: 'image/png' })
+  if (typeof createImageBitmap === 'function') {
+    void createImageBitmap(blob)
+      .then((bmp) => {
+        if (textureCache.get(path) !== tex) {
+          bmp.close()
+          return
+        }
+        tex.image = bmp
+        tex.needsUpdate = true
+      })
+      .catch(() => {})
+  } else {
+    const url = URL.createObjectURL(blob)
+    const img = new Image()
+    img.onload = () => {
+      URL.revokeObjectURL(url)
+      if (textureCache.get(path) !== tex) return
+      tex.image = img
+      tex.needsUpdate = true
+    }
+    img.onerror = () => URL.revokeObjectURL(url)
+    img.src = url
+  }
+  return tex
+}
+
+function sequenceFrameIndex(seq: HoloSequence, t: number): number {
+  if (seq.frames.length <= 1) return 0
+  return Math.min(seq.frames.length - 1, Math.max(0, Math.round(t * (seq.frames.length - 1))))
+}
+
+function activePictures(): Picture[] {
+  if (!props.sequences.length) return props.images
+  const seqPics: Picture[] = []
+  for (const seq of props.sequences) {
+    if (!seq.visible || !seq.frames.length) continue
+    const framePath = seq.frames[sequenceFrameIndex(seq, props.previewT)]
+    if (!framePath) continue
+    seqPics.push({
+      ...seq,
+      kind: 'picture',
+      path: framePath,
+    })
+  }
+  return seqPics.length ? [...props.images, ...seqPics] : props.images
 }
 
 watch(themeTick, () => applyThemeColors())
@@ -594,20 +667,45 @@ function updateObjectMaterials() {
   for (const [id, entry] of objectMeshes) {
     const mat = entry.mesh.material as MeshStandardMaterial
     const selected = id === props.selectedId
+    const obj = props.objects.find((o) => o.id === id)
+    const data = obj ? props.meshes.get(obj.path) : undefined
     // Another position's objects are only there to be kept clear of.
-    const here = props.objects.find((o) => o.id === id)?.positionId === props.positionId
+    const here = obj?.positionId === props.positionId
     mat.transparent = !here
     mat.opacity = here ? 1 : 0.22
     mat.depthWrite = here
     entry.mesh.castShadow = here
-    if (selected) {
-      mat.color.setHex(themeColor('--oc-3d-model-selected'))
-      mat.emissive.setHex(themeColor('--oc-accent'))
-      mat.emissiveIntensity = 0.18
+
+    const useColor = !!data?.hasColor
+    const tex = useColor && data?.atlasPng ? getOrCreateTexture(entry.path, data) : null
+    const prevVertexColors = mat.vertexColors
+    const prevHasMap = !!mat.map
+    if (useColor) {
+      mat.vertexColors = !!data?.colors
+      mat.map = tex
+      mat.color.setHex(0xffffff)
+      if (selected) {
+        mat.emissive.setHex(themeColor('--oc-accent'))
+        mat.emissiveIntensity = 0.18
+      } else {
+        mat.emissive.setHex(0)
+        mat.emissiveIntensity = 0
+      }
     } else {
-      mat.color.setHex(themeColor('--oc-3d-model-rest'))
-      mat.emissive.setHex(0)
-      mat.emissiveIntensity = 0
+      mat.vertexColors = false
+      mat.map = null
+      if (selected) {
+        mat.color.setHex(themeColor('--oc-3d-model-selected'))
+        mat.emissive.setHex(themeColor('--oc-accent'))
+        mat.emissiveIntensity = 0.18
+      } else {
+        mat.color.setHex(themeColor('--oc-3d-model-rest'))
+        mat.emissive.setHex(0)
+        mat.emissiveIntensity = 0
+      }
+    }
+    if (mat.vertexColors !== prevVertexColors || !!mat.map !== prevHasMap) {
+      mat.needsUpdate = true
     }
   }
 }
@@ -725,6 +823,21 @@ function syncObjects() {
     if (!props.positions.some((p) => p.id === id)) {
       g.removeFromParent()
       positionGroups.delete(id)
+    }
+  }
+  const activePaths = new Set(props.objects.map((o) => o.path))
+  for (const [path, geo] of geometryCache) {
+    if (!activePaths.has(path)) {
+      geo.dispose()
+      geometryCache.delete(path)
+    }
+  }
+  for (const [path, tex] of textureCache) {
+    if (!activePaths.has(path)) {
+      const img = tex.image as { close?: () => void } | undefined
+      if (img && typeof img.close === 'function') img.close()
+      tex.dispose()
+      textureCache.delete(path)
     }
   }
   turnGroups()
@@ -1007,7 +1120,7 @@ let groupStart: {
 } | null = null
 
 const groupModels = () => props.objects.filter((o) => props.groupIds.includes(o.id) && o.visible && o.positionId === props.positionId)
-const groupPictures = () => props.images.filter((i) => props.groupIds.includes(i.id) && i.positionId === props.positionId)
+const groupPictures = () => activePictures().filter((i) => props.groupIds.includes(i.id) && i.positionId === props.positionId)
 const groupActive = () => props.groupIds.length > 1 && groupModels().length + groupPictures().length > 1
 const pictureAcross = () => 2 * props.outerRadiusMm
 
@@ -1109,7 +1222,7 @@ function moveGroup() {
 
 function syncPictureFrame() {
   if (pictureDrag) return
-  const img = groupActive() ? undefined : props.images.find((i) => i.id === props.selectedImageId && i.positionId === props.positionId)
+  const img = groupActive() ? undefined : activePictures().find((i) => i.id === props.selectedImageId && i.positionId === props.positionId)
   const crop = img ? null : selectedShapeCrop()
   const target = img ? pictureTargetFor(img) : crop ? cropTargetFor(crop) : null
   pictureFrame?.sync(target)
@@ -1126,7 +1239,7 @@ function syncGizmoAttachment() {
     return
   }
   // Selected flat pictures and editable crop shapes use the 2D disc-plane frame instead of 3D TransformControls.
-  const selectedImg = props.images.find((i) => i.id === props.selectedImageId && i.positionId === props.positionId)
+  const selectedImg = activePictures().find((i) => i.id === props.selectedImageId && i.positionId === props.positionId)
   if ((selectedImg && pictures?.meshOf(selectedImg.id)) || selectedShapeCrop()) {
     detachGizmosFrom()
     return
@@ -1333,7 +1446,7 @@ function pickImageId(e: PointerEvent): string | null {
   if (!camera || !pictures) return null
   updatePointerNdc(e)
   raycaster.setFromCamera(pointerNdc, camera)
-  const hits = raycaster.intersectObjects(pictures.pickable(props.positionId, props.images), false)
+  const hits = raycaster.intersectObjects(pictures.pickable(props.positionId, activePictures()), false)
   const group = groupFor(props.positionId)
   group.updateMatrixWorld(true)
   const pos = currentPosition()
@@ -1591,7 +1704,7 @@ function onPointerDown(e: PointerEvent) {
         : handle === 'l' || handle === 'r' ? 'stretchX'
         : handle === 't' || handle === 'b' ? 'stretchY'
         : 'scale'
-      const img = props.images.find((i) => i.id === props.selectedImageId && i.positionId === props.positionId)
+      const img = activePictures().find((i) => i.id === props.selectedImageId && i.positionId === props.positionId)
       const target = img ? frameTargetFromImage(img) : activeCrop ? frameTargetFromCrop(activeCrop) : null
       if (target) {
         beginFrameDrag(e, target, mode, handle)
@@ -1609,7 +1722,7 @@ function onPointerDown(e: PointerEvent) {
     const imageId = pickImageId(e)
     if (imageId) {
       if (imageId !== props.selectedImageId) emit('select-image', imageId)
-      const img = props.images.find((i) => i.id === imageId && i.positionId === props.positionId)
+      const img = activePictures().find((i) => i.id === imageId && i.positionId === props.positionId)
       const target = img ? frameTargetFromImage(img) : null
       if (img && target) {
         pictureFrame?.sync(pictureTargetFor(img))
@@ -1899,7 +2012,10 @@ watch(() => [props.mode, props.snap], () => {
   syncGizmoModeAndSnap()
   syncGizmoAttachment()
 })
-watch(() => props.previewT, () => syncMotionTransforms())
+watch(() => props.previewT, () => {
+  syncMotionTransforms()
+  syncPictures()
+})
 watch(() => [props.objects, props.meshes, props.selectedId, props.selectedImageId, props.selectedCropId, props.isolate, props.positions, props.positionId, props.groupIds], () => syncObjects(), { deep: true })
 
 /** The selected model's or picture's id, when only it is to be shown. */
@@ -1914,7 +2030,7 @@ function syncPictures() {
   if (pictureDrag?.targetKind === 'image') return
   cropMasks?.sync(props.positions, props.thumbnails)
   pictures?.sync({
-    images: props.images, positions: props.positions, positionId: props.positionId, thumbnails: props.thumbnails,
+    images: activePictures(), positions: props.positions, positionId: props.positionId, thumbnails: props.thumbnails,
     cropFor: (id) => cropMasks!.get(id),
     // The 2D manipulation frame renders the selection outline and handles.
     selectedId: null, pickedId: props.selectedImageId, only: isolated(), innerRadiusMm: pictureInner(), outerRadiusMm: props.outerRadiusMm,
@@ -1924,7 +2040,7 @@ function syncPictures() {
   syncGizmoAttachment()
 }
 
-watch(() => [props.images, props.thumbnails, props.selectedId, props.selectedImageId, props.selectedCropId, props.isolate, props.positions, props.positionId, props.innerRadiusMm, props.dataOuterMm, props.outerRadiusMm], syncPictures, { deep: true })
+watch(() => [props.images, props.sequences, props.thumbnails, props.selectedId, props.selectedImageId, props.selectedCropId, props.isolate, props.positions, props.positionId, props.innerRadiusMm, props.dataOuterMm, props.outerRadiusMm], syncPictures, { deep: true })
 
 onBeforeUnmount(() => {
   canvas.value?.removeEventListener('pointermove', onGizmoHoverPriority)
@@ -1953,6 +2069,12 @@ onBeforeUnmount(() => {
     geo.dispose()
   }
   geometryCache.clear()
+  for (const tex of textureCache.values()) {
+    const img = tex.image as { close?: () => void } | undefined
+    if (img && typeof img.close === 'function') img.close()
+    tex.dispose()
+  }
+  textureCache.clear()
   ringLineMats.forEach((m) => m.dispose())
   discBaseMat?.dispose()
   shadowMat?.dispose()

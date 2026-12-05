@@ -67,6 +67,8 @@ const COLOUR_WARM_QP_TOL2: f64 = 1e-8;
 /// FISTA squared-step tolerance for each Oklab Gauss-Newton QP subproblem (`||dw||_2 < 1e-5`,
 /// well below single-frame quantization and leaving `colour_bench` unchanged at the 4th decimal).
 const COLOUR_GN_QP_TOL2: f64 = 1e-10;
+/// Default chroma weight for colour 3D models and colour sequences.
+pub const DEFAULT_COLOUR_CHROMA: f64 = 2.5;
 /// Default target brightness scale for colour pictures.
 pub const DEFAULT_PICTURE_EXPOSURE: f64 = 1.0;
 /// The lamp, in the viewer's frame: right, up, towards the viewer.
@@ -168,7 +170,14 @@ pub fn default_neutral(mode: model3d::Mode, opts: &Options) -> f64 {
 /// The options a position's models of `mode` are solved with: its own neutral colour, and for
 /// transform animation no evenness outside the sweep and a fixed exposure.
 fn position_options(pos: &Position, mode: model3d::Mode, opts: &Options) -> Options {
-    let chroma_weight = pos.neutral.unwrap_or_else(|| default_neutral(mode, opts)).max(0.0);
+    position_options_for(pos, mode, false, opts)
+}
+
+fn position_options_for(pos: &Position, mode: model3d::Mode, colour: bool, opts: &Options) -> Options {
+    let chroma_weight = pos
+        .neutral
+        .unwrap_or_else(|| if colour { DEFAULT_COLOUR_CHROMA } else { default_neutral(mode, opts) })
+        .max(0.0);
     match mode {
         model3d::Mode::Real => Options { chroma_weight, ..opts.clone() },
         model3d::Mode::Transform => Options { chroma_weight, wide: 0.0, exposure: TRANSFORM_EXPOSURE, ..opts.clone() },
@@ -233,7 +242,7 @@ fn place_normalized_with(norm: &Mesh, obj: &SceneObject, transform: Option<&[f64
     let at_z = obj.position_mm[2] + transform.map_or(0.0, |t| t[11]);
     settle(&mut m, at_z, thickness_mm);
     let tris = m.tris.into_iter().map(|tri| tri.map(|v| Vertex { pos: turn(v.pos, angle), normal: turn(v.normal, angle), ..v })).collect();
-    Mesh { tris }
+    Mesh { tris, tri_tex: m.tri_tex, textures: m.textures }
 }
 
 /// An object's mesh in the disc frame, with an optional scene-space transform `T` applied about
@@ -295,12 +304,13 @@ fn shape_of(o: &SceneObject) -> f64 {
     }
 }
 
-/// A position's visible models that are solved together: one mode, one parallax or tilt. Within
-/// it the list order decides, view by view, which is in front.
+/// A position's visible models that are solved together: one mode, one parallax or tilt, one colour flag.
+/// Within it the list order decides, view by view, which is in front.
 struct Group<'a> {
     at: usize,
     mode: model3d::Mode,
     shape: f64,
+    colour: bool,
     /// Top first.
     objects: Vec<&'a SceneObject>,
     /// Its top member's place in the position's list.
@@ -316,9 +326,9 @@ fn groups(positions: &[Position]) -> Vec<Group<'_>> {
                 continue;
             }
             let shape = shape_of(o);
-            match out.iter_mut().find(|g| g.at == at && g.mode == o.mode && g.shape == shape) {
+            match out.iter_mut().find(|g| g.at == at && g.mode == o.mode && g.shape == shape && g.colour == o.colour) {
                 Some(g) => g.objects.push(o),
-                None => out.push(Group { at, mode: o.mode, shape, objects: vec![o], rank }),
+                None => out.push(Group { at, mode: o.mode, shape, colour: o.colour, objects: vec![o], rank }),
             }
         }
     }
@@ -346,6 +356,32 @@ fn position_targets(pos: &Position, mode: model3d::Mode, shape: f64, objects: &[
 
 #[allow(clippy::too_many_arguments)]
 fn position_targets_n(pos: &Position, mode: model3d::Mode, shape: f64, objects: &[&SceneObject], lamp_mm: V3, opts: &Options, preset: &DiscGeometryPreset, views: usize) -> Result<Vec<Vec<f32>>, String> {
+    render_group_views(pos, mode, shape, objects, lamp_mm, opts, preset, views, ink::draw, ink::draw_ortho)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn position_targets_rgb_n(pos: &Position, mode: model3d::Mode, shape: f64, objects: &[&SceneObject], lamp_mm: V3, opts: &Options, preset: &DiscGeometryPreset, views: usize) -> Result<Vec<Vec<[f32; 3]>>, String> {
+    render_group_views(pos, mode, shape, objects, lamp_mm, opts, preset, views, ink::draw_rgb, ink::draw_ortho_rgb)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_group_views<T, F1, F2>(
+    pos: &Position,
+    mode: model3d::Mode,
+    shape: f64,
+    objects: &[&SceneObject],
+    lamp_mm: V3,
+    opts: &Options,
+    preset: &DiscGeometryPreset,
+    views: usize,
+    draw_persp: F1,
+    draw_ortho: F2,
+) -> Result<Vec<Vec<T>>, String>
+where
+    T: Send,
+    F1: Fn(&[(Mesh, ink::Style)], &[u32], V3, f64, usize, f64, f64) -> Vec<T> + Sync,
+    F2: Fn(&[(Mesh, ink::Style)], &[u32], f64, usize, f64, f64) -> Vec<T> + Sync,
+{
     let angle = pos.phi_deg.to_radians();
     let n = opts.grid;
     let denom = (views - 1).max(1) as f64;
@@ -368,7 +404,7 @@ fn position_targets_n(pos: &Position, mode: model3d::Mode, shape: f64, objects: 
                 .collect();
             Ok(drawn
                 .par_iter()
-                .map(|e| ink::draw(&mesh, &ranks, *e, angle, n, preset.inner_radius_mm, preset.outer_radius_mm))
+                .map(|e| draw_persp(&mesh, &ranks, *e, angle, n, preset.inner_radius_mm, preset.outer_radius_mm))
                 .collect())
         }
         model3d::Mode::Transform => Ok((0..views)
@@ -383,7 +419,7 @@ fn position_targets_n(pos: &Position, mode: model3d::Mode, shape: f64, objects: 
                         (place_normalized_with(norm, o, Some(&m), angle, THICKNESS_MM), o.style)
                     })
                     .collect();
-                ink::draw_ortho(&mesh, &ranks, angle, n, preset.inner_radius_mm, preset.outer_radius_mm)
+                draw_ortho(&mesh, &ranks, angle, n, preset.inner_radius_mm, preset.outer_radius_mm)
             })
             .collect()),
     }
@@ -492,11 +528,124 @@ fn solve_patch(
     Patch { cells: lit, weights }
 }
 
+fn solve_patch_rgb(
+    poses: &[(V3, V3)],
+    wide_poses: &[(V3, V3, usize)],
+    sharp_rgb: &[Vec<[f32; 3]>],
+    blend: bool,
+    opts: &Options,
+    resp: &Responses,
+    preset: &DiscGeometryPreset,
+) -> Patch {
+    let views = poses.len();
+    assert_eq!(sharp_rgb.len(), views);
+    let n = opts.grid;
+    let k = resp.options;
+    let plain = k - 1;
+    const BLEND: [f32; 5] = [0.1, 0.23, 0.34, 0.23, 0.1];
+    let target = |v: usize, c: usize| -> [f32; 3] {
+        if !blend {
+            return sharp_rgb[v][c];
+        }
+        let (mut s, mut w) = ([0.0f32; 3], 0.0f32);
+        for (d, &wd) in BLEND.iter().enumerate() {
+            let i = v as isize + d as isize - 2;
+            if i >= 0 && (i as usize) < views {
+                let px = sharp_rgb[i as usize][c];
+                for ch in 0..3 {
+                    s[ch] += wd * px[ch];
+                }
+                w += wd;
+            }
+        }
+        [s[0] / w, s[1] / w, s[2] / w]
+    };
+    let lit: Vec<u32> = (0..n * n)
+        .filter(|&c| sharp_rgb.iter().any(|v| v[c][0].max(v[c][1]).max(v[c][2]) > LIT))
+        .map(|c| c as u32)
+        .collect();
+    let luma = |p: [f32; 3]| 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64;
+    let colour = opts.chroma_weight.max(0.0).sqrt();
+    let weights: Vec<f32> = lit
+        .par_iter()
+        .flat_map_iter(|&c| {
+            let c = c as usize;
+            let x = (((c % n) as f64 + 0.5) / n as f64 - 0.5) * 2.0 * preset.outer_radius_mm;
+            let y = (((c / n) as f64 + 0.5) / n as f64 - 0.5) * 2.0 * preset.outer_radius_mm;
+            let (mut g, mut h) = (vec![0.0f64; k * k], vec![0.0f64; k]);
+            let mut row = vec![0.0f64; k];
+            let mut add = |row: &[f64], b: f64| {
+                for p in 0..k {
+                    h[p] += row[p] * b;
+                    let (a, g) = (row[p], &mut g[p * k + p..(p + 1) * k]);
+                    for (g, r) in g.iter_mut().zip(&row[p..]) {
+                        *g += a * r;
+                    }
+                }
+            };
+            for (v, (eye, lamp)) in poses.iter().enumerate() {
+                let (gt, gr) = scene::g_at(&scene::Scene { light_mm: *lamp, camera_mm: *eye, ..Default::default() }, x, y);
+                let cols: Vec<[f32; 3]> = (0..k).map(|j| resp.at(j, gt, gr)).collect();
+                let plain_y = luma(cols[plain]);
+                let tgt = target(v, c);
+                let tgt_lin = [tgt[0] as f64 * opts.exposure, tgt[1] as f64 * opts.exposure, tgt[2] as f64 * opts.exposure];
+                let tgt_luma = 0.2126 * tgt_lin[0] + 0.7152 * tgt_lin[1] + 0.0722 * tgt_lin[2];
+                for j in 0..k {
+                    row[j] = (1.0 - PLAIN_LEAK) * luma(cols[j]);
+                }
+                add(&row, (tgt_luma - PLAIN_LEAK * plain_y).max(0.0));
+                if colour > 0.0 && tgt_luma > 1e-6 {
+                    for ch in 0..3 {
+                        for j in 0..k {
+                            row[j] = colour * (1.0 - PLAIN_LEAK) * (cols[j][ch] as f64 - luma(cols[j]));
+                        }
+                        let tgt_chroma = tgt_lin[ch] - tgt_luma;
+                        add(&row, colour * (tgt_chroma - PLAIN_LEAK * (cols[plain][ch] as f64 - plain_y)));
+                    }
+                }
+            }
+            if opts.wide > 0.0 && !wide_poses.is_empty() {
+                for &(eye, lamp, ref_v) in wide_poses {
+                    let tgt = target(ref_v, c);
+                    let tgt_lin = [tgt[0] as f64 * opts.exposure, tgt[1] as f64 * opts.exposure, tgt[2] as f64 * opts.exposure];
+                    let tgt_luma = 0.2126 * tgt_lin[0] + 0.7152 * tgt_lin[1] + 0.0722 * tgt_lin[2];
+                    let (gt, gr) = scene::g_at(&scene::Scene { light_mm: lamp, camera_mm: eye, ..Default::default() }, x, y);
+                    let cols: Vec<[f32; 3]> = (0..k).map(|j| resp.at(j, gt, gr)).collect();
+                    let plain_y = luma(cols[plain]);
+                    let t = tgt_luma.min(plain_y);
+                    for j in 0..k {
+                        row[j] = opts.wide * (1.0 - PLAIN_LEAK) * luma(cols[j]);
+                    }
+                    add(&row, opts.wide * (t - PLAIN_LEAK * plain_y).max(0.0));
+                    if colour > 0.0 && t > 1e-6 {
+                        let scale = if tgt_luma > 1e-12 { t / tgt_luma } else { 0.0 };
+                        for ch in 0..3 {
+                            for j in 0..k {
+                                row[j] = opts.wide * colour * (1.0 - PLAIN_LEAK) * (cols[j][ch] as f64 - luma(cols[j]));
+                            }
+                            let tgt_chroma = (tgt_lin[ch] - tgt_luma) * scale;
+                            add(&row, opts.wide * colour * (tgt_chroma - PLAIN_LEAK * (cols[plain][ch] as f64 - plain_y)));
+                        }
+                    }
+                }
+            }
+            for p in 0..k {
+                for q in 0..p {
+                    g[p * k + q] = g[q * k + p];
+                }
+            }
+            design::solve_simplex_qp(&g, &h, k).into_iter().map(|w| w as f32)
+        })
+        .collect();
+    Patch { cells: lit, weights }
+}
+
 /// Solve `objects` (top first) of one position together, in `mode` with `shape` its parallax
 /// boost or tilt.
 #[allow(clippy::too_many_arguments)]
 fn solve_position(pos: &Position, mode: model3d::Mode, shape: f64, objects: &[&SceneObject], lamp_mm: V3, opts: &Options, resp: &Responses, preset: &DiscGeometryPreset) -> Result<Patch, String> {
     let angle = pos.phi_deg.to_radians();
+    let colour = objects.first().is_some_and(|o| o.colour);
     match mode {
         model3d::Mode::Real => {
             let poses: Vec<(V3, V3)> = (0..VIEWS)
@@ -514,13 +663,23 @@ fn solve_position(pos: &Position, mode: model3d::Mode, shape: f64, objects: &[&S
             } else {
                 vec![]
             };
-            let sharp = position_targets(pos, mode, shape, objects, lamp_mm, opts, preset)?;
-            Ok(solve_patch(&poses, &wide_poses, &sharp, true, opts, resp, preset))
+            if colour {
+                let sharp = position_targets_rgb_n(pos, mode, shape, objects, lamp_mm, opts, preset, VIEWS)?;
+                Ok(solve_patch_rgb(&poses, &wide_poses, &sharp, true, opts, resp, preset))
+            } else {
+                let sharp = position_targets(pos, mode, shape, objects, lamp_mm, opts, preset)?;
+                Ok(solve_patch(&poses, &wide_poses, &sharp, true, opts, resp, preset))
+            }
         }
         model3d::Mode::Transform => {
             let poses = transform_poses(opts, lamp_mm, shape, angle);
-            let sharp = position_targets(pos, mode, shape, objects, lamp_mm, opts, preset)?;
-            Ok(solve_patch(&poses, &[], &sharp, false, opts, resp, preset))
+            if colour {
+                let sharp = position_targets_rgb_n(pos, mode, shape, objects, lamp_mm, opts, preset, TRANSFORM_VIEWS)?;
+                Ok(solve_patch_rgb(&poses, &[], &sharp, false, opts, resp, preset))
+            } else {
+                let sharp = position_targets(pos, mode, shape, objects, lamp_mm, opts, preset)?;
+                Ok(solve_patch(&poses, &[], &sharp, false, opts, resp, preset))
+            }
         }
     }
 }
@@ -771,6 +930,108 @@ pub(crate) fn solve_colour_cell(
     w.into_iter().map(|v| v as f32).collect()
 }
 
+struct SeqItem<'a> {
+    at: usize,
+    rank: usize,
+    seq: &'a model3d::SceneSequence,
+}
+
+fn load_sequence_frame(path: &str) -> Result<Arc<crate::artwork::Picture>, String> {
+    const KEEP: usize = 64;
+    type FrameKey = (String, Option<std::time::SystemTime>);
+    static FRAME_CACHE: Mutex<Vec<(FrameKey, Arc<crate::artwork::Picture>)>> = Mutex::new(Vec::new());
+
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let key: FrameKey = (path.to_string(), modified);
+    {
+        let cache = FRAME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, pic)) = cache.iter().find(|(k, _)| *k == key) {
+            return Ok(pic.clone());
+        }
+    }
+    let pic = Arc::new(crate::artwork::Picture::load(std::path::Path::new(path), Some(1024))?);
+    let mut cache = FRAME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(k, _)| k.0 != key.0);
+    if cache.len() >= KEEP {
+        cache.remove(0);
+    }
+    cache.push((key, pic.clone()));
+    Ok(pic)
+}
+
+fn solve_sequence_patch(
+    pos: &Position,
+    seq: &model3d::SceneSequence,
+    poses: &[(V3, V3)],
+    seq_opts: &Options,
+    resp: &Responses,
+    preset: &DiscGeometryPreset,
+) -> Result<Patch, String> {
+    let views = poses.len();
+    let frames: Vec<Arc<crate::artwork::Picture>> = seq
+        .frames
+        .iter()
+        .map(|p| load_sequence_frame(p))
+        .collect::<Result<_, _>>()?;
+    let n = seq_opts.grid;
+    let phi_rad = pos.phi_deg.to_radians();
+    let across = 2.0 * preset.outer_radius_mm;
+
+    if !seq.colour {
+        let sharp: Vec<Vec<f32>> = (0..views)
+            .into_par_iter()
+            .map(|v| {
+                let idx = if views <= 1 {
+                    0
+                } else {
+                    (v * (frames.len() - 1) + (views - 1) / 2) / (views - 1)
+                };
+                let comp = crate::artwork::Composition::new([(seq.layer.clone(), frames[idx].clone())]);
+                let mut view_buf = vec![0.0f32; n * n];
+                for c in 0..n * n {
+                    let x = (((c % n) as f64 + 0.5) / n as f64 - 0.5) * across;
+                    let y = (((c / n) as f64 + 0.5) / n as f64 - 0.5) * across;
+                    if !flat::on_ring(x, y, preset) {
+                        continue;
+                    }
+                    let [lx_mm, ly_mm, _] = turn([x, y, 0.0], -phi_rad);
+                    let (g, cov) = comp.sample_luma_alpha(lx_mm / across, ly_mm / across);
+                    let lin = (g / 255.0).clamp(0.0, 1.0).powf(2.2);
+                    view_buf[c] = lin * cov.clamp(0.0, 1.0);
+                }
+                view_buf
+            })
+            .collect();
+        Ok(solve_patch(poses, &[], &sharp, false, seq_opts, resp, preset))
+    } else {
+        let sharp_rgb: Vec<Vec<[f32; 3]>> = (0..views)
+            .into_par_iter()
+            .map(|v| {
+                let idx = if views <= 1 {
+                    0
+                } else {
+                    (v * (frames.len() - 1) + (views - 1) / 2) / (views - 1)
+                };
+                let comp = crate::artwork::Composition::new([(seq.layer.clone(), frames[idx].clone())]);
+                let mut view_buf = vec![[0.0f32; 3]; n * n];
+                for c in 0..n * n {
+                    let x = (((c % n) as f64 + 0.5) / n as f64 - 0.5) * across;
+                    let y = (((c / n) as f64 + 0.5) / n as f64 - 0.5) * across;
+                    if !flat::on_ring(x, y, preset) {
+                        continue;
+                    }
+                    let [lx_mm, ly_mm, _] = turn([x, y, 0.0], -phi_rad);
+                    let (rgb, cov) = comp.sample_rgb_alpha(lx_mm / across, ly_mm / across);
+                    let cov = cov.clamp(0.0, 1.0) as f64;
+                    view_buf[c] = [0, 1, 2].map(|ch| (srgb_to_linear(rgb[ch]) * cov) as f32);
+                }
+                view_buf
+            })
+            .collect();
+        Ok(solve_patch_rgb(poses, &[], &sharp_rgb, false, seq_opts, resp, preset))
+    }
+}
+
 /// Solve every position and lay the patches out on the disc. Groups already solved, and not
 /// changed since, are taken from the last few.
 ///
@@ -779,6 +1040,7 @@ pub(crate) fn solve_colour_cell(
 pub fn solve(scene: &Scene, opts: &Options, cb: &Codebook, resp: &Responses, preset: &DiscGeometryPreset) -> Result<Solution, String> {
     const KEEP: usize = 16;
     static CACHE: Mutex<Vec<(String, Arc<Patch>)>> = Mutex::new(Vec::new());
+    static SEQ_CACHE: Mutex<Vec<(String, Arc<Patch>)>> = Mutex::new(Vec::new());
     // The design says where the lamp and the eye are; the options only fill in what it leaves out.
     let fine = opts.grid.clamp(64, 1024);
     let stride = if opts.stride > 1 && fine % opts.stride == 0 && fine / opts.stride >= 32 { opts.stride } else { 1 };
@@ -792,7 +1054,20 @@ pub fn solve(scene: &Scene, opts: &Options, cb: &Codebook, resp: &Responses, pre
     let groups = groups(&positions);
     // Pictures are looked at the solve grid's size.
     let pictures = flat::pictures(&positions, Some(1024))?;
-    if groups.is_empty() && pictures.is_empty() {
+    let mut sequences: Vec<SeqItem<'_>> = vec![];
+    for (at, pos) in positions.iter().enumerate() {
+        if pos.spin {
+            continue;
+        }
+        for (rank, it) in pos.items.iter().enumerate() {
+            if let model3d::Item::Sequence(s) = it {
+                if s.visible && !s.frames.is_empty() {
+                    sequences.push(SeqItem { at, rank, seq: s });
+                }
+            }
+        }
+    }
+    if groups.is_empty() && pictures.is_empty() && sequences.is_empty() {
         return Err("场景中没有可见模型".into());
     }
     let (n, k) = (opts.grid, resp.options);
@@ -806,11 +1081,11 @@ pub fn solve(scene: &Scene, opts: &Options, cb: &Codebook, resp: &Responses, pre
             .iter()
             .map(|o| {
                 let modified = std::fs::metadata(&o.path).and_then(|m| m.modified()).ok();
-                (SceneObject { id: String::new(), name: String::new(), ..(*o).clone() }, modified)
+                (SceneObject { id: String::new(), name: String::new(), source_key: None, ..(*o).clone() }, modified)
             })
             .collect();
-        let p_opts = position_options(pos, g.mode, &opts);
-        let key = serde_json::to_string(&(pos.phi_deg, g.mode, g.shape, &same, lamp, &p_opts, preset)).map_err(|e| e.to_string())?;
+        let p_opts = position_options_for(pos, g.mode, g.colour, &opts);
+        let key = serde_json::to_string(&(pos.phi_deg, g.mode, g.shape, g.colour, &same, lamp, &p_opts, preset)).map_err(|e| e.to_string())?;
         let held = CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|c| c.0 == key).map(|c| c.1.clone());
         let patch = match held {
             Some(p) => p,
@@ -825,6 +1100,64 @@ pub fn solve(scene: &Scene, opts: &Options, cb: &Codebook, resp: &Responses, pre
             }
         };
         patches.push(patch);
+    }
+
+    let mut seq_patches = Vec::with_capacity(sequences.len());
+    let mut seq_poses_list = Vec::with_capacity(sequences.len());
+    for s in &sequences {
+        let pos = &positions[s.at];
+        let seq = s.seq;
+        let views = seq.frames.len().clamp(8, TRANSFORM_VIEWS);
+        let tilt = if seq.tilt_deg > 0.0 { seq.tilt_deg.min(MAX_TILT_DEG) } else { 8.0 };
+        let seq_opts = if seq.colour {
+            Options {
+                chroma_weight: pos.neutral.unwrap_or(DEFAULT_COLOUR_CHROMA).max(0.0),
+                wide: 0.0,
+                exposure: seq.exposure.unwrap_or(DEFAULT_PICTURE_EXPOSURE).max(0.0),
+                ..opts.clone()
+            }
+        } else {
+            Options {
+                chroma_weight: pos.neutral.unwrap_or(0.0).max(0.0),
+                wide: 0.0,
+                exposure: seq.exposure.unwrap_or(TRANSFORM_EXPOSURE).max(0.0),
+                ..opts.clone()
+            }
+        };
+        let denom = (views - 1).max(1) as f64;
+        let phi_rad = pos.phi_deg.to_radians();
+        let poses: Vec<(V3, V3)> = (0..views)
+            .map(|v| transform_pose(&seq_opts, lamp, tilt, v as f64 / denom, phi_rad))
+            .collect();
+        let frame_mtimes: Vec<Option<std::time::SystemTime>> = seq
+            .frames
+            .iter()
+            .map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+            .collect();
+        let same_seq = model3d::SceneSequence {
+            id: String::new(),
+            name: String::new(),
+            source_key: None,
+            layer: crate::artwork::Layer { path: String::new(), ..seq.layer.clone() },
+            ..seq.clone()
+        };
+        let key = serde_json::to_string(&(pos.phi_deg, pos.neutral, &(same_seq, frame_mtimes), lamp, &seq_opts, preset))
+            .map_err(|e| e.to_string())?;
+        let held = SEQ_CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|c| c.0 == key).map(|c| c.1.clone());
+        let patch = match held {
+            Some(p) => p,
+            None => {
+                let p = Arc::new(solve_sequence_patch(pos, seq, &poses, &seq_opts, resp, preset)?);
+                let mut cache = SEQ_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= KEEP {
+                    cache.remove(0);
+                }
+                cache.push((key, p.clone()));
+                p
+            }
+        };
+        seq_patches.push(patch);
+        seq_poses_list.push(poses);
     }
 
     let mut weights = vec![0.0f32; n * n * k];
@@ -843,9 +1176,11 @@ pub fn solve(scene: &Scene, opts: &Options, cb: &Codebook, resp: &Responses, pre
     enum Claim {
         Group(usize),
         Picture(usize),
+        Sequence(usize),
     }
     let mut claims: Vec<(usize, usize, Claim)> = groups.iter().enumerate().map(|(i, g)| (g.at, g.rank, Claim::Group(i))).collect();
     claims.extend(pictures.iter().enumerate().map(|(i, p)| (p.at, p.rank, Claim::Picture(i))));
+    claims.extend(sequences.iter().enumerate().map(|(i, s)| (s.at, s.rank, Claim::Sequence(i))));
     claims.sort_by_key(|c| (std::cmp::Reverse(c.0), c.1));
     let mut owner = vec![usize::MAX; n * n];
     let has_flat = pictures.iter().any(|p| !p.colour);
@@ -864,6 +1199,17 @@ pub fn solve(scene: &Scene, opts: &Options, cb: &Codebook, resp: &Responses, pre
             Claim::Group(gi) => {
                 let at = groups[gi].at;
                 let p = &patches[gi];
+                for (j, &c) in p.cells.iter().enumerate() {
+                    let c = c as usize;
+                    let (x, y) = at_mm(c);
+                    if kept(at, x, y) && take(at, c) {
+                        weights[c * k..(c + 1) * k].copy_from_slice(&p.weights[j * k..(j + 1) * k]);
+                    }
+                }
+            }
+            Claim::Sequence(si) => {
+                let at = sequences[si].at;
+                let p = &seq_patches[si];
                 for (j, &c) in p.cells.iter().enumerate() {
                     let c = c as usize;
                     let (x, y) = at_mm(c);
@@ -928,13 +1274,25 @@ pub fn solve(scene: &Scene, opts: &Options, cb: &Codebook, resp: &Responses, pre
             }
         }
     }
-    // Unlit cells inside the kept sectors of a position with animated models use the darkest
-    // option over its top animation's sweep (0xA7 glows at high g_t); others keep 0xA7.
+    // Unlit cells inside the kept sectors of a position with animated models or sequences use the
+    // darkest option over its top animation's sweep (0xA7 glows at high g_t); others keep 0xA7.
     for (at, pos) in positions.iter().enumerate() {
-        let Some(g) = groups.iter().filter(|g| g.at == at && g.mode == model3d::Mode::Transform).min_by_key(|g| g.rank) else {
-            continue;
+        let best_group = groups.iter().filter(|g| g.at == at && g.mode == model3d::Mode::Transform).min_by_key(|g| g.rank);
+        let best_seq = sequences.iter().enumerate().filter(|(_, s)| s.at == at).min_by_key(|(_, s)| s.rank);
+        let poses: Vec<(V3, V3)> = match (best_group, best_seq) {
+            (Some(g), Some((si, s))) => {
+                if s.rank < g.rank {
+                    seq_poses_list[si].clone()
+                } else {
+                    transform_poses(&position_options_for(pos, g.mode, g.colour, &opts), lamp, g.shape, pos.phi_deg.to_radians())
+                }
+            }
+            (Some(g), None) => {
+                transform_poses(&position_options_for(pos, g.mode, g.colour, &opts), lamp, g.shape, pos.phi_deg.to_radians())
+            }
+            (None, Some((si, _))) => seq_poses_list[si].clone(),
+            (None, None) => continue,
         };
-        let poses = transform_poses(&position_options(pos, g.mode, &opts), lamp, g.shape, pos.phi_deg.to_radians());
         let (t_bg, _) = transform_background(&pos_crops[at], &poses, resp, preset);
         if t_bg == bg {
             continue;
@@ -962,7 +1320,7 @@ fn colour_cells(image: &model3d::SceneImage, pos: &Position, lamp: V3, opts: &Op
     const KEEP: usize = 4;
     static CACHE: Mutex<Vec<(String, ColourCells)>> = Mutex::new(Vec::new());
     let modified = std::fs::metadata(&image.layer.path).and_then(|m| m.modified()).ok();
-    let same = model3d::SceneImage { id: String::new(), name: String::new(), ..image.clone() };
+    let same = model3d::SceneImage { id: String::new(), name: String::new(), source_key: None, ..image.clone() };
     let key = serde_json::to_string(&(same, modified, pos.phi_deg, pos.spin, lamp, opts.distance_mm, fine, preset)).map_err(|e| e.to_string())?;
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(i) = cache.iter().position(|c| c.0 == key) {
@@ -1042,7 +1400,7 @@ mod tests {
         img.save(&fresh).unwrap();
         let across = 2.0 * preset.outer_radius_mm;
         let picture = |path: &std::path::Path| SceneImage {
-            id: "p".into(), name: "p".into(), width: 32, height: 32, colour: true, exposure: None,
+            id: "p".into(), name: "p".into(), width: 32, height: 32, colour: true, exposure: None, source_key: None,
             layer: crate::artwork::Layer { path: path.to_string_lossy().into(), y: -40.0 / across, size: 40.0 / across, ..crate::artwork::Layer::plain() },
         };
         let at = |path: &std::path::Path, crop_deg: f64| Scene::of(vec![pos("0", 0.0, crop_deg).holding(vec![Item::Picture(picture(path))])]);
@@ -1079,6 +1437,8 @@ mod tests {
             mode: Default::default(),
             parallax: 2.0,
             tilt_deg: 0.0,
+            colour: false,
+            source_key: None,
         }
     }
 
@@ -1141,7 +1501,7 @@ mod tests {
         let across = 2.0 * preset.outer_radius_mm;
         let model = star(0.0, 41.0);
         let picture = SceneImage {
-            id: "pic".into(), name: "p".into(), width: 16, height: 16, colour: false, exposure: None,
+            id: "pic".into(), name: "p".into(), width: 16, height: 16, colour: false, exposure: None, source_key: None,
             layer: crate::artwork::Layer { path: path.to_string_lossy().into(), y: -41.0 / across, size: 30.0 / across, ..crate::artwork::Layer::plain() },
         };
         let shared = design::shared_codebook(0.1333);
@@ -1232,6 +1592,7 @@ mod tests {
             height: 16,
                         colour: true,
             exposure: None,
+            source_key: None,
             layer: crate::artwork::Layer { path: path.to_string_lossy().into(), x: 0.0, y: -41.0 / across, size: 28.0 / across, ..crate::artwork::Layer::plain() },
         };
         let spinning = Position { spin: true, ..pos("0", 0.0, 90.0) };
@@ -1279,6 +1640,7 @@ mod tests {
             height: 16,
             colour: true,
             exposure: None,
+            source_key: None,
             layer: crate::artwork::Layer { path: path.to_string_lossy().into(), x: 0.0, y: -41.0 / across, size: 28.0 / across, ..crate::artwork::Layer::plain() },
         };
         let spinning = Position { spin: true, ..pos("0", 0.0, 90.0) };
@@ -1453,6 +1815,7 @@ mod tests {
             height: 16,
                         colour,
             exposure: None,
+            source_key: None,
             layer: crate::artwork::Layer {
                 path: path.to_string_lossy().into(),
                 x: 41.0 / across,
@@ -1515,6 +1878,7 @@ mod tests {
             height: 16,
                         colour: true,
             exposure,
+            source_key: None,
             layer: crate::artwork::Layer {
                 path: rgbw_path.to_string_lossy().into(),
                 x: 41.0 / across,
@@ -1645,8 +2009,8 @@ mod tests {
 
     #[test]
     fn a_turned_position_is_upright_and_not_mirrored() {
-        let v = |pos| Vertex { pos, normal: [0.0, 0.0, 1.0], albedo: 1.0 };
-        let m = Mesh { tris: vec![[v([0.0, 1.0, 0.0]), v([1.0, 0.0, 0.0]), v([-1.0, -1.0, 0.0])]] };
+        let v = |pos| Vertex { pos, normal: [0.0, 0.0, 1.0], albedo: 1.0, color: [1.0; 3], uv: [0.0, 0.0] };
+        let m = Mesh { tris: vec![[v([0.0, 1.0, 0.0]), v([1.0, 0.0, 0.0]), v([-1.0, -1.0, 0.0])]], tri_tex: vec![], textures: vec![] };
         for deg in [0.0f64, 90.0, 200.0] {
             let a = deg.to_radians();
             let p = place(&m, &star(0.0, 41.0), a, 0.0).unwrap();
@@ -1667,6 +2031,230 @@ mod tests {
         assert!(eased.iter().all(|v| (v + 2.0).abs() <= 3.0));
         // What was in front still is.
         for (a, b) in whole.iter().zip(&eased) { for (c, d) in whole.iter().zip(&eased) { assert!(a <= c || b >= d); } }
+    }
+
+    #[test]
+    fn coloured_3d_model_solves_matching_hues_and_splits_groups() {
+        use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+        use std::io::Cursor;
+
+        let dir = std::env::temp_dir().join(format!("holo-colour-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let glb_path = dir.join("rb.glb");
+
+        // 2x1 PNG texture: left red, right blue.
+        let tex_img = RgbaImage::from_fn(2, 1, |x, _| {
+            if x == 0 { Rgba([255, 0, 0, 255]) } else { Rgba([0, 0, 255, 255]) }
+        });
+        let mut png = Vec::new();
+        DynamicImage::ImageRgba8(tex_img).write_to(&mut Cursor::new(&mut png), ImageFormat::Png).unwrap();
+
+        let mut bin = Vec::new();
+        for f in [-1.0f32, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let uv_off = bin.len();
+        for f in [0.0f32, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let idx_off = bin.len();
+        for idx in [0u16, 1, 2, 0, 2, 3] {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        let img_off = bin.len();
+        bin.extend_from_slice(&png);
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1}},"indices":2,"material":0}}]}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],"textures":[{{"source":0}}],"images":[{{"bufferView":3,"mimeType":"image/png"}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":48}},{{"buffer":0,"byteOffset":{},"byteLength":32}},{{"buffer":0,"byteOffset":{},"byteLength":12}},{{"buffer":0,"byteOffset":{},"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC2"}},{{"bufferView":2,"componentType":5123,"count":6,"type":"SCALAR"}}]}}"#,
+            bin.len(), uv_off, idx_off, img_off, png.len()
+        );
+        let mut json_bytes = json_str.into_bytes();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        std::fs::write(&glb_path, &glb).unwrap();
+
+        let mono_obj = SceneObject {
+            id: "m1".into(),
+            path: glb_path.to_string_lossy().into(),
+            colour: false,
+            ..star(41.0, 0.0)
+        };
+        let col_obj = SceneObject {
+            id: "m2".into(),
+            path: glb_path.to_string_lossy().into(),
+            position_mm: [41.0, 0.0, 0.0],
+            scale_mm: [28.0; 3],
+            style: ink::Style { lines: 0.0, shading: 0.0, texture: 1.0 },
+            colour: true,
+            ..star(41.0, 0.0)
+        };
+        let split = Scene::of(vec![pos("0", 0.0, 90.0).holding(vec![Item::Model(mono_obj), Item::Model(col_obj.clone())])]);
+        assert_eq!(groups(&positions(&split)).len(), 2, "colour=true and colour=false must form separate groups");
+
+        let preset = reference_preset();
+        let across = 2.0 * preset.outer_radius_mm;
+        let shared = design::shared_codebook(0.1333);
+        let (cb, resp) = (&shared.0, &shared.1);
+        let opts = Options { grid: 128, ..Default::default() };
+        let top_lamp = [0.0, 150.0, 400.0];
+        let sc = Scene {
+            lamp_mm: Some(top_lamp),
+            ..Scene::of(vec![pos("0", 0.0, 90.0).holding(vec![Item::Model(col_obj)])])
+        };
+        let sol = solve(&sc, &opts, cb, resp, &preset).unwrap();
+        let (k, plain) = (resp.options, resp.options - 1);
+        let (eye, lamp) = eye_and_lamp(&opts, top_lamp, 0.0, 0.0);
+        let eval_at = |x: f64, y: f64| -> [f64; 3] {
+            let w = sol.solved.cell(x / across + 0.5, y / across + 0.5).unwrap();
+            let (gt, gr) = scene::g_at(&scene::Scene { light_mm: lamp, camera_mm: eye, ..Default::default() }, x, y);
+            let pl = resp.at(plain, gt, gr);
+            let mut rgb = [0.0f64; 3];
+            for j in 0..k {
+                let c = resp.at(j, gt, gr);
+                for ch in 0..3 {
+                    rgb[ch] += w[j] as f64 * c[ch] as f64;
+                }
+            }
+            std::array::from_fn(|ch| (1.0 - PLAIN_LEAK) * rgb[ch] + PLAIN_LEAK * pl[ch] as f64)
+        };
+        let red = eval_at(34.0, 0.0);
+        let blue = eval_at(48.0, 0.0);
+        assert!(red[0] > red[1] && red[0] > red[2], "red half of coloured 3D model should be red-dominant: {red:?}");
+        assert!(blue[2] > blue[0] && blue[2] > blue[1], "blue half of coloured 3D model should be blue-dominant: {blue:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sequence_item_solves_mono_and_colour_across_tilt_sweep() {
+        let dir = std::env::temp_dir().join(format!("holo-seq-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mono_paths: Vec<String> = (0..4)
+            .map(|i| {
+                let p = dir.join(format!("m_{i}.png"));
+                let img = image::RgbaImage::from_fn(16, 16, |x, _| {
+                    // Bright vertical band slides left -> right across the 4 frames.
+                    let in_band = (x >= i as u32 * 4) && (x < (i as u32 + 1) * 4);
+                    if in_band { image::Rgba([255, 255, 255, 255]) } else { image::Rgba([0, 0, 0, 255]) }
+                });
+                img.save(&p).unwrap();
+                p.to_string_lossy().into_owned()
+            })
+            .collect();
+
+        let col_paths: Vec<String> = [
+            [255u8, 0, 0, 255],
+            [220, 120, 0, 255],
+            [0, 180, 200, 255],
+            [0, 0, 255, 255],
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, &rgba)| {
+            let p = dir.join(format!("c_{i}.png"));
+            image::RgbaImage::from_pixel(16, 16, image::Rgba(rgba)).save(&p).unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+
+        let preset = reference_preset();
+        let across = 2.0 * preset.outer_radius_mm;
+        let shared = design::shared_codebook(0.1333);
+        let (cb, resp) = (&shared.0, &shared.1);
+        let opts = Options { grid: 96, ..Default::default() };
+
+        // 1. Mono 4-frame sequence at 12 o'clock
+        let mono_seq = model3d::SceneSequence {
+            id: "seq-mono".into(),
+            name: "MonoSeq".into(),
+            visible: true,
+            frames: mono_paths.clone(),
+            width: 16,
+            height: 16,
+            tilt_deg: 10.0,
+            colour: false,
+            exposure: None,
+            source_key: None,
+            layer: crate::artwork::Layer {
+                path: mono_paths[0].clone(),
+                x: 0.0,
+                y: -41.0 / across,
+                size: 28.0 / across,
+                ..crate::artwork::Layer::plain()
+            },
+        };
+        let sc_mono = Scene::of(vec![pos("0", 0.0, 90.0).holding(vec![Item::Sequence(mono_seq)])]);
+        let sol_mono = solve(&sc_mono, &opts, cb, resp, &preset).unwrap();
+        let (e0, l0) = transform_pose(&opts, LAMP_MM, 10.0, 0.0, 0.0);
+        let (e1, l1) = transform_pose(&opts, LAMP_MM, 10.0, 1.0, 0.0);
+        let r0 = design::render(&sol_mono.solved, resp, &preset, &ViewSpec::lamp("", e0, l0), 96, 1.0);
+        let r1 = design::render(&sol_mono.solved, resp, &preset, &ViewSpec::lamp("", e1, l1), 96, 1.0);
+        assert_ne!(r0, r1, "mono sequence views at -tilt and +tilt must differ");
+
+        // 2. Colour 4-frame sequence at 12 o'clock under side lamp: disc roll sweeps g_t from
+        // +0.614 at -6° (red-reachable) to +0.215 at +6° (blue-reachable).
+        let side_lamp = [185.0, 0.0, 400.0];
+        let col_seq = model3d::SceneSequence {
+            id: "seq-col".into(),
+            name: "ColSeq".into(),
+            visible: true,
+            frames: col_paths.clone(),
+            width: 16,
+            height: 16,
+            tilt_deg: 6.0,
+            colour: true,
+            exposure: Some(1.0),
+            source_key: None,
+            layer: crate::artwork::Layer {
+                path: col_paths[0].clone(),
+                x: 0.0,
+                y: -41.0 / across,
+                size: 24.0 / across,
+                ..crate::artwork::Layer::plain()
+            },
+        };
+        let sc_col = Scene {
+            lamp_mm: Some(side_lamp),
+            ..Scene::of(vec![pos("0", 0.0, 90.0).holding(vec![Item::Sequence(col_seq)])])
+        };
+        let sol_col = solve(&sc_col, &opts, cb, resp, &preset).unwrap();
+        let (k, plain) = (resp.options, resp.options - 1);
+        let eval_pose = |t: f64| -> [f64; 3] {
+            let (eye, lamp) = transform_pose(&opts, side_lamp, 6.0, t, 0.0);
+            let w = sol_col.solved.cell(0.5, -41.0 / across + 0.5).unwrap();
+            let (gt, gr) = scene::g_at(&scene::Scene { light_mm: lamp, camera_mm: eye, ..Default::default() }, 0.0, -41.0);
+            let pl = resp.at(plain, gt, gr);
+            let mut rgb = [0.0f64; 3];
+            for j in 0..k {
+                let c = resp.at(j, gt, gr);
+                for ch in 0..3 {
+                    rgb[ch] += w[j] as f64 * c[ch] as f64;
+                }
+            }
+            std::array::from_fn(|ch| (1.0 - PLAIN_LEAK) * rgb[ch] + PLAIN_LEAK * pl[ch] as f64)
+        };
+        let start_rgb = eval_pose(0.0);
+        let end_rgb = eval_pose(1.0);
+        assert!(start_rgb[0] > start_rgb[1] && start_rgb[0] > start_rgb[2], "t=0 should be red: {start_rgb:?}");
+        assert!(end_rgb[2] > end_rgb[0] && end_rgb[2] > end_rgb[1], "t=1 should be blue: {end_rgb:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1782,6 +2370,8 @@ mod tests {
             mode: model3d::Mode::Transform,
             parallax: 2.0,
             tilt_deg: 0.0,
+            colour: false,
+            source_key: None,
         };
         let p0 = pos("0", 0.0, 30.0);
         let lamp = [225.0, 0.0, 400.0];
@@ -2087,6 +2677,8 @@ mod tests {
             mode: Default::default(),
             parallax,
             tilt_deg: 0.0,
+            colour: false,
+            source_key: None,
         }).collect::<Vec<_>>();
         let ids: Vec<String> = (0..n_pos).map(|k| k.to_string()).collect();
         let opts = Options { grid: 384, ..Default::default() };
@@ -2314,6 +2906,8 @@ mod frames_study {
             mode: model3d::Mode::Transform,
             parallax: 2.0,
             tilt_deg: 0.0,
+            colour: false,
+            source_key: None,
         };
         let pos = Position {
             id: "0".into(),

@@ -342,7 +342,7 @@ mod tests {
     }
 
     fn image(path: &str) -> SceneImage {
-        SceneImage { id: "i".into(), name: "p".into(), width: 64, height: 64, colour: false, exposure: None, layer: Layer { path: path.into(), size: 0.8, ..Layer::plain() } }
+        SceneImage { id: "i".into(), name: "p".into(), width: 64, height: 64, colour: false, exposure: None, source_key: None, layer: Layer { path: path.into(), size: 0.8, ..Layer::plain() } }
     }
 
     fn solve(scene: &Scene) -> turntable::Solution {

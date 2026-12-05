@@ -62,6 +62,10 @@ export interface HoloSceneObject {
   parallax: number
   /** How far the disc tilts either way in transform mode, degrees; 0 takes the default. */
   tiltDeg: number
+  /** Solve with experimental colour textures / vertex colours rather than monochrome parallax. */
+  colour?: boolean
+  /** Optional external live-link key (e.g. Blender workspace sync). */
+  sourceKey?: string
 }
 
 /** Which ends of a position's crop axis are kept: the top, the bottom, or both (`model3d::CropSide`). */
@@ -199,10 +203,21 @@ export interface HoloPosition {
  * the top (`disc_core::holo::model3d::SceneImage`).
  */
 /** `exposure`: for a colour picture, target brightness scale; absent takes `DEFAULT_PICTURE_EXPOSURE`. */
-export type HoloImage = Layer & { kind: 'picture'; colour: boolean; exposure?: number }
+export type HoloImage = Layer & { kind: 'picture'; colour: boolean; exposure?: number; sourceKey?: string }
 
-/** What a position shows: a model, or a flat picture. */
-export type HoloItem = HoloSceneObject | HoloImage
+/** A tilt-driven frame sequence placed on the disc (`disc_core::holo::model3d::SceneSequence`). */
+export type HoloSequence = Layer & {
+  kind: 'sequence'
+  visible: boolean
+  frames: string[]
+  tiltDeg: number
+  colour: boolean
+  exposure?: number
+  sourceKey?: string
+}
+
+/** What a position shows: a model, a flat picture, or an animation sequence. */
+export type HoloItem = HoloSceneObject | HoloImage | HoloSequence
 
 /** An item with the id of the position holding it: a read-only view for drawing and picking. */
 export type Placed<T> = T & { positionId: string }
@@ -301,6 +316,7 @@ export function defaultObjectPlacement(
 
 function cloneItem(i: HoloItem): HoloItem {
   if (i.kind === 'picture') return { ...i }
+  if (i.kind === 'sequence') return { ...i, frames: [...i.frames] }
   return {
     ...i,
     positionMm: [...i.positionMm] as Vec3,
@@ -331,19 +347,25 @@ export function makePosition(phiDeg: number, crops: HoloCrop[] = []): HoloPositi
   return { id: makeObjectId(), name: '', phiDeg, crops: crops.map((c) => cloneCrop(c)), items: [] }
 }
 
-const isModel = (i: HoloItem): i is HoloSceneObject => i.kind === 'model'
-const isPicture = (i: HoloItem): i is HoloImage => i.kind === 'picture'
+export const isModel = (i: HoloItem): i is HoloSceneObject => i.kind === 'model'
+export const isPicture = (i: HoloItem): i is HoloImage => i.kind === 'picture'
+export const isSequence = (i: HoloItem): i is HoloSequence => i.kind === 'sequence'
 
 /** Every position's models, the scene's own objects. */
 export const allModels = (scene: HoloScene): HoloSceneObject[] => scene.positions.flatMap((q) => q.items.filter(isModel))
 /** Every position's pictures, the scene's own objects. */
 export const allPictures = (scene: HoloScene): HoloImage[] => scene.positions.flatMap((q) => q.items.filter(isPicture))
+/** Every position's animation sequences, the scene's own objects. */
+export const allSequences = (scene: HoloScene): HoloSequence[] => scene.positions.flatMap((q) => q.items.filter(isSequence))
 /** Every model, with the position holding it, for drawing. */
 export const placedModels = (scene: HoloScene): Placed<HoloSceneObject>[] =>
   scene.positions.flatMap((q) => q.items.filter(isModel).map((o) => ({ ...o, positionId: q.id })))
 /** Every picture, with the position holding it, for drawing. */
 export const placedPictures = (scene: HoloScene): Placed<HoloImage>[] =>
   scene.positions.flatMap((q) => q.items.filter(isPicture).map((i) => ({ ...i, positionId: q.id })))
+/** Every sequence, with the position holding it, for drawing. */
+export const placedSequences = (scene: HoloScene): Placed<HoloSequence>[] =>
+  scene.positions.flatMap((q) => q.items.filter(isSequence).map((s) => ({ ...s, positionId: q.id })))
 
 /** The position holding the item `id`. */
 export const positionOf = (scene: HoloScene, id: string): HoloPosition | undefined => scene.positions.find((q) => q.items.some((i) => i.id === id))
@@ -353,6 +375,9 @@ export function findModel(scene: HoloScene, id: string | null | undefined): Holo
 }
 export function findPicture(scene: HoloScene, id: string | null | undefined): HoloImage | undefined {
   return id ? allPictures(scene).find((i) => i.id === id) : undefined
+}
+export function findSequence(scene: HoloScene, id: string | null | undefined): HoloSequence | undefined {
+  return id ? allSequences(scene).find((s) => s.id === id) : undefined
 }
 
 /** Takes the item `id` out of whichever position holds it. */
@@ -381,6 +406,10 @@ export function freePhi(all: HoloPosition[]): number {
 
 export function makeObjectId(): string {
   return `obj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+}
+
+export function makeSequenceId(): string {
+  return `seq-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
 }
 
 export function fileBaseName(path: string): string {
@@ -429,7 +458,7 @@ function asSamples(raw: unknown): number[][] | null {
   return out
 }
 
-function asMotion(raw: unknown): HoloMotion {
+export function asMotion(raw: unknown): HoloMotion {
   if (!raw || typeof raw !== 'object') return defaultMotion()
   const m = raw as Record<string, unknown>
   const preset = typeof m.preset === 'string' ? m.preset : 'none'
@@ -445,10 +474,17 @@ function asMotion(raw: unknown): HoloMotion {
           : []
       })
     : []
+  const samples = asSamples(m.samples)
+  if (
+    preset === 'custom' &&
+    samples &&
+    (!matrix || matrix.every((v, idx) => v === IDENTITY_MATRIX_STRINGS[idx]))
+  ) {
+    return { preset, matrix: matrix ?? [...IDENTITY_MATRIX_STRINGS], vars, samples }
+  }
   const read = readMotion(preset, matrix, vars)
   if (read) return read
   // A custom matrix that no longer evaluates keeps what was solved from it.
-  const samples = asSamples(m.samples)
   if (preset === 'custom' && samples) return { preset, matrix: matrix ?? [...IDENTITY_MATRIX_STRINGS], vars, samples }
   return defaultMotion()
 }
@@ -553,6 +589,8 @@ function asModel(item: unknown): HoloSceneObject | null {
     mode: asMode(o.mode),
     parallax: asParallax(o.parallax),
     tiltDeg: asTilt(o.tiltDeg),
+    ...(o.colour === true ? { colour: true } : {}),
+    ...(typeof o.sourceKey === 'string' && o.sourceKey ? { sourceKey: o.sourceKey } : {}),
   }
 }
 
@@ -567,6 +605,33 @@ function asPicture(item: unknown): HoloImage | null {
     kind: 'picture',
     colour: !!raw.colour,
     ...(typeof raw.exposure === 'number' && Number.isFinite(raw.exposure) ? { exposure: Math.min(1.5, Math.max(0.3, raw.exposure)) } : {}),
+    ...(typeof raw.sourceKey === 'string' && raw.sourceKey ? { sourceKey: raw.sourceKey } : {}),
+  }
+}
+
+function asSequence(item: unknown): HoloSequence | null {
+  if (!item || typeof item !== 'object') return null
+  const raw = item as Record<string, unknown>
+  const frames = Array.isArray(raw.frames)
+    ? raw.frames.filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+    : []
+  if (!frames.length) return null
+  const withPath = typeof raw.path === 'string' && raw.path.trim() ? raw : { ...raw, path: frames[0] }
+  const read = readLayer(withPath) as (Layer & { positionId?: unknown }) | null
+  if (!read) return null
+  const { positionId: _, ...l } = read
+  l.path = frames[0]
+  if (!l.id) l.id = makeSequenceId()
+  const tiltDeg = typeof raw.tiltDeg === 'number' && Number.isFinite(raw.tiltDeg) ? Math.min(30, Math.max(1, raw.tiltDeg)) : 8
+  return {
+    ...l,
+    kind: 'sequence',
+    visible: typeof raw.visible === 'boolean' ? raw.visible : true,
+    frames,
+    tiltDeg,
+    colour: !!raw.colour,
+    ...(typeof raw.exposure === 'number' && Number.isFinite(raw.exposure) ? { exposure: Math.min(1.5, Math.max(0.3, raw.exposure)) } : {}),
+    ...(typeof raw.sourceKey === 'string' && raw.sourceKey ? { sourceKey: raw.sourceKey } : {}),
   }
 }
 
@@ -618,7 +683,12 @@ export function validateScene(raw: unknown): HoloScene {
       const crops = legacy ? [...parsed.filter((c) => c.mode === 'add'), ...parsed.filter((c) => c.mode === 'subtract')] : parsed
       const items = old || !Array.isArray(q.items)
         ? []
-        : q.items.map((i) => ((i as Record<string, unknown> | null)?.kind === 'picture' ? asPicture(i) : asModel(i))).filter((i): i is HoloItem => i !== null)
+        : q.items
+            .map((i) => {
+              const kind = (i as Record<string, unknown> | null)?.kind
+              return kind === 'sequence' ? asSequence(i) : kind === 'picture' ? asPicture(i) : asModel(i)
+            })
+            .filter((i): i is HoloItem => i !== null)
       positions.push({
         id: q.id,
         name: typeof q.name === 'string' ? q.name : '',

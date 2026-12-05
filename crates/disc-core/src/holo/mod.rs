@@ -16,6 +16,7 @@ pub mod model3d;
 pub mod lightfield;
 pub mod ink;
 pub mod turntable;
+pub mod advisor;
 pub mod flat;
 pub mod data_area;
 pub mod project;
