@@ -42,6 +42,15 @@ impl Studio {
         self.bridge
             .get_or_init(|| Arc::new(blender::BridgeState::default()))
     }
+
+    pub(crate) fn fresh_cancel(&self) -> Arc<AtomicBool> {
+        self.cancel.store(false, Ordering::Relaxed);
+        self.cancel.clone()
+    }
+
+    pub(crate) fn hold(&self) -> Holding {
+        Holding::acquire(&self.holding)
+    }
 }
 
 /// Long edge of the pictures the previews work from.
@@ -221,12 +230,16 @@ fn fresh_cancel(state: &State<Studio>) -> Arc<AtomicBool> {
 
 /// Counts a job as holding the drive for as long as it lives. Declared before the drive, so
 /// it is dropped after it: the count falls only once the drive is released and remounted.
-struct Holding(Arc<AtomicUsize>);
+pub(crate) struct Holding(Arc<AtomicUsize>);
 
 impl Holding {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter.clone())
+    }
+
     fn new(state: &State<Studio>) -> Self {
-        state.holding.fetch_add(1, Ordering::SeqCst);
-        Self(state.holding.clone())
+        Self::acquire(&state.holding)
     }
 }
 
@@ -294,7 +307,7 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, St
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
-fn iso_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn iso_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("burn");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)

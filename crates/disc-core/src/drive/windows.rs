@@ -106,6 +106,7 @@ struct Failure {
     sense_key: u8,
     asc: u8,
     ascq: u8,
+    sksv_progress: Option<u16>,
 }
 
 impl Failure {
@@ -224,12 +225,15 @@ impl WinDrive {
             return Err(Failure { win32: Some(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)), ..Default::default() });
         }
         if r.sptd.scsi_status != 0 {
+            let sksv_progress = ((r.sense[15] & 0x80) != 0)
+                .then(|| u16::from_be_bytes([r.sense[16], r.sense[17]]));
             return Err(Failure {
                 win32: None,
                 scsi_status: r.sptd.scsi_status,
                 sense_key: r.sense[2] & 15,
                 asc: r.sense[12],
                 ascq: r.sense[13],
+                sksv_progress,
             });
         }
         Ok(())
@@ -244,7 +248,18 @@ impl WinDrive {
     }
 
     fn wait_ready(&mut self, cancel: &AtomicBool, abort_on_cancel: bool, max_wait: Duration) -> Result<(), String> {
-        let deadline = Instant::now() + max_wait;
+        self.wait_ready_progress(cancel, abort_on_cancel, max_wait, |_, _| {})
+    }
+
+    fn wait_ready_progress(
+        &mut self,
+        cancel: &AtomicBool,
+        abort_on_cancel: bool,
+        max_wait: Duration,
+        on_wait: impl Fn(Option<f64>, u64),
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        let deadline = started + max_wait;
         loop {
             if abort_on_cancel && cancel.load(Ordering::Relaxed) {
                 return Err("已取消".into());
@@ -252,6 +267,8 @@ impl WinDrive {
             match self.exec(&TEST_UNIT_READY, None) {
                 Ok(()) => return Ok(()),
                 Err(f) if f.in_progress() || f.retryable() => {
+                    let pct = f.sksv_progress.map(|v| (v as f64 * 100.0 / 65535.0).clamp(0.0, 100.0));
+                    on_wait(pct, started.elapsed().as_secs());
                     if Instant::now() >= deadline {
                         return Err(f.text(0x00));
                     }
@@ -847,13 +864,22 @@ fn run_opc(
     on_progress: &(dyn Fn(f64, &str) + Send + Sync),
 ) -> Result<bool, DaoBurnError> {
     on_progress(0.0, "校准激光功率 (OPC)…");
+    let wait_opc = |d: &mut WinDrive| {
+        d.wait_ready_progress(cancel, true, Duration::from_secs(90), |pct, secs| {
+            if let Some(p) = pct {
+                on_progress(0.0, &format!("校准激光功率 (OPC) · {p:.0}%"));
+            } else {
+                on_progress(0.0, &format!("校准激光功率 (OPC)… ({secs}s)"));
+            }
+        })
+    };
     match d.exec_with_timeout(&mmc::send_opc(true), None, 90) {
         Ok(()) => {
-            d.wait_ready(cancel, true, Duration::from_secs(90)).map_err(DaoBurnError::Failed)?;
+            wait_opc(d).map_err(DaoBurnError::Failed)?;
             Ok(true)
         }
         Err(f) if f.in_progress() => {
-            d.wait_ready(cancel, true, Duration::from_secs(90)).map_err(DaoBurnError::Failed)?;
+            wait_opc(d).map_err(DaoBurnError::Failed)?;
             Ok(true)
         }
         Err(f) if f.is_sequence_error() => Ok(false),
@@ -1128,21 +1154,30 @@ fn burn_dvdr_dao(
     let _ = reader_thread.join();
     write_res?;
 
+    let finalize_started = Instant::now();
+    let report_finalize = |pct: Option<f64>, _step_secs: u64| {
+        let total_secs = finalize_started.elapsed().as_secs();
+        if let Some(p) = pct {
+            on_progress((99.0 + p * 0.009).clamp(99.0, 99.9), &format!("封盘 · {p:.0}% ({total_secs}s)"));
+        } else {
+            on_progress(99.0, &format!("封盘 ({total_secs}s)"));
+        }
+    };
     on_progress(99.0, "封盘");
     match lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 60) {
-        Ok(()) => lock.0.wait_ready(cancel, true, Duration::from_secs(300)).map_err(DaoBurnError::Failed)?,
+        Ok(()) => lock.0.wait_ready_progress(cancel, true, Duration::from_secs(300), report_finalize).map_err(DaoBurnError::Failed)?,
         Err(f) if f.is_invalid_command() => {
             lock.0.exec_with_timeout(&mmc::sync_cache(false), None, 300)
                 .map_err(|e| DaoBurnError::Failed(e.text(0x35)))?;
         }
-        Err(f) if f.in_progress() => lock.0.wait_ready(cancel, true, Duration::from_secs(300)).map_err(DaoBurnError::Failed)?,
+        Err(f) if f.in_progress() => lock.0.wait_ready_progress(cancel, true, Duration::from_secs(300), report_finalize).map_err(DaoBurnError::Failed)?,
         Err(f) => return Err(DaoBurnError::Failed(f.text(0x35))),
     }
 
     if lock.0.disc_status() != Some(2) {
         match lock.0.exec_with_timeout(&mmc::close_session(true), None, 60) {
-            Ok(()) => lock.0.wait_ready(cancel, true, Duration::from_secs(300)).map_err(DaoBurnError::Failed)?,
-            Err(f) if f.in_progress() => lock.0.wait_ready(cancel, true, Duration::from_secs(300)).map_err(DaoBurnError::Failed)?,
+            Ok(()) => lock.0.wait_ready_progress(cancel, true, Duration::from_secs(300), report_finalize).map_err(DaoBurnError::Failed)?,
+            Err(f) if f.in_progress() => lock.0.wait_ready_progress(cancel, true, Duration::from_secs(300), report_finalize).map_err(DaoBurnError::Failed)?,
             Err(f) if f.is_invalid_command() || (f.win32.is_none() && f.sense_key == 0x05 && matches!(f.asc, 0x2C | 0x72)) => {}
             Err(f) => return Err(DaoBurnError::Failed(f.text(0x5B))),
         }

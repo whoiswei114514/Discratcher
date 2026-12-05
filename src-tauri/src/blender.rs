@@ -35,12 +35,30 @@ const HEADLESS_EXPORT_PY: &str =
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpBurnStatus {
+    pub running: bool,
+    pub phase: String,
+    pub percent: f64,
+    pub message: String,
+    pub error: Option<String>,
+    pub drive_id: String,
+    pub preset_id: String,
+    pub iso_path: String,
+    pub speed: u8,
+    pub verify: bool,
+    pub perform_opc: bool,
+    pub auto_clean_iso: bool,
+}
+
 #[derive(Default)]
 pub struct BridgeState {
     pub port: Mutex<Option<u16>>,
     pub last_error: Mutex<Option<String>>,
     pub addon_dir_override: Mutex<Option<String>>,
     pub live_stage_history: Mutex<HashMap<String, VecDeque<PathBuf>>>,
+    pub burn_job: Mutex<Option<McpBurnStatus>>,
 }
 
 impl BridgeState {
@@ -2341,6 +2359,39 @@ fn mcp_tools_list() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "discratcher_burn_status",
+            "description": "Poll the current status and live progress of an asynchronous MCP burn job started with discratcher_burn_design.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "discratcher_burn_design",
+            "description": "Solve a hologram scene against a DVD calibration preset, compose an ISO image, and burn it to an inserted blank or erasable DVD asynchronously. Requires confirmWrite: true.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["confirmWrite"],
+                "properties": {
+                    "confirmWrite": { "type": "boolean", "description": "Must be true to authorize writing to a physical optical disc." },
+                    "designDir": { "type": "string", "description": "Optional saved design folder; defaults to the live scene." },
+                    "presetId": { "type": "string", "description": "Optional DVD calibration preset ID; defaults to live preset or best matching disc MID preset." },
+                    "driveId": { "type": "string", "description": "Optional optical drive ID; defaults to the first drive holding a blank or erasable disc." },
+                    "speed": { "type": "integer", "minimum": 1, "maximum": 24, "description": "Write speed multiple (default 4)." },
+                    "verify": { "type": "boolean", "description": "Verify written sectors after burning (default false)." },
+                    "performOpc": { "type": "boolean", "description": "Run Optimum Power Calibration (OPC) before writing (default true)." },
+                    "autoCleanIso": { "type": "boolean", "description": "Delete temporary ISO file when finished or failed (default true)." },
+                    "chromaWeight": { "type": "number" },
+                    "exposure": { "type": "number" },
+                    "grid": { "type": "integer", "minimum": 64, "maximum": 1024 },
+                    "servoSafeDither": { "type": "boolean" },
+                    "maxDarkDutyCycle": { "type": "number", "minimum": 0.5, "maximum": 0.85 }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -2458,6 +2509,8 @@ fn execute_mcp_tool(app: &AppHandle, name: &str, args: Value) -> Result<McpToolO
                 .map_err(|e| e.to_string())
         }
         "discratcher_export_iso" => execute_export_iso(app, args).map(McpToolOutput::Json),
+        "discratcher_burn_status" => execute_burn_status(app).map(McpToolOutput::Json),
+        "discratcher_burn_design" => execute_burn_design(app, args).map(McpToolOutput::Json),
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
@@ -2900,6 +2953,290 @@ fn execute_export_iso(app: &AppHandle, args: Value) -> Result<Value, String> {
     serde_json::to_value(summary).map_err(|e| e.to_string())
 }
 
+fn execute_burn_status(app: &AppHandle) -> Result<Value, String> {
+    let state = app.state::<crate::Studio>();
+    let job = state.bridge().burn_job.lock().unwrap().clone();
+    match job {
+        Some(status) => serde_json::to_value(status).map_err(|e| e.to_string()),
+        None => Ok(json!({ "running": false, "phase": "idle" })),
+    }
+}
+
+fn update_burn_job(bridge: &BridgeState, f: impl FnOnce(&mut McpBurnStatus)) {
+    let mut guard = bridge.burn_job.lock().unwrap();
+    if let Some(status) = guard.as_mut() {
+        f(status);
+    }
+}
+
+fn execute_burn_design(app: &AppHandle, args: Value) -> Result<Value, String> {
+    if args.get("confirmWrite").and_then(Value::as_bool) != Some(true) {
+        return Err("Refusing to write to disc: 'confirmWrite: true' is required.".into());
+    }
+    let state = app.state::<crate::Studio>();
+    let bridge = state.bridge().clone();
+    if bridge.burn_job.lock().unwrap().as_ref().is_some_and(|j| j.running) {
+        return Err("Another MCP burn job is already running.".into());
+    }
+
+    let drives = drive::list_drives_fresh();
+    let drive_info = if let Some(did) = args.get("driveId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        drives
+            .into_iter()
+            .find(|d| d.id == did)
+            .ok_or_else(|| format!("Optical drive not found: {did}"))?
+    } else {
+        drives
+            .into_iter()
+            .find(|d| matches!(d.disc, drive::DiscUse::Blank | drive::DiscUse::Erasable))
+            .ok_or("No optical drive with a blank or erasable disc was found.")?
+    };
+
+    if !matches!(drive_info.disc, drive::DiscUse::Blank | drive::DiscUse::Erasable) {
+        return Err(format!(
+            "Drive {} does not contain a blank or erasable disc (state: {:?}).",
+            drive_info.id, drive_info.disc
+        ));
+    }
+    if drive_info.media_type.to_ascii_uppercase().contains("CD") {
+        return Err(format!("Hologram burn requires a DVD, inserted disc is {}", drive_info.media_type));
+    }
+
+    let scene_val = if let Some(dir) = args.get("designDir").and_then(Value::as_str) {
+        let (val, _) = project::open(Path::new(dir))?;
+        val
+    } else {
+        state
+            .live_scene
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("No active design in Holo Designer and no 'designDir' provided")?
+    };
+    let scene: model3d::Scene = serde_json::from_value(scene_val)
+        .map_err(|e| format!("Failed to deserialize HoloScene: {e}"))?;
+
+    let presets = crate::user_presets(app)?;
+    let norm_code = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_uppercase();
+    let disc_mid_norm = norm_code(&drive_info.media_id);
+    let requested_id = args
+        .get("presetId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let preset: DiscGeometryPreset = if let Some(ref pid) = requested_id {
+        presets
+            .into_iter()
+            .find(|p| &p.id == pid && p.media == Media::Dvd)
+            .ok_or_else(|| format!("DVD calibration preset not found: {pid}"))?
+    } else if let Some(ref live_pid) = *state.live_preset_id.lock().unwrap() {
+        presets
+            .iter()
+            .find(|p| &p.id == live_pid && p.media == Media::Dvd)
+            .cloned()
+            .or_else(|| {
+                presets
+                    .iter()
+                    .filter(|p| p.media == Media::Dvd && !disc_mid_norm.is_empty() && norm_code(&p.media_id) == disc_mid_norm)
+                    .min_by(|a, b| a.rms_residual_deg.total_cmp(&b.rms_residual_deg))
+                    .cloned()
+            })
+            .or_else(|| presets.into_iter().find(|p| p.media == Media::Dvd))
+            .ok_or("No DVD calibration preset found in presets.json")?
+    } else {
+        presets
+            .iter()
+            .filter(|p| p.media == Media::Dvd && !disc_mid_norm.is_empty() && norm_code(&p.media_id) == disc_mid_norm)
+            .min_by(|a, b| a.rms_residual_deg.total_cmp(&b.rms_residual_deg))
+            .cloned()
+            .or_else(|| presets.into_iter().find(|p| p.media == Media::Dvd))
+            .ok_or("No DVD calibration preset found in presets.json")?
+    };
+
+    let mut opts = turntable::Options::default();
+    if let Some(live_opts) = state.live_options.lock().unwrap().clone() {
+        if let Ok(parsed) = serde_json::from_value::<turntable::Options>(live_opts) {
+            opts = parsed;
+        }
+    }
+    if let Some(cw) = args.get("chromaWeight").and_then(Value::as_f64) {
+        opts.chroma_weight = cw;
+    }
+    if let Some(exp) = args.get("exposure").and_then(Value::as_f64) {
+        opts.exposure = exp;
+    }
+    if let Some(grid) = args.get("grid").and_then(Value::as_u64) {
+        opts.grid = (grid as usize).clamp(64, 1024);
+    }
+
+    let servo_safe = args.get("servoSafeDither").and_then(Value::as_bool).unwrap_or(true);
+    let max_dark = args.get("maxDarkDutyCycle").and_then(Value::as_f64).unwrap_or(0.65);
+    let tone = Tone::from_duty(servo_safe, max_dark);
+
+    let speed = args
+        .get("speed")
+        .and_then(Value::as_u64)
+        .map_or(4, |v| (v as u8).clamp(1, 24));
+    let verify = args.get("verify").and_then(Value::as_bool).unwrap_or(false);
+    let perform_opc = args.get("performOpc").and_then(Value::as_bool).unwrap_or(true);
+    let auto_clean_iso = args.get("autoCleanIso").and_then(Value::as_bool).unwrap_or(true);
+
+    let cache_dir = crate::iso_cache_dir(app)?;
+    let iso_path = cache_dir.join("mcp-burn.iso").to_string_lossy().into_owned();
+    let drive_id = drive_info.id.clone();
+    let preset_id = preset.id.clone();
+    let disc_sectors = (drive_info.total_sectors > 0).then_some(drive_info.total_sectors);
+    let is_erasable = drive_info.disc == drive::DiscUse::Erasable;
+
+    *bridge.burn_job.lock().unwrap() = Some(McpBurnStatus {
+        running: true,
+        phase: "compose".into(),
+        percent: 0.0,
+        message: "正在生成镜像…".into(),
+        error: None,
+        drive_id: drive_id.clone(),
+        preset_id: preset_id.clone(),
+        iso_path: iso_path.clone(),
+        speed,
+        verify,
+        perform_opc,
+        auto_clean_iso,
+    });
+
+    let app_bg = app.clone();
+    let cancel = state.fresh_cancel();
+    let held = state.hold();
+    let drive_id_bg = drive_id.clone();
+    let iso_path_bg = iso_path.clone();
+    std::thread::spawn(move || {
+        let drive_id = drive_id_bg;
+        let iso_path = iso_path_bg;
+        let _held = held;
+        let bridge_bg = app_bg.state::<crate::Studio>().bridge().clone();
+        let run_res: Result<(), String> = (|| {
+            let image_sectors = preset.image_sectors(disc_sectors);
+            let shared = design::shared_codebook(preset.channel_bit_length_nm * 1e-3);
+            let planned = match &scene.data {
+                Some(d) => data_area::plan(d, &preset, image_sectors, HOLO_VOLUME)?,
+                None => None,
+            };
+            let drawn = data_area::picture_preset(&preset, planned.as_ref());
+            let sol = turntable::solve(&scene, &opts, &shared.0, &shared.1, &drawn)?;
+            let flat = if sol.flat.pictures.is_empty() {
+                None
+            } else {
+                Some(Flat::load(sol.flat.clone(), &scene, None)?)
+            };
+            design::build_iso(
+                &preset,
+                image_sectors,
+                &shared.0,
+                &sol.solved,
+                flat.as_ref().map(|f| (f, tone)),
+                planned.as_ref(),
+                &iso_path,
+                &cancel,
+                &|p| {
+                    let _ = app_bg.emit("carve://progress", &p);
+                    update_burn_job(&bridge_bg, |st| {
+                        st.phase = "compose".into();
+                        st.percent = p.percent;
+                        st.message = format!("生成镜像 {:.0}%", p.percent);
+                    });
+                },
+            )?;
+
+            drive::check_burnable(&drive_id, &iso_path)?;
+            if is_erasable {
+                drive::erase(&drive_id, &cancel, &mut |p| {
+                    let _ = app_bg.emit("burn://progress", &p);
+                    update_burn_job(&bridge_bg, |st| {
+                        st.phase = "erase".into();
+                        if let Some(pct) = p.percent {
+                            st.percent = pct;
+                        }
+                        if !p.message.is_empty() {
+                            st.message = p.message.clone();
+                        }
+                    });
+                })?;
+                if cancel.load(AtomicOrdering::Relaxed) {
+                    return Err("已取消".into());
+                }
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                let reporter = app_bg.clone();
+                let bridge_cb = bridge_bg.clone();
+                drive::windows::burn(&drive_id, &iso_path, speed, verify, perform_opc, cancel.clone(), move |percent, phase_msg| {
+                    let p = drive::burner::BurnProgress {
+                        percent: Some(percent),
+                        message: phase_msg.to_string(),
+                        ..Default::default()
+                    };
+                    let _ = reporter.emit("burn://progress", p);
+                    update_burn_job(&bridge_cb, |st| {
+                        st.phase = "write".into();
+                        st.percent = percent;
+                        st.message = phase_msg.to_string();
+                    });
+                })?;
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = perform_opc;
+                let argv = drive::burner::burn_command(&drive_id, &iso_path, speed, verify)?;
+                let mut emit = |p: drive::burner::BurnProgress| {
+                    let _ = app_bg.emit("burn://progress", &p);
+                    update_burn_job(&bridge_bg, |st| {
+                        st.phase = "write".into();
+                        if let Some(pct) = p.percent {
+                            st.percent = pct;
+                        }
+                        if !p.message.is_empty() {
+                            st.message = p.message.clone();
+                        }
+                    });
+                };
+                drive::burner::burn(&argv, &cancel, &mut emit)?;
+            }
+            Ok(())
+        })();
+
+        if auto_clean_iso {
+            let _ = std::fs::remove_file(&iso_path);
+        }
+        match run_res {
+            Ok(()) => update_burn_job(&bridge_bg, |st| {
+                st.running = false;
+                st.phase = "done".into();
+                st.percent = 100.0;
+                st.message = "刻录完成".into();
+            }),
+            Err(e) => update_burn_job(&bridge_bg, |st| {
+                st.running = false;
+                st.phase = "failed".into();
+                st.error = Some(e.clone());
+                st.message = e;
+            }),
+        }
+    });
+
+    Ok(json!({
+        "ok": true,
+        "started": true,
+        "driveId": drive_id,
+        "presetId": preset_id,
+        "speed": speed,
+        "verify": verify,
+        "performOpc": perform_opc,
+        "autoCleanIso": auto_clean_iso,
+        "isoPath": iso_path,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
@@ -3024,6 +3361,11 @@ mod tests {
                     "discratcher_reorder_item",
                     "discratcher_save_design",
                     "discratcher_open_design",
+                    "discratcher_list_presets",
+                    "discratcher_list_drives",
+                    "discratcher_export_iso",
+                    "discratcher_burn_status",
+                    "discratcher_burn_design",
                 ] {
                     assert!(names.contains(&expected), "missing MCP tool {expected}");
                 }
