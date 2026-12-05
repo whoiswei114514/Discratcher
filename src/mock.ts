@@ -377,6 +377,8 @@ export async function call(cmd: string, a: Record<string, any>): Promise<unknown
         addonInstalled: true,
         addonDir: 'C:\\Users\\demo\\AppData\\Roaming\\Blender Foundation\\Blender\\4.5\\scripts\\addons\\discratcher_bridge',
       }
+    case 'blender_launch':
+      return null
     case 'blender_import_blend': {
       const payload = { ok: true, kind: 'model', path: '/Users/demo/star.obj', name: a.req?.name ?? 'blend' }
       emit('blender://import', payload)

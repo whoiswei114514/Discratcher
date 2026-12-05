@@ -91,7 +91,16 @@ export async function pickModel(): Promise<string | null> {
   if (mock) return ['/Users/demo/star.obj', '/Users/demo/gem.glb'][mockModels++ % 2]
   const r = await open({
     multiple: false,
-    filters: [{ name: t('dialog.modelFilter'), extensions: ['obj', 'gltf', 'glb'] }],
+    filters: [{ name: t('dialog.modelFilter'), extensions: ['obj', 'gltf', 'glb', 'blend'] }],
+  })
+  return typeof r === 'string' ? r : null
+}
+
+export async function pickBlendFile(): Promise<string | null> {
+  if (mock) return '/Users/demo/scene.blend'
+  const r = await open({
+    multiple: false,
+    filters: [{ name: 'Blender (.blend)', extensions: ['blend'] }],
   })
   return typeof r === 'string' ? r : null
 }

@@ -186,6 +186,9 @@
                 </span>
               </div>
               <div class="setting-control">
+                <UiButton variant="soft" :icon="mdiPlay" :disabled="blenderBusy || !blenderStatus?.blenderDetected" @click="launchBlender">
+                  {{ t('settings.blenderLaunch') }}
+                </UiButton>
                 <UiButton variant="soft" :icon="mdiFolderOutline" :disabled="blenderBusy" @click="chooseBlenderExe">
                   {{ t('settings.blenderBrowse') }}
                 </UiButton>
@@ -485,6 +488,17 @@ async function installBlenderAddon() {
   } finally {
     blenderBusy.value = false
     blenderInstalling.value = false
+  }
+}
+
+async function launchBlender() {
+  blenderFeedback.value = null
+  try {
+    await call('blender_launch')
+  } catch (e) {
+    const msg = String(e)
+    blenderFeedback.value = { tone: 'error', message: msg }
+    notifyError(msg)
   }
 }
 

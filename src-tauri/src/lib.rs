@@ -920,6 +920,11 @@ async fn blender_install_addon(app: AppHandle) -> Result<blender::BlenderStatus,
 }
 
 #[tauri::command]
+async fn blender_launch(app: AppHandle) -> Result<(), String> {
+    blocking(move || blender::launch_blender(&app)).await
+}
+
+#[tauri::command]
 async fn blender_import_blend(
     app: AppHandle,
     req: blender::BlendImportReq,
@@ -1019,6 +1024,7 @@ pub fn run() {
             blender_status,
             blender_set_path,
             blender_install_addon,
+            blender_launch,
             blender_import_blend,
             list_sequence_dir,
             koikatsu_status,

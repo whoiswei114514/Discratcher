@@ -1338,6 +1338,18 @@ pub fn set_blender_path(app: &AppHandle, path: String) -> Result<BlenderStatus, 
     Ok(get_status(app))
 }
 
+pub fn launch_blender(app: &AppHandle) -> Result<(), String> {
+    let exe = detect_blender_executable(app)
+        .ok_or_else(|| "Blender executable not found. Please set the Blender path in Settings first.".to_string())?;
+    let mut cmd = Command::new(&exe);
+    if let Some(parent) = exe.parent() {
+        cmd.current_dir(parent);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("Failed to launch {}: {e}", exe.display()))?;
+    Ok(())
+}
+
 pub fn install_addon(app: &AppHandle) -> Result<BlenderStatus, String> {
     let state = app.state::<crate::Studio>();
     let bridge = state.bridge();

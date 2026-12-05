@@ -1155,7 +1155,8 @@ fn solve_sequence_patch(
                 .collect();
             let off_poses_per_frame: Vec<Vec<(V3, V3)>> = (0..m)
                 .map(|k| {
-                    let mut others: Vec<usize> = (0..m).filter(|&i| i != k).collect();
+                    let min_gap = if seq.colour && m >= 4 { 2 } else { 1 };
+                    let mut others: Vec<usize> = (0..m).filter(|&i| i.abs_diff(k) >= min_gap).collect();
                     if others.len() > 8 {
                         let step = others.len() as f64 / 8.0;
                         others = (0..8)

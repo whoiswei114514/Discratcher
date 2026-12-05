@@ -563,8 +563,18 @@
                 :options="pictureColourOptions"
                 @update:model-value="setSelectedSequenceColour($event === 'colour')"
               />
-              <div class="motion-row">
-                <span class="small muted">{{ t('holo.seqMultiplex') }}</span>
+              <div class="field">
+                <div class="row">
+                  <span class="grow small muted">{{ t('holo.seqMultiplex') }}</span>
+                  <span
+                    class="muted info-tip"
+                    tabindex="0"
+                    :aria-label="t(sequenceMultiplexHints[selectedSequence.multiplex ?? 'angle'])"
+                    :data-tooltip="t(sequenceMultiplexHints[selectedSequence.multiplex ?? 'angle'])"
+                  >
+                    <UiIcon :path="mdiInformationOutline" :size="15" />
+                  </span>
+                </div>
                 <UiSelect
                   :model-value="selectedSequence.multiplex ?? 'angle'"
                   :label="t('holo.seqMultiplex')"
@@ -572,7 +582,6 @@
                   @update:model-value="setSelectedSequenceMultiplex($event as SequenceMultiplex)"
                 />
               </div>
-              <p class="hint">{{ t(sequenceMultiplexHints[selectedSequence.multiplex ?? 'angle']) }}</p>
               <UiSlider
                 v-if="(selectedSequence.multiplex ?? 'angle') !== 'sectors'"
                 :model-value="selectedSequence.tiltDeg"
@@ -921,6 +930,119 @@
             <UiSwitch v-model="showEye">{{ t('holo.showEye') }}</UiSwitch>
           </UiSection>
 
+          <!-- External bridges: Blender and Koikatsu Sunshine live sync & quick actions. -->
+          <UiSection name="bridge" :icon="mdiConnection" :title="t('holo.bridgeTitle')">
+            <template #actions>
+              <UiButton
+                icon-only
+                variant="ghost"
+                :icon="mdiRefresh"
+                :disabled="bridgeBusy"
+                :aria-label="t('settings.bridgeRefresh')"
+                :data-tooltip="t('settings.bridgeRefresh')"
+                @click="refreshBridgeStatus"
+              />
+              <UiButton
+                icon-only
+                variant="ghost"
+                :icon="mdiCogOutline"
+                :aria-label="t('holo.bridgeOpenSettings')"
+                :data-tooltip="t('holo.bridgeOpenSettings')"
+                @click="s.view = 'settings'"
+              />
+            </template>
+            <div class="fact-row">
+              <span>{{ t('settings.bridgeStatus') }}</span>
+              <span class="mono muted small">
+                {{
+                  bridgeBlender?.bridgeRunning
+                    ? `127.0.0.1:${bridgeBlender.port ?? 47821}`
+                    : bridgeBlender?.lastError || t('settings.bridgeStopped')
+                }}
+              </span>
+            </div>
+            <div class="bridge-group">
+              <div class="bridge-head">
+                <span class="grow">{{ t('holo.bridgeBlenderTitle') }}</span>
+                <span class="small bridge-state" :class="{ ok: bridgeBlender?.addonInstalled, muted: !bridgeBlender?.addonInstalled }">
+                  {{
+                    !bridgeBlender?.blenderDetected
+                      ? t('holo.bridgeNotDetected')
+                      : bridgeBlender.addonInstalled
+                        ? t('holo.bridgeReady')
+                        : t('holo.bridgeNeedInstall')
+                  }}
+                </span>
+                <span
+                  class="muted info-tip"
+                  tabindex="0"
+                  :aria-label="t('holo.bridgeBlenderHint')"
+                  :data-tooltip="t('holo.bridgeBlenderHint')"
+                >
+                  <UiIcon :path="mdiInformationOutline" :size="15" />
+                </span>
+              </div>
+              <div class="bridge-actions">
+                <UiButton variant="soft" size="sm" :icon="mdiPlay" :disabled="bridgeBusy || !bridgeBlender?.blenderDetected" @click="launchBlenderApp">
+                  {{ t('holo.bridgeBlenderLaunch') }}
+                </UiButton>
+                <UiButton variant="soft" size="sm" :icon="mdiCubeOutline" :disabled="loadingMesh || !!s.job" @click="importBlendFromPicker">
+                  {{ t('holo.bridgeBlenderImport') }}
+                </UiButton>
+                <UiButton
+                  v-if="bridgeBlender?.blenderDetected && !bridgeBlender?.addonInstalled"
+                  variant="solid"
+                  size="sm"
+                  :icon="mdiPuzzleOutline"
+                  :disabled="bridgeBusy"
+                  @click="installBlenderFromPanel"
+                >
+                  {{ t('holo.bridgeBlenderInstall') }}
+                </UiButton>
+              </div>
+            </div>
+            <div class="bridge-group">
+              <div class="bridge-head">
+                <span class="grow">{{ t('holo.bridgeKoikatsuTitle') }}</span>
+                <span class="small bridge-state" :class="{ ok: bridgeKoikatsu?.pluginInstalled, muted: !bridgeKoikatsu?.pluginInstalled }">
+                  {{
+                    !bridgeKoikatsu?.gameDetected
+                      ? t('holo.bridgeNotDetected')
+                      : bridgeKoikatsu.pluginInstalled
+                        ? t('holo.bridgeReady')
+                        : t('holo.bridgeNeedInstall')
+                  }}
+                </span>
+                <span
+                  class="muted info-tip"
+                  tabindex="0"
+                  :aria-label="t('holo.bridgeKoikatsuHint')"
+                  :data-tooltip="t('holo.bridgeKoikatsuHint')"
+                >
+                  <UiIcon :path="mdiInformationOutline" :size="15" />
+                </span>
+              </div>
+              <div class="bridge-actions">
+                <UiButton variant="soft" size="sm" :icon="mdiPlay" :disabled="bridgeBusy || !bridgeKoikatsu?.studioExe" @click="launchKoikatsuApp('studio')">
+                  {{ t('settings.koikatsuLaunchStudio') }}
+                </UiButton>
+                <UiButton variant="soft" size="sm" :icon="mdiPlay" :disabled="bridgeBusy || !bridgeKoikatsu?.gameExe" @click="launchKoikatsuApp('game')">
+                  {{ t('settings.koikatsuLaunchGame') }}
+                </UiButton>
+                <UiButton
+                  v-if="bridgeKoikatsu?.gameDetected && bridgeKoikatsu?.bepinexInstalled && !bridgeKoikatsu?.pluginInstalled"
+                  variant="solid"
+                  size="sm"
+                  :icon="mdiPuzzleOutline"
+                  :disabled="bridgeBusy"
+                  @click="installKoikatsuFromPanel"
+                >
+                  {{ t('holo.bridgeKoikatsuInstall') }}
+                </UiButton>
+              </div>
+            </div>
+          </UiSection>
+
         </UiAccordion>
       </div>
 
@@ -1242,9 +1364,9 @@
 <script setup lang="ts">
 import { composeThumb, THUMB_DISC } from '../holo/designThumb'
 import { thanksScene } from '../holo/thanksDisc'
-import { mdiAlertOctagonOutline, mdiAlertOutline, mdiAxisArrow, mdiCircleOutline, mdiCircleSlice2, mdiClose, mdiCloseBoxOutline, mdiContentCopy, mdiContentCut, mdiContentSaveOutline, mdiCrosshairsGps, mdiCubeOutline, mdiCursorDefaultOutline, mdiCursorMove, mdiDotsHorizontal, mdiEarthArrowUp, mdiEyeOffOutline, mdiEyeOutline, mdiFileOutline, mdiFilePlusOutline, mdiFilmstrip, mdiFire, mdiFolderAlertOutline, mdiFolderOpenOutline, mdiFolderOutline, mdiFolderPlusOutline, mdiFolderSearchOutline, mdiGrid, mdiHarddisk, mdiImageFilterBlackWhite, mdiImageFilterCenterFocus, mdiImageOutline, mdiImagePlusOutline, mdiLayersOutline, mdiLightbulbOutline, mdiLinkVariant, mdiMouse, mdiMouseLeftClickOutline, mdiMouseRightClickOutline, mdiMouseScrollWheel, mdiPause, mdiPencilOutline, mdiPentagonOutline, mdiPlay, mdiPlus, mdiRedo, mdiResize, mdiRestore, mdiRotateOrbit, mdiShapePlusOutline, mdiTrashCanOutline, mdiUndo } from '@mdi/js'
+import { mdiAlertOctagonOutline, mdiAlertOutline, mdiAxisArrow, mdiCircleOutline, mdiCircleSlice2, mdiClose, mdiCloseBoxOutline, mdiCogOutline, mdiConnection, mdiContentCopy, mdiContentCut, mdiContentSaveOutline, mdiCrosshairsGps, mdiCubeOutline, mdiCursorDefaultOutline, mdiCursorMove, mdiDotsHorizontal, mdiEarthArrowUp, mdiEyeOffOutline, mdiEyeOutline, mdiFileOutline, mdiFilePlusOutline, mdiFilmstrip, mdiFire, mdiFolderAlertOutline, mdiFolderOpenOutline, mdiFolderOutline, mdiFolderPlusOutline, mdiFolderSearchOutline, mdiGrid, mdiHarddisk, mdiImageFilterBlackWhite, mdiImageFilterCenterFocus, mdiImageOutline, mdiImagePlusOutline, mdiInformationOutline, mdiLayersOutline, mdiLightbulbOutline, mdiLinkVariant, mdiMouse, mdiMouseLeftClickOutline, mdiMouseRightClickOutline, mdiMouseScrollWheel, mdiPause, mdiPencilOutline, mdiPentagonOutline, mdiPlay, mdiPlus, mdiPuzzleOutline, mdiRedo, mdiRefresh, mdiResize, mdiRestore, mdiRotateOrbit, mdiShapePlusOutline, mdiTrashCanOutline, mdiUndo } from '@mdi/js'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, shallowRef, watch } from 'vue'
-import { call, on, defaultDesignLocation, pickDataSources, pickDesign, pickFolder, pickImage, pickModel, pickSavePath, pickSequenceFiles, revealPath, openInBrowser, type RecentDesign } from '../api'
+import { call, on, defaultDesignLocation, pickBlendFile, pickDataSources, pickDesign, pickFolder, pickImage, pickModel, pickSavePath, pickSequenceFiles, revealPath, openInBrowser, type RecentDesign } from '../api'
 import { discSectorsFor } from '../disc'
 import type { LocalTemplate } from '../holo/templates'
 import type { ZoneKind } from '../holo/usability'
@@ -1816,8 +1938,94 @@ async function addModelPath(path: string, displayName?: string) {
 async function addModelFromPicker() {
   const path = await pickModel()
   if (!path) return
-  await addModelPath(path)
+  if (BLEND_EXT_RE.test(path)) await importBlendFile(path)
+  else await addModelPath(path)
 }
+
+interface HoloBridgeBlenderStatus {
+  bridgeRunning: boolean
+  port: number | null
+  lastError: string | null
+  blenderPath: string | null
+  blenderDetected: boolean
+  addonInstalled: boolean
+}
+
+interface HoloBridgeKoikatsuStatus {
+  gameDetected: boolean
+  studioExe: string | null
+  gameExe: string | null
+  bepinexInstalled: boolean
+  pluginInstalled: boolean
+}
+
+const bridgeBlender = ref<HoloBridgeBlenderStatus | null>(null)
+const bridgeKoikatsu = ref<HoloBridgeKoikatsuStatus | null>(null)
+const bridgeBusy = ref(false)
+
+async function refreshBridgeStatus() {
+  bridgeBusy.value = true
+  try {
+    const [b, k] = await Promise.allSettled([
+      call<HoloBridgeBlenderStatus>('blender_status'),
+      call<HoloBridgeKoikatsuStatus>('koikatsu_status'),
+    ])
+    if (b.status === 'fulfilled') bridgeBlender.value = b.value
+    if (k.status === 'fulfilled') bridgeKoikatsu.value = k.value
+  } finally {
+    bridgeBusy.value = false
+  }
+}
+
+async function launchBlenderApp() {
+  try {
+    await call('blender_launch')
+  } catch (e) {
+    notifyError(String(e))
+  }
+}
+
+async function importBlendFromPicker() {
+  const path = await pickBlendFile()
+  if (!path) return
+  await importBlendFile(path)
+}
+
+async function installBlenderFromPanel() {
+  bridgeBusy.value = true
+  try {
+    bridgeBlender.value = await call<HoloBridgeBlenderStatus>('blender_install_addon')
+    notifySuccess(t('holo.bridgeReady'))
+  } catch (e) {
+    notifyError(String(e))
+  } finally {
+    bridgeBusy.value = false
+  }
+}
+
+async function launchKoikatsuApp(target: 'studio' | 'game') {
+  try {
+    await call('koikatsu_launch', { target })
+  } catch (e) {
+    notifyError(String(e))
+  }
+}
+
+async function installKoikatsuFromPanel() {
+  bridgeBusy.value = true
+  try {
+    bridgeKoikatsu.value = await call<HoloBridgeKoikatsuStatus>('koikatsu_install_plugin')
+    notifySuccess(t('settings.koikatsuPluginReady'))
+  } catch (e) {
+    notifyError(String(e))
+  } finally {
+    bridgeBusy.value = false
+  }
+}
+
+watch(openGroup, (group) => {
+  if (group === 'bridge') void refreshBridgeStatus()
+})
 
 
 function selectObject(id: string | null) {
@@ -2623,7 +2831,7 @@ async function addSequenceFrames(
       visible: true,
       frames: [...frames],
       tiltDeg: typeof optsArg?.tiltDeg === 'number' && Number.isFinite(optsArg.tiltDeg) ? Math.min(30, Math.max(1, optsArg.tiltDeg)) : 8,
-      colour: optsArg?.colour ?? false,
+      colour: optsArg?.colour ?? true,
       ...(typeof optsArg?.exposure === 'number' && Number.isFinite(optsArg.exposure)
         ? { exposure: Math.min(1.5, Math.max(0.3, optsArg.exposure)) }
         : {}),
@@ -4867,6 +5075,7 @@ onMounted(async () => {
   void setupTauriFileDrop()
 
   void loadRecents()
+  void refreshBridgeStatus()
 })
 
 onBeforeUnmount(() => {
@@ -5007,4 +5216,10 @@ img.thumb { object-fit: cover; }
 .unusable { border-radius: 0 var(--oc-radius-pill) var(--oc-radius-pill) 0; background: repeating-linear-gradient(45deg, var(--oc-zone-hatch) 0 1px, var(--oc-zone-ground) 1px 4px); }
 /* The crop's outline on the disc. */
 .cropped { box-sizing: border-box; margin: 0 var(--oc-space-sm); border: 1.5px solid color-mix(in srgb, var(--oc-accent) 90%, transparent); border-radius: 2px; }
+.info-tip { flex: none; display: inline-flex; align-items: center; cursor: help; }
+.bridge-group { display: flex; flex-direction: column; gap: var(--oc-space-xs); padding-top: var(--oc-space-xs); border-top: 1px solid var(--oc-border-muted); }
+.bridge-head { display: flex; align-items: center; gap: var(--oc-space-xs); }
+.bridge-state { flex: none; }
+.bridge-state.ok { color: var(--oc-fg-good, var(--oc-accent)); }
+.bridge-actions { display: flex; flex-wrap: wrap; gap: var(--oc-space-xs); }
 </style>
