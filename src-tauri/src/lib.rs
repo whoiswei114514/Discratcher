@@ -43,6 +43,10 @@ impl Studio {
             .get_or_init(|| Arc::new(blender::BridgeState::default()))
     }
 
+    pub(crate) fn is_holding(&self) -> bool {
+        self.holding.load(Ordering::SeqCst) > 0
+    }
+
     pub(crate) fn fresh_cancel(&self) -> Arc<AtomicBool> {
         self.cancel.store(false, Ordering::Relaxed);
         self.cancel.clone()
@@ -278,6 +282,13 @@ fn set_unsaved(unsaved: bool) {
 #[tauri::command]
 fn quit_app(app: AppHandle) {
     UNSAVED.store(false, Ordering::SeqCst);
+    blender::cleanup_bridge_file_if_owner(&app);
+    app.exit(0);
+}
+
+pub(crate) fn force_quit_for_takeover(app: &AppHandle) {
+    UNSAVED.store(false, Ordering::SeqCst);
+    blender::cleanup_bridge_file_if_owner(app);
     app.exit(0);
 }
 
@@ -1083,15 +1094,117 @@ async fn koikatsu_launch(app: AppHandle, target: String) -> Result<(), String> {
     blocking(move || koikatsu::launch_game(&app, target)).await
 }
 
+fn default_bridge_json_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        return std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|d| d.join("dev.popcornboom.discratcher").join("bridge.json"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|h| h.join("Library").join("Application Support").join("dev.popcornboom.discratcher").join("bridge.json"));
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        return std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+            .map(|d| d.join("dev.popcornboom.discratcher").join("bridge.json"));
+    }
+}
+
+fn cleanup_stale_webview_dirs(local_data_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(local_data_dir) else {
+        return;
+    };
+    let my_pid = std::process::id();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(pid_str) = name.strip_prefix("EBWebView-session-") else {
+            continue;
+        };
+        if let Ok(pid) = pid_str.parse::<u32>() {
+            if pid != my_pid && !blender::is_pid_alive(pid) {
+                let _ = std::fs::remove_dir_all(&p);
+            }
+        }
+    }
+}
+
+fn build_main_window_with(app: &AppHandle, data_dir: Option<PathBuf>) -> tauri::Result<tauri::WebviewWindow> {
+    let mut builder = if let Some(cfg) = app.config().app.windows.first() {
+        tauri::WebviewWindowBuilder::from_config(app, cfg)?
+    } else {
+        tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+            .title("Discratcher")
+            .inner_size(1360.0, 860.0)
+    };
+    if let Some(dir) = data_dir {
+        builder = builder.data_directory(dir);
+    }
+    builder.build()
+}
+
+fn create_main_window(app: &tauri::App, action: blender::StartupAction) -> tauri::Result<()> {
+    let handle = app.handle();
+    let local_dir = handle.path().app_local_data_dir().ok();
+    if let Some(ref dir) = local_dir {
+        cleanup_stale_webview_dirs(dir);
+    }
+    let isolated_dir = local_dir
+        .as_ref()
+        .map(|d| d.join(format!("EBWebView-session-{}", std::process::id())));
+    let res = match action {
+        blender::StartupAction::LaunchIsolatedFallback => build_main_window_with(handle, isolated_dir),
+        blender::StartupAction::LaunchNormal => match build_main_window_with(handle, None) {
+            Ok(win) => Ok(win),
+            Err(first_err) if handle.get_webview_window("main").is_none() => {
+                if let Some(ref dir) = local_dir {
+                    let _ = std::fs::create_dir_all(dir);
+                    let _ = std::fs::write(
+                        dir.join("startup-fallback.log"),
+                        format!("Default WebView2 init failed ({first_err}); retrying isolated profile.\n"),
+                    );
+                }
+                build_main_window_with(handle, isolated_dir)
+            }
+            Err(first_err) => Err(first_err),
+        },
+        blender::StartupAction::ExitFocusedExisting => return Ok(()),
+    };
+    if let Err(ref err) = res {
+        if let Some(ref dir) = local_dir {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join("startup-error.log"), format!("{err}\n"));
+        }
+    }
+    res.map(|_| ())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let action = blender::coordinate_existing_instance(default_bridge_json_path().as_deref());
+    if action == blender::StartupAction::ExitFocusedExisting {
+        return;
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Studio::default())
-        .setup(|app| {
+        .setup(move |app| {
+            create_main_window(app, action)?;
             blender::start(app.handle());
             Ok(())
         })
@@ -1170,11 +1283,15 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|app, e| {
-            if let tauri::RunEvent::ExitRequested { api, .. } = e {
+        .run(|app, e| match e {
+            tauri::RunEvent::ExitRequested { api, .. } => {
                 if hold_for_unsaved(app) || release_then_exit(app) {
                     api.prevent_exit();
                 }
             }
+            tauri::RunEvent::Exit => {
+                blender::cleanup_bridge_file_if_owner(app);
+            }
+            _ => {}
         });
 }

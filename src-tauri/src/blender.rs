@@ -299,8 +299,13 @@ pub fn start(app: &AppHandle) {
         *bridge.port.lock().unwrap() = Some(port);
         *bridge.last_error.lock().unwrap() = None;
 
-        if let Err(e) = write_bridge_file(&app, port) {
-            *bridge.last_error.lock().unwrap() = Some(e);
+        let skip_overwrite = !is_interactive_desktop()
+            && port != DEFAULT_PORT
+            && bridge_json_has_live_default_instance(&app);
+        if !skip_overwrite {
+            if let Err(e) = write_bridge_file(&app, port) {
+                *bridge.last_error.lock().unwrap() = Some(e);
+            }
         }
 
         for incoming in listener.incoming() {
@@ -320,12 +325,246 @@ pub fn start(app: &AppHandle) {
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupAction {
+    LaunchNormal,
+    LaunchIsolatedFallback,
+    ExitFocusedExisting,
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn current_desktop_name() -> String {
+    type Hdesk = *mut core::ffi::c_void;
+    const UOI_NAME: i32 = 2;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetThreadDesktop(dwThreadId: u32) -> Hdesk;
+        fn GetUserObjectInformationW(
+            hObj: Hdesk,
+            nIndex: i32,
+            pvInfo: *mut u16,
+            nLength: u32,
+            lpnLengthNeeded: *mut u32,
+        ) -> i32;
+    }
+    unsafe {
+        let hdesk = GetThreadDesktop(GetCurrentThreadId());
+        if hdesk.is_null() {
+            return "Default".to_string();
+        }
+        let mut buf = [0u16; 256];
+        let mut needed: u32 = 0;
+        let ok = GetUserObjectInformationW(
+            hdesk,
+            UOI_NAME,
+            buf.as_mut_ptr(),
+            (buf.len() * 2) as u32,
+            &mut needed,
+        );
+        if ok == 0 {
+            return "Default".to_string();
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let name = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if name.is_empty() {
+            "Default".to_string()
+        } else {
+            name
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn current_desktop_name() -> String {
+    "Default".to_string()
+}
+
+pub(crate) fn is_interactive_desktop() -> bool {
+    current_desktop_name().eq_ignore_ascii_case("Default")
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn is_pid_alive(pid: u32) -> bool {
+    type Handle = *mut core::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> Handle;
+        fn GetExitCodeProcess(hProcess: Handle, lpExitCode: *mut u32) -> i32;
+        fn CloseHandle(hObject: Handle) -> i32;
+        fn GetLastError() -> u32;
+    }
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(h, &mut code);
+        CloseHandle(h);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let proc_dir = Path::new("/proc");
+    if proc_dir.is_dir() {
+        proc_dir.join(pid.to_string()).exists()
+    } else {
+        true
+    }
+}
+
+fn loopback_http_json(port: u16, method: &str, path: &str, timeout: Duration) -> Option<(u16, Value)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = if method == "GET" {
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+    } else {
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    };
+    stream.write_all(req.as_bytes()).ok()?;
+    let _ = stream.flush();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).ok()?;
+    let head_end = find_header_end(&raw)?;
+    let head_str = std::str::from_utf8(&raw[..head_end]).ok()?;
+    let status = head_str
+        .lines()
+        .next()?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u16>()
+        .ok()?;
+    let body = serde_json::from_slice::<Value>(&raw[head_end + 4..]).unwrap_or(Value::Null);
+    Some((status, body))
+}
+
+fn read_port_from_bridge_json(path: &Path) -> Option<u16> {
+    let raw = std::fs::read(path).ok()?;
+    let val: Value = serde_json::from_slice(&raw).ok()?;
+    val.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).filter(|&p| p > 0)
+}
+
+fn bridge_json_has_live_default_instance(app: &AppHandle) -> bool {
+    let Ok(dir) = app.path().app_data_dir() else {
+        return false;
+    };
+    let path = dir.join("bridge.json");
+    let Some(port) = read_port_from_bridge_json(&path) else {
+        return false;
+    };
+    matches!(
+        loopback_http_json(port, "GET", "/health", Duration::from_millis(400)),
+        Some((200, v)) if v.get("app").and_then(Value::as_str) == Some("Discratcher")
+            && v.get("desktop").and_then(Value::as_str).is_some_and(|d| d.eq_ignore_ascii_case("Default"))
+    )
+}
+
+pub(crate) fn coordinate_existing_instance(bridge_json_path: Option<&Path>) -> StartupAction {
+    let my_desktop = current_desktop_name();
+    let mut ports = Vec::with_capacity(2);
+    if let Some(p) = bridge_json_path.and_then(read_port_from_bridge_json) {
+        ports.push(p);
+    }
+    if !ports.contains(&DEFAULT_PORT) {
+        ports.push(DEFAULT_PORT);
+    }
+    coordinate_existing_instance_with(&my_desktop, &ports)
+}
+
+pub(crate) fn coordinate_existing_instance_with(my_desktop: &str, candidate_ports: &[u16]) -> StartupAction {
+    let interactive = my_desktop.eq_ignore_ascii_case("Default");
+    let my_pid = std::process::id() as u64;
+    let mut found: Option<(u16, Value)> = None;
+    for &port in candidate_ports {
+        if let Some((200, v)) = loopback_http_json(port, "GET", "/health", Duration::from_millis(400)) {
+            if v.get("app").and_then(Value::as_str) == Some("Discratcher")
+                && v.get("pid").and_then(Value::as_u64) != Some(my_pid)
+            {
+                found = Some((port, v));
+                break;
+            }
+        }
+    }
+
+    let Some((port, health)) = found else {
+        return if interactive {
+            StartupAction::LaunchNormal
+        } else {
+            StartupAction::LaunchIsolatedFallback
+        };
+    };
+
+    if !interactive {
+        return StartupAction::LaunchIsolatedFallback;
+    }
+
+    let remote_desktop = health.get("desktop").and_then(Value::as_str).unwrap_or("");
+    let remote_has_window = health.get("hasWindow").and_then(Value::as_bool).unwrap_or(false);
+    if remote_desktop.eq_ignore_ascii_case(my_desktop) && remote_has_window {
+        if let Some((200, v)) = loopback_http_json(port, "POST", "/window/focus", Duration::from_millis(800)) {
+            if v.get("focused").and_then(Value::as_bool) == Some(true) {
+                return StartupAction::ExitFocusedExisting;
+            }
+        }
+        return StartupAction::LaunchIsolatedFallback;
+    }
+
+    if let Some((200, v)) = loopback_http_json(port, "POST", "/window/takeover", Duration::from_millis(800)) {
+        if v.get("exiting").and_then(Value::as_bool) == Some(true) {
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_err() {
+                    std::thread::sleep(Duration::from_millis(250));
+                    return StartupAction::LaunchNormal;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    StartupAction::LaunchIsolatedFallback
+}
+
+pub(crate) fn cleanup_bridge_file_if_owner(app: &AppHandle) {
+    let Ok(dir) = app.path().app_data_dir() else {
+        return;
+    };
+    let path = dir.join("bridge.json");
+    let Ok(raw) = std::fs::read(&path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&raw) else {
+        return;
+    };
+    if val.get("pid").and_then(Value::as_u64) == Some(std::process::id() as u64) {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 fn write_bridge_file(app: &AppHandle, port: u16) -> Result<(), String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let payload = json!({
         "port": port,
         "pid": std::process::id(),
+        "desktop": current_desktop_name(),
         "version": env!("CARGO_PKG_VERSION"),
         "mcpUrl": format!("http://127.0.0.1:{port}/mcp"),
     });
@@ -611,6 +850,15 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, bound_port: u16) {
             let has_scene = studio.live_scene.lock().unwrap().is_some();
             let options = studio.live_options.lock().unwrap().clone();
             let linked_keys = studio.bridge().linked_keys();
+            let has_window = app.get_webview_window("main").is_some();
+            let busy = studio.is_holding()
+                || studio
+                    .bridge()
+                    .burn_job
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|j| j.running);
             write_json(
                 &mut stream,
                 200,
@@ -619,6 +867,10 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, bound_port: u16) {
                     "ok": true,
                     "app": "Discratcher",
                     "version": env!("CARGO_PKG_VERSION"),
+                    "pid": std::process::id(),
+                    "desktop": current_desktop_name(),
+                    "hasWindow": has_window,
+                    "busy": busy,
                     "port": bound_port,
                     "mcpUrl": format!("http://127.0.0.1:{bound_port}/mcp"),
                     "hasScene": has_scene,
@@ -626,6 +878,53 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, bound_port: u16) {
                     "linkedKeys": linked_keys,
                 }),
             );
+        }
+        ("POST", "/window/focus") => {
+            focus_main_window(app);
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "focused": app.get_webview_window("main").is_some(),
+                    "desktop": current_desktop_name(),
+                }),
+            );
+        }
+        ("POST", "/window/takeover") => {
+            let studio = app.state::<crate::Studio>();
+            let busy = studio.is_holding()
+                || studio
+                    .bridge()
+                    .burn_job
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|j| j.running);
+            let interactive = is_interactive_desktop();
+            let has_window = app.get_webview_window("main").is_some();
+            if busy || (interactive && has_window) {
+                write_json(
+                    &mut stream,
+                    409,
+                    "Conflict",
+                    &json!({
+                        "ok": false,
+                        "busy": busy,
+                        "interactive": interactive,
+                        "hasWindow": has_window,
+                        "error": "Cannot take over an active interactive or burning instance",
+                    }),
+                );
+                return;
+            }
+            write_json(&mut stream, 200, "OK", &json!({ "ok": true, "exiting": true }));
+            let app_clone = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                crate::force_quit_for_takeover(&app_clone);
+            });
         }
         ("POST", "/import/model") => {
             let parsed: Result<ImportModelReq, _> = serde_json::from_slice(&req.body);
@@ -3449,5 +3748,80 @@ mod tests {
         assert!(d3.exists());
         assert_eq!(state.linked_keys(), vec!["blender:live:model:Scene"]);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn spawn_mock_bridge(responses: Vec<(&'static str, &'static str, &'static str, Value)>) -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_bg = alive.clone();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut idx = 0usize;
+            while alive_bg.load(AtomicOrdering::Relaxed) && idx < responses.len() {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        if let Ok(req) = read_http_request(&mut stream, port) {
+                            let route = format!("{} {}", req.method, req.path);
+                            seen.push(route.clone());
+                            let (_, status_num, reason, body) = &responses[idx];
+                            let code: u16 = status_num.parse().unwrap_or(200);
+                            write_json(&mut stream, code, reason, body);
+                            if route == "POST /window/takeover" && code == 200 {
+                                idx += 1;
+                                break;
+                            }
+                            idx += 1;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            seen
+        });
+        (port, alive, handle)
+    }
+
+    #[test]
+    fn startup_coordination_focuses_same_desktop_and_takes_over_hidden_mcp() {
+        // 1. Same Default desktop with visible window -> focus & exit
+        let (p1, a1, h1) = spawn_mock_bridge(vec![
+            ("GET", "200", "OK", json!({ "app": "Discratcher", "pid": 999999u64, "desktop": "Default", "hasWindow": true })),
+            ("POST", "200", "OK", json!({ "ok": true, "focused": true })),
+        ]);
+        assert_eq!(coordinate_existing_instance_with("Default", &[p1]), StartupAction::ExitFocusedExisting);
+        a1.store(false, AtomicOrdering::Relaxed);
+        assert_eq!(h1.join().unwrap(), vec!["GET /health", "POST /window/focus"]);
+
+        // 2. Hidden exebox desktop -> graceful takeover & normal GUI launch
+        let (p2, a2, h2) = spawn_mock_bridge(vec![
+            ("GET", "200", "OK", json!({ "app": "Discratcher", "pid": 999999u64, "desktop": "exebox-abc", "hasWindow": true })),
+            ("POST", "200", "OK", json!({ "ok": true, "exiting": true })),
+        ]);
+        assert_eq!(coordinate_existing_instance_with("Default", &[p2]), StartupAction::LaunchNormal);
+        a2.store(false, AtomicOrdering::Relaxed);
+        assert_eq!(h2.join().unwrap(), vec!["GET /health", "POST /window/takeover"]);
+
+        // 3. Busy takeover (409) -> isolated WebView2 fallback instead of crashing
+        let (p3, a3, h3) = spawn_mock_bridge(vec![
+            ("GET", "200", "OK", json!({ "app": "Discratcher", "pid": 999999u64, "desktop": "exebox-abc", "hasWindow": true })),
+            ("POST", "409", "Conflict", json!({ "ok": false, "busy": true })),
+        ]);
+        assert_eq!(coordinate_existing_instance_with("Default", &[p3]), StartupAction::LaunchIsolatedFallback);
+        a3.store(false, AtomicOrdering::Relaxed);
+        let _ = h3.join();
+
+        // 4. Hidden launcher never steals focus from active interactive GUI
+        let (p4, a4, h4) = spawn_mock_bridge(vec![
+            ("GET", "200", "OK", json!({ "app": "Discratcher", "pid": 999999u64, "desktop": "Default", "hasWindow": true })),
+        ]);
+        assert_eq!(coordinate_existing_instance_with("exebox-new", &[p4]), StartupAction::LaunchIsolatedFallback);
+        a4.store(false, AtomicOrdering::Relaxed);
+        assert_eq!(h4.join().unwrap(), vec!["GET /health"]);
     }
 }
