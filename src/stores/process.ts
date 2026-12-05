@@ -2,7 +2,8 @@ import { defineStore } from 'pinia'
 import { computed, reactive, ref, shallowRef } from 'vue'
 import { call, CANCELLED, on } from '../api'
 import { say, t, type Text } from '../i18n'
-import { burnSeconds, COMPOSE_SECONDS, isCd } from '../etaModel'
+import { burnSeconds, COMPOSE_SECONDS, isCd, progressCurve } from '../etaModel'
+import { driveScope, learnedProgress, learnedSeconds, recordRun } from '../timings'
 import { notifySuccess } from '../notices'
 import { removeTask, setTask } from '../tasks'
 import type { BurnProgress, CarveProgress, DiscGeometryPreset } from '../types'
@@ -25,6 +26,12 @@ export interface ProcessStep {
   label: Text
   /** Expected seconds, used until the step has shown its real speed. */
   estimate: () => number
+  /**
+   * What kind of step this is and where it runs, such as a burn on one drive at one speed.
+   * A step that names it is timed, and its estimate and progress curve learn from earlier
+   * steps of the same kind (`timings.ts`).
+   */
+  timing?: () => { key: string; scope: string }
   /** Stopping here costs the user a disc, so stopping has to be confirmed. */
   dangerous?: () => boolean
   run: (ctx: StepContext) => Promise<unknown>
@@ -155,9 +162,33 @@ export const useProcess = defineStore('process', () => {
   }
   const step = computed(() => request.value?.steps[stepIndex.value] ?? null)
   const dangerous = computed(() => status.value === 'running' && !!step.value?.dangerous?.())
-  const totalSeconds = computed(() => (request.value?.steps ?? []).reduce((sum, x) => sum + x.estimate(), 0))
-  const stepSeconds = () => step.value?.estimate() ?? 0
-  const laterSeconds = () => (request.value?.steps ?? []).slice(stepIndex.value + 1).reduce((sum, x) => sum + x.estimate(), 0)
+  /** A burn's length depends on the drive, the disc and the speed asked for, and verifying doubles it. */
+  const burnScope = () => `${driveScope(s.drive)}|${s.drive?.mediaType ?? ''}|${burnSettings.speed}x${burnSettings.verify ? '|verify' : ''}`
+  /** What making and burning an image takes here before any work on the burned disc, for a page to quote ahead of the job. */
+  function burnAheadSeconds(fileName: string, erase: boolean) {
+    const media = isCd(s.drive) ? 'cd' : 'dvd'
+    return (
+      learnedSeconds('prepare', fileName, COMPOSE_SECONDS) +
+      (erase ? learnedSeconds('erase', driveScope(s.drive), ERASE_SECONDS) : 0) +
+      learnedSeconds('burn', burnScope(), burnSeconds(burnSettings.speed, burnSettings.verify, media))
+    )
+  }
+  /** A step's own figure, corrected by how long its kind has really taken here. */
+  function expected(x: ProcessStep) {
+    const kind = x.timing?.()
+    return kind ? learnedSeconds(kind.key, kind.scope, x.estimate()) : x.estimate()
+  }
+  const totalSeconds = computed(() => (request.value?.steps ?? []).reduce((sum, x) => sum + expected(x), 0))
+  const stepSeconds = () => (step.value ? expected(step.value) : 0)
+  const laterSeconds = () => (request.value?.steps ?? []).slice(stepIndex.value + 1).reduce((sum, x) => sum + expected(x), 0)
+  /** How this step's progress has gone against time before, when it has run often enough. */
+  const stepCurve = () => {
+    const kind = step.value?.timing?.()
+    return kind ? learnedProgress(kind.key, kind.scope) : null
+  }
+  /** The progress the running step has reported, seconds into it. */
+  let samples: { t: number; p: number }[] = []
+  let stepBegan = 0
 
   function publish() {
     const req = request.value
@@ -169,6 +200,7 @@ export const useProcess = defineStore('process', () => {
   function report(p: number | null, m?: Text) {
     if (status.value !== 'running') return
     if (p != null) percent.value = p
+    if (p != null) samples.push({ t: performance.now() / 1000 - stepBegan, p })
     if (p != null && stepIndex.value === request.value?.writeStep) written.value = Math.max(written.value, Math.min(1, p / 100))
     if (m) messageText.value = m
     publish()
@@ -233,6 +265,7 @@ export const useProcess = defineStore('process', () => {
     const eraseStep: ProcessStep = {
       label: () => t('process.eraseDisc'),
       estimate: () => ERASE_SECONDS,
+      timing: () => ({ key: 'erase', scope: driveScope(s.drive) }),
       // Stopping it costs nothing: the disc is rewritable and the write has not begun.
       run: () =>
         new Promise((resolve, reject) => {
@@ -243,12 +276,15 @@ export const useProcess = defineStore('process', () => {
     const writeStep: ProcessStep = {
       label: () => t('process.writeDisc'),
       estimate: () => burnSeconds(burnSettings.speed, burnSettings.verify, isCd(s.drive) ? 'cd' : 'dvd'),
+      // A burn's length depends on the drive, the disc and the speed asked for, and verifying doubles it.
+      timing: () => ({ key: 'burn', scope: burnScope() }),
       dangerous: () => true,
       run: burn,
     }
     const prepareStep: ProcessStep = {
       label: plan.prepareLabel,
       estimate: () => COMPOSE_SECONDS,
+      timing: () => ({ key: 'prepare', scope: plan.fileName }),
       run: async (ctx) => {
         // Before minutes of making an image for the wrong disc.
         checkFamily(plan)
@@ -319,7 +355,13 @@ export const useProcess = defineStore('process', () => {
           messageText.value = req.steps[i].label
           wrote ||= !!req.steps[i].dangerous?.()
           publish()
+          const kind = req.steps[i].timing?.()
+          const prior = req.steps[i].estimate()
+          samples = []
+          stepBegan = performance.now() / 1000
           await req.steps[i].run({ report, ask })
+          const seconds = performance.now() / 1000 - stepBegan
+          if (kind) recordRun({ ...kind, prior, seconds, curve: progressCurve(samples, seconds) })
         }
         return true
       } catch (e) {
@@ -405,5 +447,5 @@ export const useProcess = defineStore('process', () => {
     })
   }
 
-  return { request, burned, written, status, stepIndex, percent, message, failure, stopping, burnSettings, keptIsoPath, dangerous, totalSeconds, stepSeconds, laterSeconds, open, openBurn, start, redo, stop, close, listen, pendingAsk, answerAsk }
+  return { request, burned, written, status, stepIndex, percent, message, failure, stopping, burnSettings, keptIsoPath, dangerous, totalSeconds, stepSeconds, laterSeconds, stepCurve, burnAheadSeconds, open, openBurn, start, redo, stop, close, listen, pendingAsk, answerAsk }
 })

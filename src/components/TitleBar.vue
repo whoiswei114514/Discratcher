@@ -78,7 +78,7 @@
 import { mdiArrowLeft, mdiArrowUpCircleOutline, mdiPlus, mdiClose, mdiCloseBoxOutline, mdiContentDuplicate, mdiContentSaveOutline, mdiEject, mdiExportVariant, mdiFire, mdiFlowerOutline, mdiFolderOpenOutline, mdiGithub, mdiHomeOutline, mdiMagnify, mdiMessageAlertOutline, mdiRedo, mdiRulerSquareCompass, mdiTrashCanOutline, mdiTuneVariant, mdiUndo, mdiWindowMaximize, mdiWindowMinimize, mdiWindowRestore } from '@mdi/js'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { call, isWindowMaximized, openInBrowser, windowControl } from '../api'
-import { labelOf, REPOSITORY_URL, sizeCm } from '../catalog'
+import { bugReportUrl, labelOf, REPOSITORY_URL, sizeCm } from '../catalog'
 import { startMockHoloBurn, startMockJob } from '../devJobs'
 import { poseTuner } from '../discPose'
 import { locale, t } from '../i18n'
@@ -86,7 +86,7 @@ import { notices, notifyError, notifySuccess } from '../notices'
 import { useProcess } from '../stores/process'
 import { useStudio, type HoloCommands } from '../stores/studio'
 import { overallProgress, tasks } from '../tasks'
-import { installUpdate, notesOpen, releaseNotes, update } from '../updater'
+import { appVersion, installUpdate, notesOpen, releaseNotes, update } from '../updater'
 import BrandMark from './BrandMark.vue'
 import UiButton from './UiButton.vue'
 import UiDialog from './UiDialog.vue'
@@ -255,7 +255,7 @@ const menus = computed<Menu[]>(() => [
     label: t('menu.help'),
     actions: [
       { key: 'repo', title: t('menu.repo'), icon: mdiGithub, run: () => void openInBrowser(`${REPOSITORY_URL}/issues?q=label%3Acalibration`) },
-      { key: 'issue', title: t('menu.issue'), icon: mdiMessageAlertOutline, run: () => void openInBrowser(`${REPOSITORY_URL}/issues/new`) },
+      { key: 'issue', title: t('menu.issue'), icon: mdiMessageAlertOutline, run: () => void openInBrowser(bugReportUrl(appVersion.value, s.drive)) },
     ],
   },
   // Dev builds only, and so never translated: pretend jobs for looking at the process page.

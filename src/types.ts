@@ -30,6 +30,8 @@ export interface DiscGeometryPreset {
   totalSectors: number; channelBitLengthNm: number; innerRadiusMm: number; outerRadiusMm: number
   pitchLinear: number; pitchQuadratic: number; pitchCubic: number; basePitchUm: number
   rmsResidualDeg: number; measuredSpanMm: [number, number]; createdAt: string
+  /** (radius mm, degrees) added to the cubic: the disc's pitch ripples, kept from its own rungs. */
+  angleCorrection?: [number, number][]
 }
 /** What previewing a disc needs; the library index carries it, so a row can be previewed before it is downloaded. */
 export type PresetLook = Pick<DiscGeometryPreset, 'stamperCode' | 'mediaId' | 'basePitchUm' | 'color'>

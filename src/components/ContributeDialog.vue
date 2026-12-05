@@ -1,21 +1,13 @@
 <template>
   <UiDialog :title="t('share.title')" @close="$emit('close')">
-    <label class="field">
-      <span class="small muted">{{ t('share.code') }}</span>
-      <input v-model.trim="code" :placeholder="t('share.codeHint')" spellcheck="false" autocomplete="off" />
-    </label>
-    <label class="field">
-      <span class="small muted">{{ t('share.brand') }}</span>
-      <input v-model.trim="brand" :placeholder="t('share.brandHint')" spellcheck="false" autocomplete="off" />
-    </label>
-    <DiscColorField v-model="color" />
+    <DiscLabelFields v-model:code="code" v-model:brand="brand" v-model:color="color" />
     <label class="pledge small">
       <input v-model="pledged" type="checkbox" />
       <span>{{ t('share.pledge') }}</span>
     </label>
     <template #actions>
       <UiButton variant="ghost" @click="$emit('close')">{{ t('share.later') }}</UiButton>
-      <UiButton variant="solid" :disabled="!code || !pledged" @click="contribute">{{ t('share.submit') }}</UiButton>
+      <UiButton variant="solid" :disabled="!code.trim() || !pledged" @click="contribute">{{ t('share.submit') }}</UiButton>
     </template>
   </UiDialog>
 </template>
@@ -28,7 +20,7 @@ import { t } from '../i18n'
 import { notifyError, notifySuccess } from '../notices'
 import { useStudio } from '../stores/studio'
 import type { DiscGeometryPreset } from '../types'
-import DiscColorField from './DiscColorField.vue'
+import DiscLabelFields from './DiscLabelFields.vue'
 import UiButton from './UiButton.vue'
 import UiDialog from './UiDialog.vue'
 
@@ -52,9 +44,9 @@ function readBrand() {
 }
 
 async function contribute() {
-  const shared = { ...props.preset, brand: brand.value, stamperCode: code.value, color: color.value }
+  const shared = { ...props.preset, brand: brand.value.trim(), stamperCode: code.value.trim(), color: color.value }
   try {
-    localStorage.setItem(BRAND_KEY, brand.value)
+    localStorage.setItem(BRAND_KEY, shared.brand)
   } catch {
     // Only a convenience for next time.
   }
@@ -74,9 +66,6 @@ async function contribute() {
 </script>
 
 <style scoped>
-.field { display: flex; flex-direction: column; gap: var(--oc-space-2xs); }
-.field input { height: var(--oc-size-md); padding: 0 var(--oc-space-sm); border: 0; border-radius: var(--oc-radius-control); background: var(--oc-bg-raised); }
-.field input::placeholder { color: var(--oc-fg-muted); }
 .pledge { display: flex; align-items: flex-start; gap: var(--oc-space-sm); cursor: pointer; line-height: 1.5; }
 .pledge input { flex: none; width: 14px; height: 14px; margin: 3px 0 0; accent-color: var(--oc-bg-accent); cursor: pointer; }
 </style>

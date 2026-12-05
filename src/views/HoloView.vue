@@ -4242,7 +4242,7 @@ async function exportDesignIso() {
     note: fileName(out),
     writes: false,
     doneMessage: () => t('carve.exported', { name: fileName(out) }),
-    steps: [{ label: () => t('holo.compose'), estimate: () => COMPOSE_SECONDS, run: (ctx) => build(out, ctx) }],
+    steps: [{ label: () => t('holo.compose'), estimate: () => COMPOSE_SECONDS, timing: () => ({ key: 'prepare', scope: 'holo.iso' }), run: (ctx) => build(out, ctx) }],
   })
 }
 

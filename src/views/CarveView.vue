@@ -350,7 +350,7 @@ function burn() {
 async function exportIso() {
   const out = await pickSavePath(`${jobName()}.iso`)
   if (!out) return
-  p.open({ title: () => t('carve.exportTitle'), note: fileName(out), writes: false, doneMessage: () => t('carve.exported', { name: fileName(out) }), steps: [{ label: () => t('carve.compose'), estimate: () => COMPOSE_SECONDS, run: (ctx) => compose(out, ctx) }] })
+  p.open({ title: () => t('carve.exportTitle'), note: fileName(out), writes: false, doneMessage: () => t('carve.exported', { name: fileName(out) }), steps: [{ label: () => t('carve.compose'), estimate: () => COMPOSE_SECONDS, timing: () => ({ key: 'prepare', scope: 'carved.iso' }), run: (ctx) => compose(out, ctx) }] })
 }
 
 onMounted(() => {

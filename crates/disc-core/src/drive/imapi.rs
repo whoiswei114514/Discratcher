@@ -35,6 +35,7 @@ const IID_DISPATCH: Guid = guid(0x0002_0400, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 
 const CLSID_DISC_MASTER: Guid = guid(0x2735_412E, 0x7F64, 0x5B0F, [0x8F, 0x00, 0x5D, 0x77, 0xAF, 0xBE, 0x26, 0x1E]);
 const CLSID_DISC_RECORDER: Guid = guid(0x2735_412D, 0x7F64, 0x5B0F, [0x8F, 0x00, 0x5D, 0x77, 0xAF, 0xBE, 0x26, 0x1E]);
 const CLSID_FORMAT2_DATA: Guid = guid(0x2735_412A, 0x7F64, 0x5B0F, [0x8F, 0x00, 0x5D, 0x77, 0xAF, 0xBE, 0x26, 0x1E]);
+const CLSID_FORMAT2_ERASE: Guid = guid(0x2735_412B, 0x7F64, 0x5B0F, [0x8F, 0x00, 0x5D, 0x77, 0xAF, 0xBE, 0x26, 0x1E]);
 /// DDiscFormat2DataEvents, from imapi2.idl.
 const IID_DATA_EVENTS: Guid = guid(0x2735_413C, 0x7F64, 0x5B0F, [0x8F, 0x00, 0x5D, 0x77, 0xAF, 0xBE, 0x26, 0x1E]);
 const IID_CONNECTION_POINT_CONTAINER: Guid = guid(0xB196_B284, 0xBAB4, 0x101A, [0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07]);
@@ -833,6 +834,9 @@ pub fn burn(
     format.put("Recorder", Variant::from_unknown(recorder.0))?;
     format.put("ClientName", Variant::from_bstr("Discratcher")?)?;
     let _ = format.put("ForceMediaToBeClosed", Variant::from_bool(true));
+    // A DVD+RW, or a DVD-RW in restricted overwrite, is written over from the start
+    // rather than refused as not blank. Only a disc check_burnable let through gets here.
+    let _ = format.put("ForceOverwrite", Variant::from_bool(true));
 
     // Buffer underrun protection is IMAPI's default; asked for in so many words, in case a
     // driver thinks otherwise. A drive without it just writes as before.
@@ -929,6 +933,26 @@ pub fn burn(
     }
     reporter(100.0, "刻录完成");
     Ok(())
+}
+
+/// Quick-erases a written rewritable disc so it can be burned again. A disc IMAPI's erase
+/// does not take, such as a DVD+RW, is left as it is: the burn writes over it.
+pub fn erase(drive: &str) -> Result<(), String> {
+    let recorder = find_recorder(drive)?;
+    let format = Object::create(&CLSID_FORMAT2_ERASE)?;
+    format.put("Recorder", Variant::from_unknown(recorder.0))?;
+    format.put("ClientName", Variant::from_bstr("Discratcher")?)?;
+    format.put("FullErase", Variant::from_bool(false))?;
+    if !bool_of(format.call("IsCurrentMediaSupported", vec![Variant::from_unknown(recorder.0)])?)? {
+        trace("erase: media not taken, written over instead");
+        return Ok(());
+    }
+    let tray = TrayLock::hold(&recorder);
+    trace("erase: begin");
+    let erased = format.call("EraseMedia", Vec::new());
+    trace(&format!("erase: returned ok={}", erased.is_ok()));
+    drop(tray);
+    erased.map(|_| ()).map_err(|e| format!("擦除失败：{e}"))
 }
 
 fn bool_of(value: Variant) -> Result<bool, String> {

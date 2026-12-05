@@ -366,18 +366,10 @@ pub fn parse_drutil(text: &str) -> Option<OpticalDriveInfo> {
     // and counting them said "written" for a disc with nothing on it.
     let writability = field(text, "Writability");
     let is_blank = if writability.is_empty() { used == 0 } else { writability.contains("blank") };
-    // A rewritable disc is erased before it is written, so all of it can be used: drutil
-    // reports the written part as used and sometimes nothing free, and the disc would
-    // look disc-sized only if what is on it happens to fill it. "Overwritable" is the
-    // whole formatted surface, which is what an image has to be sized to.
-    let total_sectors = if is_rewritable(&media_type) {
-        match free.max(used).max(blocks("Overwritable")) {
-            0 => mmc::nominal_sectors(&media_type),
-            n => n,
-        }
-    } else {
-        free.max(used)
-    };
+    // "Overwritable" is the whole formatted surface of a rewritable disc, where drutil
+    // reports the written part as used and sometimes nothing free. A rewritable disc
+    // that names none of the three gets its whole size in `decorate`.
+    let total_sectors = free.max(used).max(blocks("Overwritable"));
     let max_speed_text = parse_speed_multiplier(&field(text, "Max Write"))
         .or_else(|| parse_speed_multiplier(&field(text, "Cur Write")));
     let (write_speeds, max_write_speed) = if media_present {

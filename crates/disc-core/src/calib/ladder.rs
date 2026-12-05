@@ -7,6 +7,7 @@
 //! - <https://github.com/NaiveTomcat/discprobe-macos/blob/main/discprobe/geo.py>
 
 use super::rayleigh::{circular_stats, estimate_period, phase_deg, refine_period, CircularStats, PeriodFit};
+use super::correction::Miss;
 use super::solver::*;
 use crate::drive::TimedDrive;
 use crate::media::{LadderShape, Media};
@@ -377,6 +378,13 @@ pub fn run_ladder(
     let spiral = Spiral::new(cubic.params)?;
     let span = (rows[0].radius_mm, rows[rows.len() - 1].radius_mm);
     let p = cubic.params;
+    // What the cubic leaves is kept when it is the disc's and not noise (`correction::fit`).
+    let misses: Vec<Miss> = points
+        .iter()
+        .zip(&cubic.residuals_deg)
+        .map(|(q, res)| Miss { radius_mm: spiral.locate(q.n).0, deg: -res, sigma_deg: q.sigma_deg })
+        .collect();
+    let correction = super::correction::fit(&misses);
     let preset = DiscGeometryPreset {
         id: String::new(),
         drive_model: String::new(),
@@ -395,9 +403,10 @@ pub fn run_ladder(
         pitch_quadratic: p.c2,
         pitch_cubic: p.c3,
         base_pitch_um: spiral.p0 * 1000.0,
-        rms_residual_deg: cubic.rms_deg,
+        rms_residual_deg: correction.as_ref().map_or(cubic.rms_deg, |f| f.rms_deg),
         measured_span_mm: span,
         created_at: String::new(),
+        angle_correction: correction.map(|f| f.knots).unwrap_or_default(),
     };
     let suspect = is_suspect(cubic.rms_deg, noise);
     Ok(CalibrationResult {
@@ -563,8 +572,7 @@ mod tests {
 
     /// Error of a recovered geometry against the true one, as angle relative to the
     /// reference over the measured span. That is what decides whether lines stay straight.
-    fn worst_error(truth: &Spiral, p: SpiralParams) -> f64 {
-        let m = Spiral::new(p).unwrap();
+    fn worst_error(truth: &Spiral, m: &Spiral) -> f64 {
         let bits = truth.total_bits();
         let nref = completion_bit(1_124_592);
         let (a, b) = (truth.theta_at_bit(nref), m.theta_at_bit(nref));
@@ -576,6 +584,30 @@ mod tests {
             .fold(0.0, f64::max)
     }
 
+    /// A disc whose pitch ripples about 7 mm apart, as CMC MAG. AM3 does: the cubic alone
+    /// misses by the ripple, the kept correction must take most of it out.
+    #[test]
+    fn keeps_pitch_ripples_the_cubic_cannot_follow() {
+        let ripple = |r: f64| 0.6 * (std::f64::consts::TAU * r / 7.0).sin();
+        let params = reference_preset().spiral_params();
+        let truth = Spiral::new(params).unwrap().corrected(ripple);
+        let mut d = SimDrive::new(params, 7).rippled(ripple);
+        let r = run_ladder(&mut d, &LadderConfig::default(), &AtomicBool::new(false), &mut |_| {}, &mut |_| {}).unwrap();
+        assert!(!r.suspect);
+        assert!(!r.preset.angle_correction.is_empty(), "the ripple is kept");
+        let cubic = worst_error(&truth, &Spiral::new(r.preset.spiral_params()).unwrap());
+        let kept = worst_error(&truth, &r.preset.spiral().unwrap());
+        eprintln!("worst angle error: cubic {cubic:.3} deg, with the correction {kept:.3} deg");
+        assert!(kept < 0.6 * cubic, "{kept} vs {cubic}");
+    }
+
+    /// A disc the cubic fits keeps no correction: nothing is added that the rungs do not show.
+    #[test]
+    fn a_smooth_disc_keeps_no_correction() {
+        let (r, _) = run(SimDrive::new(reference_preset().spiral_params(), 7)).unwrap();
+        assert!(r.preset.angle_correction.is_empty());
+    }
+
     #[test]
     fn recovers_geometry_on_simulated_disc() {
         let d = SimDrive::new(reference_preset().spiral_params(), 7);
@@ -583,7 +615,7 @@ mod tests {
         assert_eq!(r.rungs.len(), 56);
         let span = r.preset.measured_span_mm;
         assert!(span.0 < 26.0 && span.1 > 56.0, "{span:?}");
-        let err = worst_error(&truth, r.preset.spiral_params());
+        let err = worst_error(&truth, &r.preset.spiral().unwrap());
         eprintln!("rms {:.3}, worst {:.3} deg, period {:.3}", r.cubic_rms_deg, err, r.spindle_period_ms);
         assert!(r.cubic_rms_deg < 0.5, "{}", r.cubic_rms_deg);
         assert!(err < 1.0, "{err}");
@@ -636,7 +668,7 @@ mod tests {
             let p = SpiralParams { total_sectors: 2_295_104, sector_bits: 38_688, bit_mm: 133.3e-6, ri, ro, c1: 0.0, c2, c3: 0.0 };
             let (r, _) = run(SimDrive::new(p, seed)).unwrap();
             let truth = Spiral::new(p).unwrap();
-            let err = worst_error(&truth, r.preset.spiral_params());
+            let err = worst_error(&truth, &r.preset.spiral().unwrap());
             eprintln!("seed {seed}: worst {err:.3} deg, rms {:.3}", r.cubic_rms_deg);
             assert!(err < 1.5, "seed {seed}: {err}");
         }
@@ -647,7 +679,7 @@ mod tests {
         let mut d = SimDrive::new(reference_preset().spiral_params(), 11);
         d.fua = false;
         let (r, truth) = run(d).unwrap();
-        assert!(worst_error(&truth, r.preset.spiral_params()) < 1.0);
+        assert!(worst_error(&truth, &r.preset.spiral().unwrap()) < 1.0);
     }
 
     /// Hardware will run this code path, so it must leave a healthy real disc alone: the
@@ -676,7 +708,7 @@ mod tests {
         assert!((f.cubic.params.ri - 24.173325).abs() < 1e-5, "{}", f.cubic.params.ri);
         assert!(!is_suspect(f.cubic.rms_deg, f.noise_deg));
         let truth = Spiral::new(reference_preset().spiral_params()).unwrap();
-        let err = worst_error(&truth, f.cubic.params);
+        let err = worst_error(&truth, &Spiral::new(f.cubic.params).unwrap());
         eprintln!("worst angle error to golden {err:.3}");
         assert!(err < 0.1, "{err}");
     }
@@ -783,7 +815,7 @@ mod tests {
         assert!(!r.suspect && r.spec_problem.is_none(), "{:?}", r.spec_problem);
         assert!(r.cubic_rms_deg < 0.5, "{}", r.cubic_rms_deg);
         let truth = Spiral::new(reference_preset().spiral_params()).unwrap();
-        assert!(worst_error(&truth, r.preset.spiral_params()) < 1.0);
+        assert!(worst_error(&truth, &r.preset.spiral().unwrap()) < 1.0);
         assert!((r.spindle_period_ms - 25.44).abs() < 0.02, "{}", r.spindle_period_ms);
     }
 

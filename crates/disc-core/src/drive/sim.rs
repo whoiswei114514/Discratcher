@@ -43,6 +43,13 @@ impl SimDrive {
         }
     }
 
+    /// The same disc with `deg(r)` degrees added to its angle at every radius: pitch
+    /// ripples a cubic cannot follow.
+    pub fn rippled(mut self, deg: impl Fn(f64) -> f64) -> Self {
+        self.spiral = Spiral::new(self.spiral.params).expect("sim geometry").corrected(deg);
+        self
+    }
+
     /// Disc that matches the shipped preset.
     pub fn demo() -> Self {
         Self::new(reference_preset().spiral_params(), 0x5EED)

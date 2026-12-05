@@ -82,6 +82,15 @@ impl Spiral {
         Ok(Self { params: p, p0, dr, n, theta })
     }
 
+    /// Adds `deg(r)` degrees to the angle at every radius: what the pitch polynomial
+    /// cannot follow (see `calib::correction`). Radii, and so bit positions, are untouched.
+    pub fn corrected(mut self, deg: impl Fn(f64) -> f64) -> Self {
+        for (k, t) in self.theta.iter_mut().enumerate() {
+            *t += deg(self.params.ri + k as f64 * self.dr).to_radians();
+        }
+        self
+    }
+
     pub fn total_bits(&self) -> f64 {
         *self.n.last().unwrap()
     }

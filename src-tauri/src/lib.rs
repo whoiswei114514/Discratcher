@@ -121,13 +121,50 @@ async fn list_optical_drives(fresh: Option<bool>) -> Result<Vec<OpticalDriveInfo
 
 #[tauri::command]
 fn get_presets(app: AppHandle) -> Result<Vec<DiscGeometryPreset>, String> {
-    user_presets(&app)
+    let mut v = user_presets(&app)?;
+    if correct_from_records(&mut v, &calibration_log(&app).unwrap_or_default()) {
+        write_presets(&app, &v)?;
+    }
+    Ok(v)
+}
+
+/// Calibrations made before angle corrections were kept get one from the rungs their
+/// record saved, so nobody has to measure again. A record belongs to a preset when its
+/// geometry is the same to the bit; a disc the cubic already fits keeps no correction and
+/// is simply looked at again next time, which costs milliseconds.
+fn correct_from_records(presets: &mut [DiscGeometryPreset], log: &[serde_json::Value]) -> bool {
+    use disc_core::calib::correction::{from_saved, SavedRung};
+    let mut changed = false;
+    for p in presets.iter_mut().filter(|p| p.angle_correction.is_empty()) {
+        let same = |r: &serde_json::Value| {
+            let g = &r["preset"];
+            let f = |k: &str| g[k].as_f64();
+            f("innerRadiusMm") == Some(p.inner_radius_mm)
+                && f("pitchLinear") == Some(p.pitch_linear)
+                && f("pitchQuadratic") == Some(p.pitch_quadratic)
+                && f("pitchCubic") == Some(p.pitch_cubic)
+                && g["totalSectors"].as_u64() == Some(p.total_sectors as u64)
+        };
+        let Some(record) = log.iter().find(|r| same(r)) else { continue };
+        let Some(points) = record["points"].as_array() else { continue };
+        let rungs: Vec<SavedRung> = points
+            .iter()
+            .filter_map(|q| Some(SavedRung { lba: q["lba"].as_u64()? as u32, phase_deg: q["phaseDeg"].as_f64()?, sigma_deg: q["sigmaDeg"].as_f64()? }))
+            .collect();
+        if let Some(fit) = from_saved(p, &rungs) {
+            p.angle_correction = fit.knots;
+            p.rms_residual_deg = fit.rms_deg;
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[tauri::command]
 fn save_preset(app: AppHandle, preset: DiscGeometryPreset) -> Result<(), String> {
     // Downloaded presets arrive from outside: unusable geometry stops here.
     Spiral::new(preset.spiral_params())?;
+    disc_core::calib::correction::check(&preset.angle_correction)?;
     let mut v = user_presets(&app)?;
     match v.iter_mut().find(|p| p.id == preset.id) {
         Some(p) => *p = preset,
@@ -141,6 +178,15 @@ fn save_preset(app: AppHandle, preset: DiscGeometryPreset) -> Result<(), String>
 fn export_preset(path: String, preset: DiscGeometryPreset) -> Result<(), String> {
     let text = serde_json::to_vec_pretty(&preset).map_err(|e| e.to_string())?;
     write_atomic(Path::new(&path), &text)
+}
+
+/// A DVD calibration as a DiscImageStudio preset. Returns the degrees left out because
+/// DiscImageStudio keeps no angle correction.
+#[tauri::command]
+fn export_dis_preset(path: String, preset: DiscGeometryPreset, name: String) -> Result<f64, String> {
+    let out = disc_core::preset::to_dis(&preset, &name)?;
+    write_atomic(Path::new(&path), out.json.as_bytes())?;
+    Ok(out.dropped_deg)
 }
 
 /// Calibrations in a JSON file from Discratcher or DiscImageStudio, not saved yet.
@@ -514,7 +560,7 @@ async fn simulate_disc_preview(
     blocking(move || {
         let state = app.state::<Studio>();
         let art = preview_art(&state, &config)?;
-        let spiral = Spiral::new(config.preset.spiral_params())?;
+        let spiral = config.preset.spiral()?;
         let tone = Tone::from_duty(config.servo_safe_dither, config.max_dark_duty_cycle);
         preview::render_data_url(&PreviewInput {
             design: &spiral,
@@ -912,6 +958,21 @@ async fn burn_iso_to_drive(
     blocking(move || {
         let _held = held;
         disc_core::drive::check_burnable(&drive_id, &iso_path)?;
+        // A written rewritable disc is erased first, here and nowhere else: the page
+        // warned about it before the user pressed the burn button. It is a step of its
+        // own, so its progress is never taken for the write's.
+        // Asked for now: a disc a failed burn left written has to be erased first.
+        let erasable = disc_core::drive::list_drives_fresh()
+            .into_iter()
+            .any(|d| d.id == drive_id && d.disc == disc_core::drive::DiscUse::Erasable);
+        if erasable {
+            disc_core::drive::erase(&drive_id, &cancel, &mut |p| {
+                let _ = app.emit("burn://progress", p);
+            })?;
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("已取消".into());
+            }
+        }
         // Windows burns inside the app: IMAPI2 is called straight from Rust, so progress
         // arrives from the drive and no window or helper process is involved.
         #[cfg(target_os = "windows")]
@@ -929,19 +990,6 @@ async fn burn_iso_to_drive(
             let mut emit = |p: burner::BurnProgress| {
                 let _ = app.emit("burn://progress", p);
             };
-            // A written rewritable disc is erased first, here and nowhere else: the page
-            // warned about it before the user pressed the burn button. It is a step of its
-            // own, so its progress is never taken for the write's.
-            // Asked for now: a disc a failed burn left written has to be erased first.
-            let erasable = disc_core::drive::list_drives_fresh()
-                .into_iter()
-                .any(|d| d.id == drive_id && d.disc == disc_core::drive::DiscUse::Erasable);
-            if erasable {
-                burner::erase(&burner::erase_command(&drive_id)?, &cancel, &mut emit)?;
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err("已取消".into());
-                }
-            }
             burner::burn(&argv, &cancel, &mut emit)
         }
     })
@@ -1040,6 +1088,7 @@ pub fn run() {
             save_preset,
             delete_preset,
             export_preset,
+            export_dis_preset,
             read_preset_file,
             holo_data_area,
             complete_preset,

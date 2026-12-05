@@ -14,7 +14,13 @@ const RECENT_SHARE_OF_ELAPSED = 0.3
 export class StepEstimator {
   private samples: { t: number; p: number }[] = []
 
-  constructor(private priorSeconds: number) {}
+  /**
+   * `curve`, when this kind of step has run before, says how its progress has gone against
+   * time (see `progressCurve`): a burn sits at 0 % through its lead-in and at 100 % while it
+   * closes the disc, which a straight line through the percentages cannot know. `start` is
+   * when the step began, on the same clock as `t`.
+   */
+  constructor(private priorSeconds: number, private curve: number[] | null = null, private start = 0) {}
 
   add(t: number, percent: number) {
     const last = this.samples[this.samples.length - 1]
@@ -32,6 +38,7 @@ export class StepEstimator {
 
   /** `t` and the samples are in seconds. */
   remaining(t: number) {
+    if (this.curve) return this.alongCurve(t, this.curve)
     const first = this.samples[0]
     if (!first) return this.priorSeconds
     const last = this.samples[this.samples.length - 1]
@@ -42,6 +49,98 @@ export class StepEstimator {
     const trust = Math.min(1, (last.p - first.p) / PRIOR_FADE_PERCENT)
     return Math.max(prior * (1 - trust) + (left / rate) * trust - (t - last.t), 0)
   }
+
+  /** The share of the step's time behind its last percentage, read off the curve; the time
+   *  spent so far over that share is what this run will take, trusted more as it grows. */
+  private alongCurve(t: number, curve: number[]) {
+    const last = this.samples[this.samples.length - 1]
+    const done = last ? timeShareAt(curve, last.p) : 0
+    if (!last || done <= 0) return Math.max(this.priorSeconds - (t - this.start), 0)
+    const measured = (last.t - this.start) / done
+    const trust = Math.min(1, done / CURVE_TRUST_SHARE)
+    const total = this.priorSeconds * (1 - trust) + measured * trust
+    return Math.max(total * (1 - done) - (t - last.t), 0)
+  }
+}
+
+// Learning from earlier runs. Each kind of step keeps how long it really took against what
+// was expected, and how its progress went against time; a later estimate of the same kind
+// on the same drive starts from those instead of from the model alone.
+
+/** A finished step. `curve[k]` is the share of its time gone when it reported 5 k %. */
+export interface StepRun {
+  key: string
+  scope: string
+  prior: number
+  seconds: number
+  curve: number[]
+}
+
+/** Progress points on a curve: every 5 %. */
+export const CURVE_POINTS = 21
+/** Below this many earlier runs a step keeps the model's own figure. */
+const MIN_RUNS = 2
+/** Only the latest runs count: drives and versions change. */
+const RECENT_RUNS = 12
+/** A learned factor stays within this of the model: anything further out is a broken run. */
+const FACTOR_LIMIT = 4
+/** The measured pace takes over fully once this share of the step's time is behind. */
+const CURVE_TRUST_SHARE = 0.15
+
+/** The time share at each 5 % of progress, from samples taken `t` seconds into a step that took `seconds`. */
+export function progressCurve(samples: { t: number; p: number }[], seconds: number): number[] {
+  if (samples.length < 2 || seconds <= 0) return []
+  const curve = [0]
+  for (let k = 1; k < CURVE_POINTS; k++) {
+    const want = (100 * k) / (CURVE_POINTS - 1)
+    const i = samples.findIndex((x) => x.p >= want)
+    if (i < 0) {
+      // Never reported: the rest of the time went on getting there.
+      curve.push(1)
+      continue
+    }
+    const b = samples[i]
+    const a = samples[i - 1] ?? { t: 0, p: 0 }
+    const at = b.p > a.p ? a.t + ((b.t - a.t) * (want - a.p)) / (b.p - a.p) : b.t
+    curve.push(Math.min(1, Math.max(curve[k - 1], at / seconds)))
+  }
+  curve[CURVE_POINTS - 1] = 1
+  return curve
+}
+
+function timeShareAt(curve: number[], percent: number) {
+  const x = (Math.min(100, Math.max(0, percent)) / 100) * (CURVE_POINTS - 1)
+  const i = Math.min(Math.floor(x), CURVE_POINTS - 2)
+  return curve[i] + (curve[i + 1] - curve[i]) * (x - i)
+}
+
+const median = (v: number[]) => {
+  const s = [...v].sort((a, b) => a - b)
+  const m = s.length >> 1
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2
+}
+
+/** The same kind of step on the same drive and disc when there are enough of those, else any of that kind. */
+function similar(runs: readonly StepRun[], key: string, scope: string, usable: (r: StepRun) => boolean) {
+  const own = runs.filter((r) => r.key === key && usable(r))
+  const same = own.filter((r) => r.scope === scope)
+  return (same.length >= MIN_RUNS ? same : own).slice(-RECENT_RUNS)
+}
+
+/** What this kind of step has taken against the model's figure, as a factor on that figure. */
+export function learnedFactor(runs: readonly StepRun[], key: string, scope: string) {
+  const seen = similar(runs, key, scope, (r) => r.prior > 0 && r.seconds > 0)
+  if (seen.length < MIN_RUNS) return 1
+  return Math.min(FACTOR_LIMIT, Math.max(1 / FACTOR_LIMIT, median(seen.map((r) => r.seconds / r.prior))))
+}
+
+/** How this kind of step's progress has gone against time: point by point, the median of earlier runs. */
+export function learnedCurve(runs: readonly StepRun[], key: string, scope: string): number[] | null {
+  const seen = similar(runs, key, scope, (r) => r.curve.length === CURVE_POINTS)
+  if (seen.length < MIN_RUNS) return null
+  const curve = Array.from({ length: CURVE_POINTS }, (_, k) => median(seen.map((r) => r.curve[k])))
+  for (let k = 1; k < CURVE_POINTS; k++) curve[k] = Math.max(curve[k], curve[k - 1])
+  return curve
 }
 
 // Calibration. On the GUD1N a rung of 40 pairs takes 5.47 + 17.61 × √d seconds, where d is

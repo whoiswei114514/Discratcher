@@ -115,8 +115,9 @@ pub fn burn_command(drive_id: &str, iso: &str, speed: u8, verify: bool) -> Resul
 }
 
 /// Command line for the quick erase a written rewritable disc needs before it can be
-/// burned again. Only macOS gets here: it is the one platform whose drives are listed as
-/// reusable. diskutil leaves the disc in the drive, where drutil's erase ejects it.
+/// burned again, where the erase is a tool of its own: macOS. Windows erases through
+/// IMAPI2 in `drive::erase`. diskutil leaves the disc in the drive, where drutil's erase
+/// ejects it.
 pub fn erase_command(drive_id: &str) -> Result<Vec<String>, String> {
     if cfg!(target_os = "macos") {
         Ok(["diskutil", "eraseOptical", "quick", drive_id].map(String::from).to_vec())
@@ -206,11 +207,14 @@ fn said(what: &str, e: String) -> String {
     if e == "已取消" || e.starts_with(what) { e } else { format!("{what}：{e}") }
 }
 
-/// Erases, reporting one message and no percentage: diskutil draws its progress as a bar
-/// on a single line, which only arrives once the erase is over. The erase cannot be
-/// stopped once started; `cancel` only stops waiting for it, and nothing is burned after.
-pub fn erase(argv: &[String], cancel: &AtomicBool, on_progress: &mut dyn FnMut(BurnProgress)) -> Result<(), String> {
-    on_progress(BurnProgress { phase: BurnPhase::Erase, percent: None, message: "正在擦除光盘…".into() });
+/// The one report an erase makes, with no percentage: diskutil draws its progress as a bar
+/// on a single line, which only arrives once the erase is over, and IMAPI2 is not asked.
+pub fn erase_started() -> BurnProgress {
+    BurnProgress { phase: BurnPhase::Erase, percent: None, message: "正在擦除光盘…".into() }
+}
+
+/// Runs the erase tool. `cancel` only stops waiting for it, and nothing is burned after.
+pub fn erase(argv: &[String], cancel: &AtomicBool) -> Result<(), String> {
     run(argv, cancel, &mut |_| {}).map_err(|e| said("擦除失败", e))
 }
 
@@ -350,10 +354,9 @@ mod tests {
         let burn = burn_command("disk8", "a.iso", 4, true).unwrap();
         assert!(!burn.iter().any(|a| a.contains("erase")), "{burn:?}");
         assert_eq!(erase_command("disk8").unwrap(), ["diskutil", "eraseOptical", "quick", "disk8"]);
-        let mut seen = Vec::new();
-        erase(&["true".to_string()], &AtomicBool::new(false), &mut |p| seen.push(p)).unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!((seen[0].phase, seen[0].percent), (BurnPhase::Erase, None));
+        erase(&["true".to_string()], &AtomicBool::new(false)).unwrap();
+        let started = erase_started();
+        assert_eq!((started.phase, started.percent), (BurnPhase::Erase, None));
         // And the write's progress says it is the write's.
         assert_eq!(parse_hdiutil_line("PERCENT:3").unwrap().phase, BurnPhase::Write);
     }

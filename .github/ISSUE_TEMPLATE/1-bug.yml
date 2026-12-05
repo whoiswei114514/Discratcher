@@ -1,0 +1,79 @@
+name: 问题反馈
+description: 刻录、标定或软件运行出错时使用。缺少版本、系统或光驱信息的反馈难以定位，可能会被要求补充后再处理。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先更新到最新版本并重试，同时搜索是否已有相同的 Issue。
+        从软件菜单「帮助 > 反馈问题」打开此页面时，版本和光驱会自动填好。
+  - type: input
+    id: version
+    attributes:
+      label: Discratcher 版本
+      description: 可在设置页的「版本」一栏查看。
+      placeholder: 例如 0.3.5
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: os_version
+    attributes:
+      label: 系统版本
+      description: Linux 请注明发行版。
+      placeholder: 例如 Windows 11 23H2、macOS 15.3、Fedora 41
+    validations:
+      required: true
+  - type: input
+    id: drive
+    attributes:
+      label: 光驱型号
+      description: 品牌和型号；外置或通过 USB 转接的请注明。
+      placeholder: 例如 ASUS DRW-24D1ST（USB 转接）
+    validations:
+      required: true
+  - type: input
+    id: disc
+    attributes:
+      label: 光盘
+      description: 类型、内圈编号或 MID，以及是全新还是擦除过的盘。与光盘无关的问题可留空。
+      placeholder: 例如 DVD-RW，RITEK，擦除过
+  - type: textarea
+    id: what
+    attributes:
+      label: 问题描述
+      description: 发生了什么，期望的结果是什么。报错请贴出完整文字，不要只截图。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 进入标定页
+        2. 点击……
+        3. 出现……
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 截图与日志（选填）
+      description: 截图或实物照片可直接拖入。Windows 上刻录出错时，可设置环境变量 DISCRATCHER_TRACE=1 后重新运行，并附上输出的日志。
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 确认
+      options:
+        - label: 已更新到最新版本，问题仍然存在。
+          required: true
+        - label: 已搜索过现有 Issue，没有找到相同的问题。
+          required: true

@@ -242,7 +242,7 @@ pub fn build_iso(
     cancel: &AtomicBool,
     progress: &(dyn Fn(CarveProgress) + Sync),
 ) -> Result<CarveJobSummary, String> {
-    let spiral = Spiral::new(cfg.preset.spiral_params())?;
+    let spiral = cfg.preset.spiral()?;
     if cfg.layers.is_empty() {
         return Err("没有图像".into());
     }

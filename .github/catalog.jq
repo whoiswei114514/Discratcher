@@ -75,6 +75,7 @@ def images($issue):
         createdAt: $p.createdAt,
         contributor: ($issue.user.login // ""),
         verified: ([$issue.labels[].name] | index("verified") != null),
+        corrected: (($p.angleCorrection // []) | type == "array" and length > 0),
         rating: summary($votes[$issue.number | tostring] // {})
       }
     ],

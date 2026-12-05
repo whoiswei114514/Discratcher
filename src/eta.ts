@@ -10,6 +10,8 @@ export interface EtaSource {
   percent: () => number | null
   stepSeconds: () => number
   laterSeconds: () => number
+  /** How the step's progress has gone against time before, when known. */
+  stepCurve?: () => number[] | null
 }
 
 /** Small swings in the estimate are noise; showing them only makes it look unsure. */
@@ -37,7 +39,7 @@ export function useEta(source: EtaSource): Ref<string> {
   }
 
   function begin() {
-    estimator = new StepEstimator(source.stepSeconds())
+    estimator = new StepEstimator(source.stepSeconds(), source.stepCurve?.() ?? null, now())
     refresh()
   }
 

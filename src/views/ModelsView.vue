@@ -14,6 +14,10 @@
           <UiSegmented v-model="media" :options="medias" />
         </div>
         <div class="field">
+          <span class="small muted">{{ t('models.correction') }}</span>
+          <UiSegmented v-model="correction" :options="corrections" />
+        </div>
+        <div class="field">
           <span class="small muted">{{ t('models.sort') }}</span>
           <UiSegmented v-model="order" :options="orders" />
         </div>
@@ -43,12 +47,13 @@
             </span>
             <div class="lines">
               <div class="ellipsis" :data-tooltip="labelOf(r.look)" data-tooltip-overflow>{{ labelOf(r.look) }}</div>
-              <div class="meta">
-                <span v-if="r.look.stamperCode && r.look.mediaId" class="selectable">{{ r.look.mediaId }}</span>
-                <span v-if="r.brand">{{ r.brand }}</span>
-                <span>{{ sizeLabel(r.size) }}</span>
-                <span v-if="r.contributor">{{ t('models.by', { name: r.contributor }) }}</span>
-                <span v-else-if="r.preset" class="said" :class="r.state">{{ stateLabel[r.state] }}</span>
+              <div class="meta badges">
+                <span v-if="r.look.stamperCode && r.look.mediaId" class="selectable"><UiIcon :path="mdiIdentifier" :size="12" /><span class="text" :data-tooltip="r.look.mediaId" data-tooltip-overflow>{{ r.look.mediaId }}</span></span>
+                <span v-if="r.brand"><UiIcon :path="mdiTagOutline" :size="12" /><span class="text" :data-tooltip="r.brand" data-tooltip-overflow>{{ r.brand }}</span></span>
+                <span><UiIcon :path="mdiDiameterVariant" :size="12" /><span class="text">{{ sizeLabel(r.size) }}</span></span>
+                <span v-if="r.corrected" class="corrected" :data-tooltip="t('models.correctedTip')"><UiIcon :path="mdiAngleAcute" :size="12" /><span class="text">{{ t('models.corrected') }}</span></span>
+                <span v-if="r.contributor" :data-tooltip="t('models.by', { name: r.contributor })"><UiIcon :path="mdiAccountOutline" :size="12" /><span class="text">{{ r.contributor }}</span></span>
+                <span v-else-if="r.preset" class="said" :class="r.state"><UiIcon :path="stateIcon[r.state]" :size="12" /><span class="text">{{ stateLabel[r.state] }}</span></span>
               </div>
             </div>
             <span v-if="r.rating" class="rating small" :data-tooltip="t('models.rated', { n: r.rating.count })"><UiIcon :path="mdiStar" />{{ r.rating.average.toFixed(1) }}</span>
@@ -79,15 +84,7 @@
     <ImportPresetDialog v-if="importing" :code="query" @close="importing = false" />
     <ContributeDialog v-if="shareTarget" :preset="shareTarget" @close="shareTarget = null" />
     <UiDialog v-if="editTarget" :title="t('models.edit')" @close="editTarget = null">
-      <label class="field">
-        <span class="small muted">{{ t('share.code') }}</span>
-        <input v-model.trim="editCode" :placeholder="t('share.codeHint')" spellcheck="false" autocomplete="off" @keydown.enter="saveEdit" />
-      </label>
-      <label class="field">
-        <span class="small muted">{{ t('share.brand') }}</span>
-        <input v-model.trim="editBrand" :placeholder="t('share.brandHint')" spellcheck="false" autocomplete="off" @keydown.enter="saveEdit" />
-      </label>
-      <DiscColorField v-model="editColor" />
+      <DiscLabelFields v-model:code="editCode" v-model:brand="editBrand" v-model:color="editColor" @submit="saveEdit" />
       <template #actions>
         <UiButton variant="ghost" @click="editTarget = null">{{ t('common.cancel') }}</UiButton>
         <UiButton variant="solid" @click="saveEdit">{{ t('models.save') }}</UiButton>
@@ -104,12 +101,12 @@
 </template>
 
 <script setup lang="ts">
-import { mdiAlertOutline, mdiCheckCircleOutline, mdiDotsHorizontal, mdiCloudOutline, mdiDiscPlayer, mdiDownload, mdiExportVariant, mdiFileImportOutline, mdiHarddisk, mdiInformationOutline, mdiOpenInNew, mdiPencilOutline, mdiRefresh, mdiShareVariantOutline, mdiStar, mdiTrashCanOutline } from '@mdi/js'
+import { mdiAccountOutline, mdiAlertOutline, mdiAngleAcute, mdiCheckCircleOutline, mdiDotsHorizontal, mdiCloudOutline, mdiDiameterVariant, mdiDiscPlayer, mdiDownload, mdiExportVariant, mdiFileImportOutline, mdiHarddisk, mdiIdentifier, mdiInformationOutline, mdiOpenInNew, mdiPencilOutline, mdiRefresh, mdiShareVariantOutline, mdiStar, mdiTagOutline, mdiTrashCanOutline } from '@mdi/js'
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { call, loadIndex, loadPreset, openInBrowser, pickDataPath } from '../api'
 import { byRating, issueOf, issueUrl, labelOf, matches, mediaOf, sharedAs, sizeCm, sizeLabel, type CatalogEntry, type Rating } from '../catalog'
 import ContributeDialog from '../components/ContributeDialog.vue'
-import DiscColorField from '../components/DiscColorField.vue'
+import DiscLabelFields from '../components/DiscLabelFields.vue'
 import ImportPresetDialog from '../components/ImportPresetDialog.vue'
 import UiDialog from '../components/UiDialog.vue'
 import UiButton from '../components/UiButton.vue'
@@ -151,6 +148,8 @@ interface Row {
   size: 8 | 12
   contributor: string
   rating: Rating | null
+  /** Carries an angle correction: the disc's pitch ripples, kept from its own rungs. */
+  corrected: boolean
   /** Null for a row that only exists in the library. */
   preset: DiscGeometryPreset | null
 }
@@ -171,8 +170,11 @@ function menuOf(r: Row): MenuItem[] {
   const items: MenuItem[] = []
   if (r.shared) items.push({ key: 'shared', title: t('models.viewShared'), icon: mdiOpenInNew, run: () => viewShared(r.shared!) })
   else if (r.state !== 'downloaded') items.push({ key: 'share', title: t('models.share'), icon: mdiShareVariantOutline, disabled: !p.burnedAt, tooltip: p.burnedAt ? undefined : t('models.shareTip'), run: () => (shareTarget.value = p) })
+  // Shared before angle corrections were kept, and has one now: the new version can go up beside the old.
+  if (r.shared && r.corrected && !r.shared.corrected) items.push({ key: 'shareCorrected', title: t('models.shareCorrected'), icon: mdiShareVariantOutline, run: () => (shareTarget.value = p) })
   if (r.state === 'unverified' || r.state === 'tested') items.push({ key: 'edit', title: t('models.edit'), icon: mdiPencilOutline, run: () => startEdit(p) })
   items.push({ key: 'export', title: t('models.export'), icon: mdiExportVariant, run: () => exportPreset(p) })
+  if (p.media !== 'cd') items.push({ key: 'exportDis', title: t('models.exportDis'), icon: mdiExportVariant, run: () => exportDis(p) })
   items.push({ key: 'delete', title: t('presets.delete', { name: labelOf(r.look) }), icon: mdiTrashCanOutline, danger: true, disabled: !!s.job, run: () => (deleteTarget.value = p) })
   return items
 }
@@ -182,6 +184,8 @@ const orders = computed(() => [{ value: 'rating', label: t('models.sortRating') 
 const size = ref('')
 const medias = computed(() => [{ value: '', label: t('models.sizeAll') }, { value: 'dvd', label: 'DVD' }, { value: 'cd', label: 'CD' }])
 const media = ref('')
+const corrections = computed(() => [{ value: '', label: t('models.sizeAll') }, { value: 'yes', label: t('models.corrected') }])
+const correction = ref('')
 const order = ref('rating')
 
 const s = useStudio()
@@ -219,7 +223,8 @@ function localRow(preset: DiscGeometryPreset): Row {
   const state: RowState = downloaded ? 'downloaded' : shared ? 'contributed' : preset.burnedAt ? 'tested' : 'unverified'
   // Who made one downloaded, as the library says; one made here is the user's own.
   const contributor = downloaded ? (entry?.contributor ?? '') : ''
-  return { id: preset.id, state, shared, look: preset, brand: preset.brand ?? '', size: sizeCm(preset), contributor, rating: entry?.rating ?? null, preset }
+  const corrected = !!preset.angleCorrection?.length
+  return { id: preset.id, state, shared, look: preset, brand: preset.brand ?? '', size: sizeCm(preset), contributor, rating: entry?.rating ?? null, corrected, preset }
 }
 
 // Local rows and library rows together: an empty query lists both, downloading one moves it up.
@@ -228,14 +233,18 @@ function localRow(preset: DiscGeometryPreset): Row {
 const split = computed(() => {
   const want = Number(size.value) || 0
   const fits = (cm: number, family: 'dvd' | 'cd') => (!want || cm === want) && (!media.value || family === media.value)
-  const local = s.presets.filter((p) => fits(sizeCm(p), mediaOf(p)) && matches(p, settled.value))
+  const corrected = (has: boolean) => !correction.value || has
+  const local = s.presets.filter((p) => fits(sizeCm(p), mediaOf(p)) && corrected(!!p.angleCorrection?.length) && matches(p, settled.value))
   const here = new Set(s.presets.flatMap((p) => libraryRowOf(p)?.id ?? []))
   const remote = index.value
-    .filter((e) => e.verified && fits(e.size, mediaOf(e)) && matches(e, settled.value) && !here.has(e.id))
+    .filter((e) => e.verified && fits(e.size, mediaOf(e)) && corrected(!!e.corrected) && matches(e, settled.value) && !here.has(e.id))
     .sort(order.value === 'rating' ? byRating : (a, b) => b.createdAt.localeCompare(a.createdAt))
+  // The chosen order holds for both groups: a downloaded or shared calibration has the library's rating too.
+  const newest = (a: Row, b: Row) => (b.preset?.createdAt ?? '').localeCompare(a.preset?.createdAt ?? '')
+  const rated = (a: Row, b: Row) => (b.rating?.average ?? -1) - (a.rating?.average ?? -1) || (b.rating?.count ?? 0) - (a.rating?.count ?? 0) || newest(a, b)
   return {
-    local: local.map(localRow),
-    remote: remote.map((entry): Row => ({ id: entry.id, state: 'online', look: entry, brand: entry.brand, size: entry.size, contributor: entry.contributor, rating: entry.rating, preset: null })),
+    local: local.map(localRow).sort(order.value === 'rating' ? rated : newest),
+    remote: remote.map((entry): Row => ({ id: entry.id, state: 'online', look: entry, brand: entry.brand, size: entry.size, contributor: entry.contributor, rating: entry.rating, corrected: !!entry.corrected, preset: null })),
   }
 })
 const rows = computed(() => [...split.value.local, ...split.value.remote])
@@ -328,6 +337,19 @@ async function exportPreset(preset: DiscGeometryPreset) {
   }
 }
 
+/** DiscImageStudio has the same cubic but no angle correction; say how much that leaves out. */
+async function exportDis(preset: DiscGeometryPreset) {
+  const name = labelOf(preset) || preset.id
+  const path = await pickDataPath(`${name.replace(/[\\/:*?"<>|]/g, '-')}.dis.json`)
+  if (!path) return
+  try {
+    const dropped = await call<number>('export_dis_preset', { path, preset, name })
+    notifySuccess(dropped >= 0.05 ? t('models.exportedDisLoss', { deg: dropped.toFixed(2) }) : t('models.exportedDis'))
+  } catch (e) {
+    notifyError(String(e))
+  }
+}
+
 function viewShared(entry: CatalogEntry) {
   openInBrowser(issueUrl(entry)).catch((e) => notifyError(String(e)))
 }
@@ -348,7 +370,7 @@ async function saveEdit() {
   if (!preset) return
   editTarget.value = null
   try {
-    await call('save_preset', { preset: { ...preset, stamperCode: editCode.value, brand: editBrand.value, color: editColor.value } })
+    await call('save_preset', { preset: { ...preset, stamperCode: editCode.value.trim(), brand: editBrand.value.trim(), color: editColor.value } })
     await s.refreshPresets()
   } catch (e) {
     notifyError(String(e))
@@ -386,6 +408,16 @@ input::placeholder { color: var(--oc-fg-muted); }
 .state.contributed, .said.contributed { color: var(--oc-fg-success); }
 .state.tested, .said.tested { color: var(--oc-fg-accent); }
 .state.unverified, .said.unverified { color: var(--oc-fg-warning); }
+/* The library's facts as badges, each with its icon; a long one ends in an ellipsis and shows in full on hover. */
+.stage-row .meta.badges { gap: var(--oc-space-2xs); }
+.stage-row .meta.badges > span { display: inline-flex; align-items: center; gap: 3px; max-width: 160px; height: 18px; padding: 0 6px; border-radius: var(--oc-radius-pill); background: var(--oc-bg-raised); font-size: var(--oc-text-xs); }
+.stage-row .meta.badges > span + span::before { content: none; }
+.stage-row .meta.badges svg { flex: none; }
+.stage-row .meta.badges .text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meta.badges > .corrected { color: var(--oc-fg-accent); background: var(--oc-bg-accent-subtle); }
+.meta.badges > .said.contributed { background: var(--oc-bg-success-subtle); }
+.meta.badges > .said.tested { background: var(--oc-bg-accent-subtle); }
+.meta.badges > .said.unverified { background: var(--oc-bg-warning-subtle); }
 .fallback { display: flex; align-items: center; gap: var(--oc-space-sm); padding-top: var(--oc-space-md); border-top: 1px solid var(--oc-border-muted); }
 .rating { display: inline-flex; align-items: center; gap: 2px; color: var(--oc-fg-accent); }
 .rating svg { width: 14px; height: 14px; }

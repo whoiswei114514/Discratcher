@@ -1,10 +1,11 @@
-import type { DiscGeometryPreset, PresetLook } from './types'
+import type { DiscGeometryPreset, OpticalDriveInfo, PresetLook } from './types'
 
 /** Calibration data lives in this repository's issues. A workflow publishes the library as files. */
 const REPOSITORY = 'POPCORNBOOM/Discratcher'
 export const REPOSITORY_URL = `https://github.com/${REPOSITORY}`
 const RATING_TEMPLATE = 'rating.yml'
 const TEMPLATE = 'calibration.yml'
+const BUG_TEMPLATE = '1-bug.yml'
 const PUBLISHED_URL = `https://raw.githubusercontent.com/${REPOSITORY}/catalog`
 /** What a search reads: printed fields and ratings, without the geometry. */
 const INDEX_URL = `${PUBLISHED_URL}/index.json`
@@ -32,6 +33,8 @@ export interface CatalogEntry extends PresetLook {
   /** The GitHub account that opened the issue: nobody types it, so nobody can fake it. */
   contributor: string
   verified: boolean
+  /** Carries an angle correction. Absent in an index published before it was added. */
+  corrected?: boolean
   rating: Rating | null
   createdAt: string
 }
@@ -44,6 +47,11 @@ async function get<T>(url: string): Promise<T> {
 
 let index: { at: number; entries: CatalogEntry[] } | null = null
 let pulling: Promise<CatalogEntry[]> | null = null
+
+/** The index this session already holds, without going to the network; empty before the first fetch. */
+export function cachedIndex(): CatalogEntry[] {
+  return index?.entries ?? []
+}
 
 /** Fetched once per session, refreshed when stale; a failed refresh keeps the copy already held. */
 export function fetchIndex(): Promise<CatalogEntry[]> {
@@ -131,9 +139,19 @@ export const issueUrl = (preset: { id: string }) => `${REPOSITORY_URL}/issues/${
 /** A pre-filled issue form. Nothing is sent until the user submits it on GitHub. */
 export function contributionUrl(preset: DiscGeometryPreset) {
   const { id: _id, burnedAt: _burnedAt, ...fields } = preset
-  const data = JSON.stringify(fields, null, 2)
+  // Pairs such as the angle correction's knots stay on one line each, so the link stays short.
+  const data = JSON.stringify(fields, null, 2).replace(/\[\s+(-?[\d.e+-]+),\s+(-?[\d.e+-]+)\s+\]/g, '[$1, $2]')
   const query = new URLSearchParams({ template: TEMPLATE, title: `[标定] ${preset.stamperCode}`, data })
   return `${REPOSITORY_URL}/issues/new?${query}`
+}
+
+/** The bug form, with what the app already knows filled in; the user adds the system version. */
+export function bugReportUrl(version: string, drive?: OpticalDriveInfo | null) {
+  const fields: Record<string, string> = { template: BUG_TEMPLATE }
+  if (version) fields.version = version
+  if (drive) fields.drive = [drive.vendor, drive.product, drive.revision].filter(Boolean).join(' ')
+  if (drive?.mediaPresent) fields.disc = [drive.mediaType, drive.mediaId].filter(Boolean).join(', ')
+  return `${REPOSITORY_URL}/issues/new?${new URLSearchParams(fields)}`
 }
 
 /** A pre-filled rating form for a downloaded calibration; GitHub supplies who is rating. */

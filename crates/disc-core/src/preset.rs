@@ -40,6 +40,11 @@ pub struct DiscGeometryPreset {
     pub rms_residual_deg: f64,
     pub measured_span_mm: (f64, f64),
     pub created_at: String,
+    /// (radius mm, degrees) added to the cubic's angle: ripples in the disc's pitch the
+    /// cubic cannot follow, kept from the calibration's own rungs. Empty for a disc the
+    /// cubic fits, and for geometry from elsewhere. See `calib::correction`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub angle_correction: Vec<[f64; 2]>,
 }
 
 impl DiscGeometryPreset {
@@ -50,6 +55,12 @@ impl DiscGeometryPreset {
             Media::Cd => self.along_track_frames.unwrap_or(0.0) * crate::ecma130::FRAME_BITS as f64,
             Media::Dvd => 0.0,
         }
+    }
+
+    /// The spiral a picture is carved on: the cubic, with the angle correction on top.
+    pub fn spiral(&self) -> Result<Spiral, String> {
+        let s = Spiral::new(self.spiral_params())?;
+        Ok(if self.angle_correction.is_empty() { s } else { s.corrected(|r| crate::calib::correction::at(&self.angle_correction, r)) })
     }
 
     pub fn spiral_params(&self) -> SpiralParams {
@@ -84,7 +95,7 @@ pub struct ImportedPreset {
 /// A DVD preset as DiscImageStudio keeps it in `disc-presets.json`: the same spiral and
 /// pitch polynomial as ours, field for field. Its CD presets follow another model and are
 /// not read.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DisDvdPreset {
     #[serde(default)]
@@ -139,9 +150,47 @@ impl DisDvdPreset {
             rms_residual_deg: 0.0,
             measured_span_mm: (self.inner_radius_mm, self.outer_radius_mm),
             created_at: String::new(),
+            angle_correction: Vec::new(),
         };
         ImportedPreset { name, preset }
     }
+}
+
+/// A DVD calibration as one DiscImageStudio DVD preset, to add to the `dvdPresets` list of
+/// its `disc-presets.json`.
+pub struct DisExport {
+    pub json: String,
+    /// How far the picture can sit from where this calibration puts it, in degrees:
+    /// DiscImageStudio has the same cubic but no angle correction. A constant turn is free,
+    /// so this is half the correction's range.
+    pub dropped_deg: f64,
+}
+
+pub fn to_dis(p: &DiscGeometryPreset, name: &str) -> Result<DisExport, String> {
+    if p.media != Media::Dvd {
+        return Err("DiscImageStudio 的 CD 预设使用另一种模型，仅可导出 DVD 标定".into());
+    }
+    let id: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let preset = DisDvdPreset {
+        id: format!("discratcher-{}", if id.is_empty() { "dvd" } else { &id }),
+        display_name: name.to_string(),
+        total_sectors: p.total_sectors,
+        inner_radius_mm: p.inner_radius_mm,
+        outer_radius_mm: p.outer_radius_mm,
+        channel_bit_length_nm: p.channel_bit_length_nm,
+        pitch_linear: p.pitch_linear,
+        pitch_quadratic: p.pitch_quadratic,
+        pitch_cubic: p.pitch_cubic,
+    };
+    let (lo, hi) = p.angle_correction.iter().fold((0.0f64, 0.0f64), |(lo, hi), k| (lo.min(k[1]), hi.max(k[1])));
+    Ok(DisExport { json: serde_json::to_string_pretty(&preset).map_err(|e| e.to_string())?, dropped_deg: (hi - lo) / 2.0 })
 }
 
 /// Reads calibrations from JSON written elsewhere: one exported from Discratcher, one
@@ -179,6 +228,7 @@ pub fn complete(mut p: DiscGeometryPreset) -> Result<DiscGeometryPreset, String>
         return Err("参数不完整，请填写全部数值".into());
     }
     let spiral = Spiral::new(p.spiral_params()).map_err(|_| "参数无法构成有效的螺旋轨道，请检查半径和轨距系数".to_string())?;
+    crate::calib::correction::check(&p.angle_correction)?;
     if p.base_pitch_um <= 0.0 {
         p.base_pitch_um = spiral.p0 * 1000.0;
     }
@@ -233,12 +283,28 @@ pub fn reference_preset() -> DiscGeometryPreset {
         rms_residual_deg: 0.402,
         measured_span_mm: (25.292, 56.914),
         created_at: "2026-11-06T21:53:00+08:00".into(),
+        angle_correction: Vec::new(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exports_to_discimagestudio_and_reads_back() {
+        let mut p = reference_preset();
+        p.angle_correction = vec![[25.0, -0.4], [40.0, 0.6], [55.0, 0.0]];
+        let out = to_dis(&p, "CMC MAG. AM3").unwrap();
+        assert!((out.dropped_deg - 0.5).abs() < 1e-12);
+        assert!(out.json.contains("\"id\": \"discratcher-cmc-mag-am3\""));
+        let back = parse_imported(&out.json).unwrap();
+        let q = &back[0].preset;
+        assert_eq!(back[0].name, "CMC MAG. AM3");
+        assert_eq!((q.inner_radius_mm, q.outer_radius_mm, q.pitch_cubic), (p.inner_radius_mm, p.outer_radius_mm, p.pitch_cubic));
+        p.media = Media::Cd;
+        assert!(to_dis(&p, "x").is_err());
+    }
 
     /// The reference disc as DiscImageStudio lists it in `disc-presets.json`.
     const DIS_FILE: &str = r#"{

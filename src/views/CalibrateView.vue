@@ -16,10 +16,14 @@
         <UiButton variant="ghost" @click="simulate">{{ t('cal.devRun') }}</UiButton>
       </div>
       <UiAdvanced>
-        <UiSlider v-model="rungs" :label="t('cal.rungs')" :min="16" :max="72" :step="4" :ends="[t('cal.faster'), t('cal.finer')]" />
-        <UiSlider v-model="reads" :label="t('cal.reads')" :min="16" :max="60" :step="4" :ends="[t('cal.faster'), t('cal.finer')]" />
-        <UiSlider v-model="lo" :label="t('cal.lo')" :min="1" :max="10" :step="1" :format="(v) => `${v}%`" />
-        <UiSlider v-model="hi" :label="t('cal.hi')" :min="80" :max="98" :step="1" :format="(v) => `${v}%`" />
+        <div class="field">
+          <span class="small muted">{{ t('cal.level') }}</span>
+          <UiSegmented v-model="level" :options="levels" />
+        </div>
+        <UiSlider v-model="rungs" :label="t('cal.rungs')" :min="16" :max="72" :step="4" :disabled="level !== 'custom'" :format="String" :ends="[t('cal.faster'), t('cal.finer')]" />
+        <UiSlider v-model="reads" :label="t('cal.reads')" :min="16" :max="60" :step="4" :disabled="level !== 'custom'" :format="String" :ends="[t('cal.faster'), t('cal.finer')]" />
+        <UiSlider v-model="lo" :label="t('cal.lo')" :min="1" :max="10" :step="1" :disabled="level !== 'custom'" :format="(v) => `${v}%`" />
+        <UiSlider v-model="hi" :label="t('cal.hi')" :min="80" :max="98" :step="1" :disabled="level !== 'custom'" :format="(v) => `${v}%`" />
       </UiAdvanced>
 
     </div>
@@ -31,10 +35,12 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { call, CANCELLED, isMock, mockDev, on } from '../api'
 import { calibrationSeconds, CalibrationPlan, CD_MEASURE_FACTOR, isCd, REFERENCE_SHARE } from '../etaModel'
+import { driveScope, learnedSeconds } from '../timings'
 import { t } from '../i18n'
 import DrivePicker from '../components/DrivePicker.vue'
 import UiAdvanced from '../components/UiAdvanced.vue'
 import UiButton from '../components/UiButton.vue'
+import UiSegmented from '../components/UiSegmented.vue'
 import UiSlider from '../components/UiSlider.vue'
 import { notifyError } from '../notices'
 import { useProcess, type DiscFamily, type ProcessStep, type StepContext } from '../stores/process'
@@ -51,6 +57,9 @@ const CD_NOMINAL_SECTORS = 359849
 const CD_MARGIN_SECTORS = 64
 /** Two seconds apart: a minute for a drive that dropped out to come back. */
 const DRIVE_WAIT_TRIES = 30
+/** Model figures for the short steps after a burn, before any run has been timed here. */
+const WAIT_SECONDS = 10
+const CHECK_SECONDS = 20
 
 const s = useStudio()
 const p = useProcess()
@@ -130,8 +139,8 @@ function say(a: Action, d: OpticalDriveInfo | null): string {
     case 'probing': return t('drive.probing')
     case 'unsupported': return t('drive.unsupported', { type })
     case 'checking': return t('cal.checking')
-    case 'burn': return t('cal.willBurn', { type, n: minutes.value + (cd.value ? 8 : 15) })
-    case 'erase': return t('cal.willErase', { type, n: minutes.value + (cd.value ? 8 : 15) })
+    case 'burn': return t('cal.willBurn', { type, n: Math.ceil(burnJobSeconds(false) / 60) })
+    case 'erase': return t('cal.willErase', { type, n: Math.ceil(burnJobSeconds(true) / 60) })
     case 'measure': return t('cal.willMeasure', { n: minutes.value })
     case 'notCal': return t('cal.notCalDisc')
     case 'unreadable': return t('cal.unreadable')
@@ -151,11 +160,42 @@ const imageSectors = computed(() => {
   return Math.floor(raw / DVD_ECC_SECTORS) * DVD_ECC_SECTORS
 })
 const discSectors = computed(() => s.drive?.totalSectors || imageSectors.value)
-// disc-probe's CD ladder: fewer rungs cover a track a quarter as long.
-watch(cd, (yes) => ([rungs.value, reads.value] = yes ? [36, 32] : [56, 40]), { immediate: true })
+/**
+ * How hard to measure, as rungs, reads per rung and the span in percent of the disc. The span
+ * stays 2 to 96 % outside Custom: wider helped on one drive only, and the outer edge is where
+ * drives change speed. A CD has a quarter of the track, so disc-probe's CD ladder has fewer rungs.
+ */
+type Level = 'fast' | 'standard' | 'fine' | 'custom'
+const LEVELS: Record<Exclude<Level, 'custom'>, { dvd: [number, number]; cd: [number, number] }> = {
+  fast: { dvd: [36, 24], cd: [24, 24] },
+  standard: { dvd: [56, 40], cd: [36, 32] },
+  fine: { dvd: [72, 60], cd: [48, 48] },
+}
+const level = ref<Level>('standard')
+const levels = computed(() => (['fast', 'standard', 'fine', 'custom'] as const).map((value) => ({ value, label: t(`cal.level.${value}`) })))
+// Custom starts from whatever the last level set, and keeps what was dragged.
+watch(
+  [level, cd],
+  ([l, yes]) => {
+    if (l === 'custom') return
+    ;[rungs.value, reads.value] = LEVELS[l][yes ? 'cd' : 'dvd']
+    ;[lo.value, hi.value] = [2, 96]
+  },
+  { immediate: true },
+)
 const range = computed<[number, number]>(() => [lo.value / 100, hi.value / 100])
 const seconds = computed(() => calibrationSeconds(rungs.value, reads.value, range.value, discSectors.value) * (cd.value ? CD_MEASURE_FACTOR : 1))
-const minutes = computed(() => Math.ceil(seconds.value / 60))
+// The steps on the disc, each timed and learned per drive (`timings.ts`).
+const timedOnDrive = (key: string) => () => ({ key, scope: `${driveScope(s.drive)}|${cd.value ? 'cd' : 'dvd'}` })
+const measureTiming = timedOnDrive('measure')
+const waitTiming = timedOnDrive('wait-disc')
+const checkTiming = timedOnDrive('check')
+const learned = (timing: () => { key: string; scope: string }, prior: number) => learnedSeconds(timing().key, timing().scope, prior)
+const measureSeconds = computed(() => learned(measureTiming, seconds.value))
+const minutes = computed(() => Math.ceil(measureSeconds.value / 60))
+/** The whole job when the disc has to be burned first: image, burn, reading it back, measuring. */
+const burnJobSeconds = (erase: boolean) =>
+  p.burnAheadSeconds('calibration.iso', erase) + learned(waitTiming, WAIT_SECONDS) + learned(checkTiming, CHECK_SECONDS) + measureSeconds.value
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -193,7 +233,8 @@ async function waitForDisc(step: StepContext) {
 let checkCtx: StepContext | null = null
 const checkStep: ProcessStep = {
   label: () => t('cal.checkStep'),
-  estimate: () => 20,
+  estimate: () => CHECK_SECONDS,
+  timing: checkTiming,
   run: async (step) => {
     checkCtx = step
     try {
@@ -204,7 +245,7 @@ const checkStep: ProcessStep = {
     }
   },
 }
-const measureStep: ProcessStep = { label: () => t('cal.measureStep'), estimate: () => seconds.value, run: measure }
+const measureStep: ProcessStep = { label: () => t('cal.measureStep'), estimate: () => seconds.value, timing: measureTiming, run: measure }
 
 /** Burns a calibration disc, reads it back and measures it, in one job. */
 function burnCalibration() {
@@ -221,7 +262,7 @@ function burnCalibration() {
     },
     family: () => madeFor,
     doneMessage: () => t('cal.measureDone'),
-    after: [{ label: () => t('cal.waitStep'), estimate: () => 10, run: waitForDisc }, checkStep, measureStep],
+    after: [{ label: () => t('cal.waitStep'), estimate: () => WAIT_SECONDS, timing: waitTiming, run: waitForDisc }, checkStep, measureStep],
   })
 }
 
@@ -330,6 +371,7 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.field { display: flex; flex-direction: column; gap: var(--oc-space-2xs); }
 .step { display: flex; align-items: center; gap: var(--oc-space-sm); }
 .dev { padding-top: var(--oc-space-sm); border-top: 1px dashed var(--oc-border-muted); }
 </style>

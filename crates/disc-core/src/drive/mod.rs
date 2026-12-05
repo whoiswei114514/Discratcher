@@ -16,6 +16,7 @@ pub mod windows;
 
 use crate::media::Media;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,10 +105,10 @@ pub fn is_rewritable(media_type: &str) -> bool {
 }
 
 /// Whether this platform's burner erases a rewritable disc on its own before writing it.
-/// hdiutil does; the others have no erase step wired in yet, so a written disc stays
+/// hdiutil and IMAPI2 do; Linux has no erase step wired in yet, so a written disc stays
 /// unusable there rather than being burned over blindly.
 pub fn erases_before_burn() -> bool {
-    cfg!(target_os = "macos")
+    cfg!(any(target_os = "macos", target_os = "windows"))
 }
 
 /// Where this platform's burner puts the 2048 user bytes inside a CD sector: IMAPI2 writes
@@ -229,8 +230,28 @@ fn decorate(mut v: Vec<OpticalDriveInfo>) -> Vec<OpticalDriveInfo> {
             DiscUse::of(d.media_present, &d.media_type, d.is_blank)
         };
         d.rewritable = !d.probing && d.media_present && is_rewritable(&d.media_type) && erases_before_burn();
+        // A rewritable disc is erased before it is written, so all of it can be used, while
+        // a written one reports only the part that is written: an image sized to that
+        // would cover the inner part of the disc alone.
+        if d.rewritable {
+            d.total_sectors = d.total_sectors.max(mmc::nominal_sectors(&d.media_type));
+        }
     }
     v
+}
+
+/// Quick-erases a written rewritable disc before it is burned again. Only
+/// `burn_iso_to_drive` calls it, after the user pressed the burn button. The erase cannot
+/// be stopped once started; `cancel` only stops waiting for it.
+pub fn erase(id: &str, cancel: &AtomicBool, on_progress: &mut dyn FnMut(burner::BurnProgress)) -> Result<(), String> {
+    on_progress(burner::erase_started());
+    #[cfg(target_os = "windows")]
+    {
+        let _ = cancel;
+        windows::erase(id)
+    }
+    #[cfg(not(target_os = "windows"))]
+    burner::erase(&burner::erase_command(id)?, cancel)
 }
 
 fn native_list(force: bool) -> Vec<OpticalDriveInfo> {
@@ -1016,6 +1037,21 @@ mod tests {
         for m in ["CD-RW", "BD-R", "BD-RE", "DVD+R DL", "DVD-RAM", "None", ""] {
             assert!(!is_supported_media(m), "{m}");
         }
+    }
+
+    /// A written DVD-RW reports only its written part; the disc it is burned as is whole.
+    #[test]
+    fn a_written_rewritable_disc_counts_as_whole() {
+        let written = |media: &str| OpticalDriveInfo {
+            media_present: true,
+            media_type: media.into(),
+            total_sectors: 400_000,
+            ..Default::default()
+        };
+        let v = decorate(vec![written("DVD-RW"), written("DVD-R")]);
+        let whole = if erases_before_burn() { mmc::nominal_sectors("DVD-RW") } else { 400_000 };
+        assert_eq!(v[0].total_sectors, whole);
+        assert_eq!(v[1].total_sectors, 400_000);
     }
 
     #[test]

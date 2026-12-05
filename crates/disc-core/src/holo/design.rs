@@ -29,7 +29,6 @@ use super::scene;
 use crate::carver::{create_mapped, CarveProgress};
 use crate::ecma267::*;
 use crate::preset::DiscGeometryPreset;
-use crate::spiral::Spiral;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1119,7 +1118,7 @@ pub fn build_iso(
     if solved.weights.len() != solved.grid * solved.grid * k {
         return Err("求解权重尺寸不匹配".into());
     }
-    let spiral = Spiral::new(preset.spiral_params())?;
+    let spiral = preset.spiral()?;
     let total = image_sectors;
     let model_sectors = spiral.params.total_sectors;
     let data_end = data.map_or(0, |d| d.end_sector);
@@ -1727,7 +1726,7 @@ mod tests {
     #[test]
     fn r2_2d_frame_allocation_beats_1d_hash_discrepancy() {
         let preset = reference_preset();
-        let spiral = Spiral::new(preset.spiral_params()).unwrap();
+        let spiral = crate::spiral::Spiral::new(preset.spiral_params()).unwrap();
         let slots = frame_slots();
         let (a1, a2) = r2_constants();
         let frame_mm = super::super::frame::FRAME_BITS as f64 * spiral.params.bit_mm;

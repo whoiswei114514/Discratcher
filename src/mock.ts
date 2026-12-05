@@ -147,6 +147,7 @@ export async function call(cmd: string, a: Record<string, any>): Promise<unknown
     case 'save_preset': saved = [...saved.filter((p) => p.id !== a.preset.id), a.preset]; return null
     case 'delete_preset': saved = saved.filter((p) => p.id !== a.id); return null
     case 'export_preset': globalThis.__mockExported = a.path; return null
+    case 'export_dis_preset': globalThis.__mockExported = a.path; return 0.42
     case 'holo_data_area': {
       // About 60 MB a file, laid out from 24.17 mm on the reference disc.
       const n = a.data.sources.length, bytes = n * 60 * 2 ** 20

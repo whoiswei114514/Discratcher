@@ -154,7 +154,7 @@ async function revealKeptIso() {
     notifyError(String(e))
   }
 }
-const eta = useEta({ running: () => p.status === 'running', step: () => p.stepIndex, percent: () => p.percent, stepSeconds: p.stepSeconds, laterSeconds: p.laterSeconds })
+const eta = useEta({ running: () => p.status === 'running', step: () => p.stepIndex, percent: () => p.percent, stepSeconds: p.stepSeconds, laterSeconds: p.laterSeconds, stepCurve: p.stepCurve })
 const minutes = computed(() => Math.ceil(p.totalSeconds / 60))
 
 const usable = computed(() => canBurn(s.drive) && speedOptions.value.length > 0)
