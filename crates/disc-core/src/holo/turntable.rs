@@ -2556,7 +2556,7 @@ mod tests {
     #[test]
     fn sequence_spatial_multiplex_radial_strips_and_hogel_grid() {
         // Default serde backwards compatibility
-        let minimal = r#"{"id":"s0","frames":["a.png","b.png"]}"#;
+        let minimal = r#"{"id":"s0","frames":["a.png","b.png"],"path":"a.png","x":0.0,"y":0.0,"size":0.5}"#;
         let parsed: model3d::SceneSequence = serde_json::from_str(minimal).unwrap();
         assert_eq!(parsed.multiplex, model3d::SequenceMultiplex::Angle);
         assert_eq!(parsed.strip_width_mm, None);
