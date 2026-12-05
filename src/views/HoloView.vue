@@ -487,7 +487,7 @@
               </button>
               <svg v-if="!position.spin" class="slash" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><line x1="55" y1="0" x2="45" y2="100" /></svg>
             </div>
-            <div v-if="!position.spin" class="seq-add-row">
+            <div class="seq-add-row">
               <UiButton class="grow" variant="soft" :icon="mdiFilmstrip" :disabled="!!s.job" @click="addSequenceFromFiles">{{ t('holo.addSequence') }}</UiButton>
               <UiButton
                 icon-only
@@ -507,6 +507,43 @@
                 :options="pictureColourOptions"
                 @update:model-value="setSelectedImageColour($event === 'colour')"
               />
+              <div v-if="selectedImage.colour" class="field">
+                <div class="row">
+                  <span class="grow small muted">{{ t('holo.pictureSolver') }}</span>
+                  <span
+                    class="muted info-tip"
+                    tabindex="0"
+                    :aria-label="t(pictureSolverHints[selectedImage.colourSolver ?? 'enhanced'])"
+                    :data-tooltip="t(pictureSolverHints[selectedImage.colourSolver ?? 'enhanced'])"
+                  >
+                    <UiIcon :path="mdiInformationOutline" :size="15" />
+                  </span>
+                </div>
+                <UiSelect
+                  :model-value="selectedImage.colourSolver ?? 'enhanced'"
+                  :label="t('holo.pictureSolver')"
+                  :options="pictureSolverOptions"
+                  @update:model-value="setSelectedImageSolver($event as PictureColourSolver)"
+                />
+              </div>
+              <div v-if="selectedImage.colour && (selectedImage.colourSolver ?? 'enhanced') === 'enhanced' && !position.spin" class="field">
+                <div class="row">
+                  <span class="grow small muted">{{ t('holo.seqDeadZoneFill') }}</span>
+                  <span
+                    class="muted info-tip"
+                    tabindex="0"
+                    :aria-label="t('holo.seqDeadZoneFillHint')"
+                    :data-tooltip="t('holo.seqDeadZoneFillHint')"
+                  >
+                    <UiIcon :path="mdiInformationOutline" :size="15" />
+                  </span>
+                </div>
+                <UiSegmented
+                  :model-value="selectedImage.deadZoneFill ?? 'background'"
+                  :options="deadZoneFillOptions"
+                  @update:model-value="setSelectedImageDeadZoneFill($event as DeadZoneFill)"
+                />
+              </div>
               <UiSlider
                 v-if="selectedImage.colour"
                 :model-value="selectedImage.exposure ?? DEFAULT_PICTURE_EXPOSURE"
@@ -588,6 +625,44 @@
                   {{ t('holo.seqColourFrameBudget') }}
                 </p>
               </div>
+              <template v-if="(selectedSequence.multiplex ?? 'angle') !== 'sectors'">
+                <div class="row">
+                  <UiSwitch
+                    class="grow"
+                    :model-value="!!position.spin || !!selectedSequence.spin"
+                    :disabled="!!position.spin"
+                    @update:model-value="setSelectedSequenceSpin"
+                  >
+                    {{ t('holo.seqSpin') }}
+                  </UiSwitch>
+                  <span
+                    class="muted info-tip"
+                    tabindex="0"
+                    :aria-label="t('holo.seqSpinHint')"
+                    :data-tooltip="t('holo.seqSpinHint')"
+                  >
+                    <UiIcon :path="mdiInformationOutline" :size="15" />
+                  </span>
+                </div>
+                <div v-if="!position.spin && !selectedSequence.spin" class="field">
+                  <div class="row">
+                    <span class="grow small muted">{{ t('holo.seqDeadZoneFill') }}</span>
+                    <span
+                      class="muted info-tip"
+                      tabindex="0"
+                      :aria-label="t('holo.seqDeadZoneFillHint')"
+                      :data-tooltip="t('holo.seqDeadZoneFillHint')"
+                    >
+                      <UiIcon :path="mdiInformationOutline" :size="15" />
+                    </span>
+                  </div>
+                  <UiSegmented
+                    :model-value="selectedSequence.deadZoneFill ?? 'background'"
+                    :options="deadZoneFillOptions"
+                    @update:model-value="setSelectedSequenceDeadZoneFill($event as DeadZoneFill)"
+                  />
+                </div>
+              </template>
               <UiSlider
                 v-if="(selectedSequence.multiplex ?? 'angle') !== 'sectors'"
                 :model-value="selectedSequence.tiltDeg"
@@ -1245,6 +1320,7 @@
           :selected-crop-id="selectedCropId"
           :isolate="isolate"
           :zones="zones"
+          :zones-spin="zonesSpin"
           @select="selectObject"
           @select-image="choosePicture"
           @image-transform="onImageTransform"
@@ -1464,6 +1540,8 @@ import {
   DEFAULT_CROP_DEG,
   DEFAULT_SEQUENCE_STRIP_MM,
   DEFAULT_SEQUENCE_SUPPRESSION,
+  type DeadZoneFill,
+  type PictureColourSolver,
   type SequenceMultiplex,
   type HoloItem,
   type HoloMaskCrop,
@@ -1721,6 +1799,18 @@ const lampPresetOptions = computed<UiSelectOption[]>(() => [
 const pictureColourOptions = computed(() => [
   { value: 'colour', label: t('holo.pictureColour') },
   { value: 'mono', label: t('holo.pictureMono') },
+])
+const pictureSolverOptions = computed<UiSelectOption[]>(() => [
+  { value: 'enhanced', label: t('holo.pictureSolverEnhanced') },
+  { value: 'original', label: t('holo.pictureSolverOriginal') },
+])
+const pictureSolverHints: Record<PictureColourSolver, string> = {
+  enhanced: 'holo.pictureSolverHintEnhanced',
+  original: 'holo.pictureSolverHintOriginal',
+}
+const deadZoneFillOptions = computed(() => [
+  { value: 'background', label: t('holo.seqDeadZoneBackground') },
+  { value: 'spinFill', label: t('holo.seqDeadZoneSpinFill') },
 ])
 const calcModeOptions = computed<UiSelectOption[]>(() => [
   { value: 'real', label: t('holo.calcModeReal') },
@@ -2420,8 +2510,8 @@ function removePosition() {
 function setPositionSpin(spin: boolean) {
   const q = position.value
   if (!!q.spin === spin) return
-  if (spin && (positionObjects.value.length || positionSequences.value.length)) {
-    notifyError(positionObjects.value.length ? t('holo.spinNoModels') : t('holo.spinNoSequence'))
+  if (spin && positionObjects.value.length) {
+    notifyError(t('holo.spinNoModels'))
     return
   }
   pushHistory()
@@ -2745,6 +2835,7 @@ const zones = computed<ZoneKind>(() => {
   if (selectedObj.value) return 'depth'
   return turnShowsColour.value ? 'colour' : 'depth'
 })
+const zonesSpin = computed(() => !!position.value.spin || !!selectedSequence.value?.spin)
 const isCropped = computed(() => hasActiveCrop(position.value))
 /** Thumbnails and tone hints, by path. */
 const pictures = ref<Record<string, ArtworkAnalysis>>({})
@@ -2806,21 +2897,14 @@ async function addSequenceFrames(
     multiplex?: SequenceMultiplex
     stripWidthMm?: number
     suppression?: number
+    spin?: boolean
+    deadZoneFill?: DeadZoneFill
     firstAnalysis?: ArtworkAnalysis
     sourceKey?: string
   },
 ) {
   const frames = rawFrames.filter((f) => typeof f === 'string' && f.trim().length > 0)
   if (!frames.length) return
-  if (position.value.spin) {
-    const nonSpin = scene.value.positions.find((q) => !q.spin)
-    if (nonSpin) {
-      goToPosition(nonSpin.id)
-    } else {
-      notifyError(t('holo.spinNoSequence'))
-      return
-    }
-  }
   try {
     const first = frames[0]
     const a0 = optsArg?.firstAnalysis ?? pictures.value[first] ?? (await call<ArtworkAnalysis>('analyze_artwork', { imagePath: first }))
@@ -2854,6 +2938,8 @@ async function addSequenceFrames(
       ...(typeof optsArg?.suppression === 'number' && Number.isFinite(optsArg.suppression)
         ? { suppression: Math.min(3, Math.max(0, optsArg.suppression)) }
         : {}),
+      ...(optsArg?.spin === true ? { spin: true } : {}),
+      ...(optsArg?.deadZoneFill === 'spinFill' ? { deadZoneFill: 'spinFill' as const } : {}),
       ...(optsArg?.sourceKey ? { sourceKey: optsArg.sourceKey } : {}),
     }
     position.value.items.unshift(seq)
@@ -2867,20 +2953,12 @@ async function addSequenceFrames(
 }
 
 async function addSequenceFromFiles() {
-  if (position.value.spin) {
-    notifyError(t('holo.spinNoSequence'))
-    return
-  }
   const files = await pickSequenceFiles()
   if (!files.length) return
   await addSequenceFrames(files)
 }
 
 async function addSequenceFromFolder() {
-  if (position.value.spin) {
-    notifyError(t('holo.spinNoSequence'))
-    return
-  }
   const dir = await pickFolder()
   if (!dir) return
   try {
@@ -2942,6 +3020,22 @@ function setSelectedSequenceSuppression(v: number) {
   const next = Math.round(Math.min(3, Math.max(0, v)) * 20) / 20
   if (next === DEFAULT_SEQUENCE_SUPPRESSION) delete seq.suppression
   else seq.suppression = next
+}
+
+function setSelectedSequenceSpin(spin: boolean) {
+  const seq = selectedSequence.value
+  if (!seq || !!seq.spin === spin) return
+  pushHistory()
+  if (spin) seq.spin = true
+  else delete seq.spin
+}
+
+function setSelectedSequenceDeadZoneFill(fill: DeadZoneFill) {
+  const seq = selectedSequence.value
+  if (!seq || (seq.deadZoneFill ?? 'background') === fill) return
+  pushHistory()
+  if (fill === 'background') delete seq.deadZoneFill
+  else seq.deadZoneFill = fill
 }
 
 /** A copy of a model, picture, or sequence, nudged aside so it can be told apart. */
@@ -3026,6 +3120,26 @@ function setSelectedImageExposure(v: number) {
   for (const img of pickedPictures.value) {
     if (next === DEFAULT_PICTURE_EXPOSURE) delete img.exposure
     else img.exposure = next
+  }
+}
+
+function setSelectedImageSolver(solver: PictureColourSolver) {
+  const imgs = pickedPictures.value
+  if (imgs.every((i) => (i.colourSolver ?? 'enhanced') === solver)) return
+  pushHistory()
+  for (const img of imgs) {
+    if (solver === 'enhanced') delete img.colourSolver
+    else img.colourSolver = solver
+  }
+}
+
+function setSelectedImageDeadZoneFill(fill: DeadZoneFill) {
+  const imgs = pickedPictures.value
+  if (imgs.every((i) => (i.deadZoneFill ?? 'background') === fill)) return
+  pushHistory()
+  for (const img of imgs) {
+    if (fill === 'background') delete img.deadZoneFill
+    else img.deadZoneFill = fill
   }
 }
 
@@ -4513,6 +4627,10 @@ async function handleBlenderImport(payload: BlenderImportPayload) {
         linked.item.path = payload.path
         linked.item.width = a.width
         linked.item.height = a.height
+        if (payload.colourSolver === 'enhanced') delete linked.item.colourSolver
+        else if (payload.colourSolver === 'original') linked.item.colourSolver = 'original'
+        if (payload.deadZoneFill === 'background') delete linked.item.deadZoneFill
+        else if (payload.deadZoneFill === 'spinFill') linked.item.deadZoneFill = 'spinFill'
         if (oldPath !== payload.path) evictUnusedPictureCache(oldPath)
         return
       }
@@ -4527,6 +4645,8 @@ async function handleBlenderImport(payload: BlenderImportPayload) {
         ...(typeof payload.exposure === 'number' && Number.isFinite(payload.exposure)
           ? { exposure: Math.min(1.5, Math.max(0.3, payload.exposure)) }
           : {}),
+        ...(payload.colourSolver === 'original' ? { colourSolver: 'original' as const } : {}),
+        ...(payload.deadZoneFill === 'spinFill' ? { deadZoneFill: 'spinFill' as const } : {}),
         ...(payload.sourceKey ? { sourceKey: payload.sourceKey } : {}),
       })
       choosePicture(l.id)
@@ -4559,6 +4679,10 @@ async function handleBlenderImport(payload: BlenderImportPayload) {
         linked.item.path = first
         linked.item.width = a0.width
         linked.item.height = a0.height
+        if (payload.spin === true) linked.item.spin = true
+        else if (payload.spin === false) delete linked.item.spin
+        if (payload.deadZoneFill === 'background') delete linked.item.deadZoneFill
+        else if (payload.deadZoneFill === 'spinFill') linked.item.deadZoneFill = 'spinFill'
         for (const oldF of oldFrames) {
           if (!frames.includes(oldF)) evictUnusedPictureCache(oldF)
         }
@@ -4576,6 +4700,8 @@ async function handleBlenderImport(payload: BlenderImportPayload) {
       multiplex: payload.multiplex,
       stripWidthMm: payload.stripWidthMm,
       suppression: payload.suppression,
+      spin: payload.spin,
+      deadZoneFill: payload.deadZoneFill,
       firstAnalysis: payload.analysis,
       sourceKey: payload.sourceKey,
     })
@@ -4614,7 +4740,7 @@ function buildMotionPatch(raw: Record<string, unknown>): HoloMotion {
 function moveItemToPosition(loc: { pos: HoloPosition; idx: number; item: HoloItem }, targetPosId?: string, index?: number) {
   const dest = targetPosId ? scene.value.positions.find((q) => q.id === targetPosId) : loc.pos
   if (!dest) return
-  if (dest.spin && loc.item.kind !== 'picture') return
+  if (dest.spin && loc.item.kind === 'model') return
   const [moved] = loc.pos.items.splice(loc.idx, 1)
   const insertAt = typeof index === 'number' && Number.isFinite(index)
     ? Math.max(0, Math.min(dest.items.length, Math.round(index)))
@@ -4759,7 +4885,7 @@ async function handleSceneCommand(cmd: BlenderSceneCommand) {
       if (typeof cmd.name === 'string') target.name = cmd.name
       if (typeof cmd.spin === 'boolean') {
         if (cmd.spin) {
-          if (!target.items.some((i) => i.kind !== 'picture')) {
+          if (!target.items.some((i) => i.kind === 'model')) {
             target.spin = true
             target.phiDeg = 0
           }
@@ -4936,6 +5062,12 @@ async function handleSceneCommand(cmd: BlenderSceneCommand) {
       if (typeof patch.exposure === 'number' && Number.isFinite(patch.exposure)) {
         target.exposure = Math.min(3, Math.max(0.05, patch.exposure))
       }
+      if (patch.deadZoneFill === 'background') delete target.deadZoneFill
+      else if (patch.deadZoneFill === 'spinFill') target.deadZoneFill = 'spinFill'
+      if (isPicture(target)) {
+        if (patch.colourSolver === 'enhanced') delete target.colourSolver
+        else if (patch.colourSolver === 'original') target.colourSolver = 'original'
+      }
       if (isSequence(target)) {
         if (typeof patch.visible === 'boolean') target.visible = patch.visible
         if (typeof patch.tiltDeg === 'number' && Number.isFinite(patch.tiltDeg)) target.tiltDeg = Math.min(30, Math.max(1, patch.tiltDeg))
@@ -4948,6 +5080,10 @@ async function handleSceneCommand(cmd: BlenderSceneCommand) {
         }
         if (typeof patch.suppression === 'number' && Number.isFinite(patch.suppression)) {
           target.suppression = Math.min(3, Math.max(0, patch.suppression))
+        }
+        if (typeof patch.spin === 'boolean') {
+          if (patch.spin) target.spin = true
+          else delete target.spin
         }
       }
     }

@@ -170,6 +170,10 @@ struct ImportPictureReq {
     #[serde(default)]
     suppression: Option<f64>,
     #[serde(default)]
+    colour_solver: Option<String>,
+    #[serde(default)]
+    dead_zone_fill: Option<String>,
+    #[serde(default)]
     source_key: Option<String>,
     #[serde(default)]
     live_update: Option<bool>,
@@ -198,6 +202,10 @@ struct ImportSequenceReq {
     strip_width_mm: Option<f64>,
     #[serde(default)]
     suppression: Option<f64>,
+    #[serde(default)]
+    spin: Option<bool>,
+    #[serde(default)]
+    dead_zone_fill: Option<String>,
     #[serde(default)]
     source_key: Option<String>,
     #[serde(default)]
@@ -1302,6 +1310,12 @@ fn execute_import_picture(app: &AppHandle, req: ImportPictureReq) -> Result<Valu
     if let Some(sup) = req.suppression {
         payload["suppression"] = json!(sup);
     }
+    if let Some(ref solver) = req.colour_solver {
+        payload["colourSolver"] = json!(solver);
+    }
+    if let Some(ref fill) = req.dead_zone_fill {
+        payload["deadZoneFill"] = json!(fill);
+    }
 
     let _ = app.emit("blender://import", &payload);
     if focus {
@@ -1364,6 +1378,12 @@ fn execute_import_sequence(app: &AppHandle, req: ImportSequenceReq) -> Result<Va
     }
     if let Some(sup) = req.suppression {
         payload["suppression"] = json!(sup);
+    }
+    if let Some(spin) = req.spin {
+        payload["spin"] = json!(spin);
+    }
+    if let Some(ref fill) = req.dead_zone_fill {
+        payload["deadZoneFill"] = json!(fill);
     }
 
     let _ = app.emit("blender://import", &payload);
@@ -2249,6 +2269,9 @@ fn parameters_guide_json() -> Value {
             "inkStyle": { "lines": [0.0, 1.5], "shading": [0.0, 1.5], "texture": [0.0, 1.5] },
             "motionPresets": ["none", "spinY", "tiltX", "slideX", "grow", "custom"],
             "motionVars": { "spinY": ["angle"], "tiltX": ["angle"], "slideX": ["distance"], "grow": ["start"] },
+            "colourSolver": { "values": ["enhanced", "original"], "default": "enhanced", "note": "Single-frame colour picture solver: enhanced (LFC + pitch robustness + configurable dead-zone handling) vs upstream original." },
+            "sequenceSpin": { "type": "boolean", "default": false, "note": "Solve each animation cell at spin_angle(x, y, spin_look(lamp)) for 360-degree dead-zone-free playback across angle, hogelGrid, and radialStrips." },
+            "deadZoneFill": { "values": ["background", "spinFill"], "default": "background", "note": "Fixed-angle dead-zone handling: background feathers to dark motif; spinFill re-solves dead-zone cells at spin_angle." },
         },
         "crops": {
             "sector": ["deg (5..180)", "side (up|down|both)", "offsetDeg (-180..180)"],
@@ -2462,6 +2485,8 @@ fn mcp_tools_list() -> Vec<Value> {
                     "name": { "type": "string" },
                     "colour": { "type": "boolean" },
                     "exposure": { "type": "number" },
+                    "colourSolver": { "type": "string", "enum": ["enhanced", "original"], "description": "Colour solver backend: enhanced (LFC + dead-zone handling) or original (upstream Discratcher)." },
+                    "deadZoneFill": { "type": "string", "enum": ["background", "spinFill"], "description": "Fixed-angle dead-zone handling for enhanced solver: background or spinFill." },
                     "sourceKey": { "type": "string" },
                     "liveUpdate": { "type": "boolean" },
                     "focusWindow": { "type": "boolean" }
@@ -2484,6 +2509,8 @@ fn mcp_tools_list() -> Vec<Value> {
                     "multiplex": { "type": "string", "enum": ["angle", "radialStrips", "hogelGrid", "sectors"], "description": "Sequence multiplexing mode: angle (carrier multiplexing) or H1-H2 spatial modes (radialStrips, hogelGrid, sectors)." },
                     "stripWidthMm": { "type": "number", "minimum": 0.25, "maximum": 4.0, "description": "Radial strip width or hogel pitch in mm for spatial sequence modes." },
                     "suppression": { "type": "number", "minimum": 0.0, "maximum": 3.0, "description": "Off-angle dark suppression weight for radialStrips / hogelGrid modes." },
+                    "spin": { "type": "boolean", "description": "Solve every cell at spin_angle(x, y, spin_look(lamp)) for full 360-degree dead-zone-free playback." },
+                    "deadZoneFill": { "type": "string", "enum": ["background", "spinFill"], "description": "Fixed-angle dead-zone handling when spin is false: background or spinFill." },
                     "sourceKey": { "type": "string" },
                     "liveUpdate": { "type": "boolean" },
                     "focusWindow": { "type": "boolean" }
@@ -2522,6 +2549,9 @@ fn mcp_tools_list() -> Vec<Value> {
                             "multiplex": { "type": "string", "enum": ["angle", "radialStrips", "hogelGrid", "sectors"] },
                             "stripWidthMm": { "type": "number", "minimum": 0.25, "maximum": 4.0 },
                             "suppression": { "type": "number", "minimum": 0.0, "maximum": 3.0 },
+                            "colourSolver": { "type": "string", "enum": ["enhanced", "original"] },
+                            "spin": { "type": "boolean" },
+                            "deadZoneFill": { "type": "string", "enum": ["background", "spinFill"] },
                             "style": {
                                 "type": "object",
                                 "properties": {

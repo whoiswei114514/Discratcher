@@ -198,12 +198,24 @@ export interface HoloPosition {
   items: HoloItem[]
 }
 
+/** Colour solver backend for a single-frame colour picture (`disc_core::holo::model3d::PictureColourSolver`). */
+export type PictureColourSolver = 'enhanced' | 'original'
+/** How cells falling into the fixed-angle dead zone are handled (`disc_core::holo::model3d::DeadZoneFill`). */
+export type DeadZoneFill = 'background' | 'spinFill'
+
 /**
  * A picture placed as on the carve page in its position's own frame: upright with the position at
  * the top (`disc_core::holo::model3d::SceneImage`).
  */
 /** `exposure`: for a colour picture, target brightness scale; absent takes `DEFAULT_PICTURE_EXPOSURE`. */
-export type HoloImage = Layer & { kind: 'picture'; colour: boolean; exposure?: number; sourceKey?: string }
+export type HoloImage = Layer & {
+  kind: 'picture'
+  colour: boolean
+  exposure?: number
+  colourSolver?: PictureColourSolver
+  deadZoneFill?: DeadZoneFill
+  sourceKey?: string
+}
 
 /** How a multi-frame sequence distributes its frames across the disc (`disc_core::holo::model3d::SequenceMultiplex`). */
 export type SequenceMultiplex = 'angle' | 'radialStrips' | 'hogelGrid' | 'sectors'
@@ -222,6 +234,8 @@ export type HoloSequence = Layer & {
   multiplex?: SequenceMultiplex
   stripWidthMm?: number
   suppression?: number
+  spin?: boolean
+  deadZoneFill?: DeadZoneFill
   sourceKey?: string
 }
 
@@ -620,6 +634,8 @@ function asPicture(item: unknown): HoloImage | null {
     kind: 'picture',
     colour: !!raw.colour,
     ...(typeof raw.exposure === 'number' && Number.isFinite(raw.exposure) ? { exposure: Math.min(1.5, Math.max(0.3, raw.exposure)) } : {}),
+    ...(raw.colourSolver === 'original' ? { colourSolver: 'original' as const } : {}),
+    ...(raw.deadZoneFill === 'spinFill' ? { deadZoneFill: 'spinFill' as const } : {}),
     ...(typeof raw.sourceKey === 'string' && raw.sourceKey ? { sourceKey: raw.sourceKey } : {}),
   }
 }
@@ -659,6 +675,8 @@ function asSequence(item: unknown): HoloSequence | null {
     ...(typeof raw.suppression === 'number' && Number.isFinite(raw.suppression)
       ? { suppression: Math.min(3, Math.max(0, raw.suppression)) }
       : {}),
+    ...(raw.spin === true ? { spin: true } : {}),
+    ...(raw.deadZoneFill === 'spinFill' ? { deadZoneFill: 'spinFill' as const } : {}),
     ...(typeof raw.sourceKey === 'string' && raw.sourceKey ? { sourceKey: raw.sourceKey } : {}),
   }
 }

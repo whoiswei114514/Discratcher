@@ -198,6 +198,8 @@ const props = withDefaults(defineProps<{
   groupIds: string[]
   /** What the zones on the disc show. */
   zones: ZoneKind
+  /** Override whether the usability zone overlay uses full-angle spin rings (e.g. sequence spin). */
+  zonesSpin?: boolean
 }>(), {
   sequences: () => [],
 })
@@ -520,7 +522,7 @@ function updateZones() {
   u.inner.value = pictureInner()
   u.outer.value = props.outerRadiusMm
   const here = currentPosition()
-  u.spin.value = here?.spin ? 1 : 0
+  u.spin.value = (props.zonesSpin ?? here?.spin) ? 1 : 0
   u.lookRad.value = MathUtils.degToRad(spinLookDeg(props.lampMm))
   if (usabilityMesh) usabilityMesh.visible = true
   const left = turnLeft()
@@ -1995,7 +1997,7 @@ watch(() => [props.positions, props.positionId, props.thumbnails], () => {
   updateZones()
   syncPictures()
 }, { deep: true })
-watch(() => [props.lampMm, props.distanceMm, props.eyeOffsetMm, props.zones], () => {
+watch(() => [props.lampMm, props.distanceMm, props.eyeOffsetMm, props.zones, props.zonesSpin], () => {
   updateZones()
   syncLamp()
   eyeCamera?.place(props.distanceMm, props.eyeOffsetMm)

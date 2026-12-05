@@ -782,7 +782,7 @@ pub struct Position {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neutral: Option<f64>,
     /// Solved for a disc that keeps turning: every cell as it passes `turntable::spin_look`, so
-    /// the turn does not matter. Holds pictures only; its models are left out.
+    /// the turn does not matter. Holds pictures and animation sequences; its models are left out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spin: bool,
     /// Its models and pictures, top first: where two want the same disc, the higher wins.
@@ -806,6 +806,43 @@ pub enum SequenceMultiplex {
     /// Macro azimuth sectors: N disjoint angular wedges around the disc, each solved at 100%
     /// sync-frame density for its viewing rotation angle (zero 1/N brightness split).
     Sectors,
+}
+
+/// Colour solver backend for a single-frame colour picture.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PictureColourSolver {
+    /// Enhanced solver: ultra-low-frequency carriers (LFC), +-0.5 deg cross-pitch robustness,
+    /// reach-weighted poses, and configurable dead-zone handling.
+    #[default]
+    Enhanced,
+    /// Original upstream Discratcher colour solver: 5-pose Oklab simplex QP without LFC
+    /// entries, reach attenuation, or dead-zone feathering.
+    Original,
+}
+
+impl PictureColourSolver {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// How cells falling into the fixed-angle dead zone (`|g_t|` near 0) are handled.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DeadZoneFill {
+    /// Smoothly feather unreachable dead-zone cells into the dark background motif.
+    #[default]
+    Background,
+    /// Re-solve dead-zone cells at `turntable::spin_angle(x, y, spin_look(lamp))` so
+    /// rotating the disc reveals normal artwork across the dead diameter.
+    SpinFill,
+}
+
+impl DeadZoneFill {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// An animated image sequence placed on a viewing position, revealed across tilt.
@@ -837,6 +874,13 @@ pub struct SceneSequence {
     /// Off-angle dark suppression weight for spatial modes (`0.0..3.0`, default 0.45).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suppression: Option<f64>,
+    /// Solve every cell at its optimal spin rotation `turntable::spin_angle(x, y, spin_look(lamp))`
+    /// for full 360-degree disc coverage without dead zones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spin: bool,
+    /// How fixed-angle dead-zone cells (`|g_t|` near 0) are handled when spin is off.
+    #[serde(default, skip_serializing_if = "DeadZoneFill::is_default")]
+    pub dead_zone_fill: DeadZoneFill,
     /// Optional external live-link source key (e.g. Blender workspace sync).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_key: Option<String>,
@@ -1002,6 +1046,12 @@ pub struct SceneImage {
     /// `turntable::DEFAULT_PICTURE_EXPOSURE`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure: Option<f64>,
+    /// Colour solver backend for a colour picture (`enhanced` vs upstream `original`).
+    #[serde(default, skip_serializing_if = "PictureColourSolver::is_default")]
+    pub colour_solver: PictureColourSolver,
+    /// How fixed-angle dead-zone cells are handled when using the `enhanced` colour solver.
+    #[serde(default, skip_serializing_if = "DeadZoneFill::is_default")]
+    pub dead_zone_fill: DeadZoneFill,
     /// Optional external live-link source key (e.g. Blender workspace sync).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_key: Option<String>,

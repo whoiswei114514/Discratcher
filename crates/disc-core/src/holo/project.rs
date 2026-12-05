@@ -564,7 +564,7 @@ mod tests {
     }
 
     fn picture(path: &str, id: &str) -> SceneImage {
-        SceneImage { id: id.into(), name: "p".into(), width: 4, height: 4, colour: false, exposure: None, source_key: None, layer: Layer { path: path.into(), ..Layer::plain() } }
+        SceneImage { id: id.into(), name: "p".into(), width: 4, height: 4, colour: false, exposure: None, colour_solver: Default::default(), dead_zone_fill: Default::default(), source_key: None, layer: Layer { path: path.into(), ..Layer::plain() } }
     }
 
     /// A model and the built-in star (which is never copied) at one position, a picture at another.
@@ -917,6 +917,8 @@ mod tests {
                 multiplex: crate::holo::model3d::SequenceMultiplex::Angle,
                 strip_width_mm: None,
                 suppression: None,
+                spin: false,
+                dead_zone_fill: Default::default(),
                 source_key: None,
                 layer: Layer { path: String::new(), ..Layer::plain() },
             })],

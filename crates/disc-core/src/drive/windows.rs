@@ -7,9 +7,11 @@
 //! command macOS sends over IOKit.
 
 use super::{mmc, OpticalDriveInfo, TimedDrive, TimedRead};
+use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::ops::{Deref, DerefMut};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +37,11 @@ const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
 /// Asks whether the medium changed, without reading the medium: the commands that do
 /// read it spin the drive up, and the page asks every three seconds.
 const IOCTL_STORAGE_CHECK_VERIFY: u32 = 0x002D_0801;
+const IOCTL_CDROM_EXCLUSIVE_ACCESS: u32 = 0x0002_C05C;
+const EXCLUSIVE_ACCESS_LOCK_DEVICE: u32 = 1;
+const EXCLUSIVE_ACCESS_UNLOCK_DEVICE: u32 = 2;
+const CDROM_LOCK_IGNORE_VOLUME: u32 = 1;
+const STORAGE_BUS_TYPE_USB: u8 = 7;
 const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
 const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
 const SCSI_IOCTL_DATA_OUT: u8 = 0;
@@ -46,8 +53,73 @@ const TIMEOUT_S: u32 = 20;
 /// ERROR_NOT_READY, ERROR_MEDIUM_NOT_PRESENT.
 const MEDIUM_ABSENT: [i32; 2] = [21, 55];
 const ACCESS_DENIED: i32 = 5;
+const ERROR_SEM_TIMEOUT: i32 = 121;
+const SCSI_STATUS_BUSY: u8 = 0x08;
 /// Sense key 6: a freshly opened drive answers once with UNIT ATTENTION.
 const UNIT_ATTENTION: u8 = 6;
+const CDROM_EXCLUSIVE_CALLER: &[u8] = b"Discratcher";
+
+/// Guards `list()` against probing `\\.\CdRomN` handles while a burn or erase is active.
+static BURN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct BurnActivityGuard;
+
+impl BurnActivityGuard {
+    fn enter() -> Self {
+        BURN_IN_PROGRESS.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for BurnActivityGuard {
+    fn drop(&mut self) {
+        BURN_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
+#[repr(C)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const GUID_DEVINTERFACE_CDROM: Guid = Guid {
+    data1: 0x53f5_6308,
+    data2: 0xb6bf,
+    data3: 0x11d0,
+    data4: [0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b],
+};
+
+#[link(name = "cfgmgr32")]
+extern "system" {
+    fn CM_Get_Device_Interface_List_SizeW(
+        pul_len: *mut u32,
+        interface_class_guid: *const Guid,
+        device_id: *const u16,
+        flags: u32,
+    ) -> u32;
+    fn CM_Get_Device_Interface_ListW(
+        interface_class_guid: *const Guid,
+        device_id: *const u16,
+        buffer: *mut u16,
+        buffer_len: u32,
+        flags: u32,
+    ) -> u32;
+}
+
+#[repr(C)]
+struct CdromExclusiveAccess {
+    request_type: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+struct CdromExclusiveLock {
+    access: CdromExclusiveAccess,
+    caller_name: [u8; 64],
+}
 
 const TEST_UNIT_READY: [u8; 6] = [0x00; 6];
 const INQUIRY: [u8; 6] = [0x12, 0, 0, 0, 36, 0];
@@ -122,6 +194,13 @@ impl Failure {
         self.win32.is_none() && self.sense_key == 0x02 && self.asc == 0x04 && matches!(self.ascq, 0x01 | 0x04 | 0x07 | 0x08)
     }
 
+    fn write_busy(&self) -> bool {
+        self.in_progress()
+            || (self.win32.is_none()
+                && (self.scsi_status == SCSI_STATUS_BUSY
+                    || (self.sense_key == 0x02 && self.asc == 0x04 && self.ascq == 0x00)))
+    }
+
     fn is_invalid_command(&self) -> bool {
         self.win32.is_none() && self.sense_key == 0x05 && matches!(self.asc, 0x20 | 0x24)
     }
@@ -141,6 +220,15 @@ impl Failure {
                 self.scsi_status, self.sense_key, self.asc, self.ascq
             ),
         }
+    }
+}
+
+fn format_write_failure(f: &Failure, lba: u32) -> String {
+    let base = f.text(0x2A);
+    if f.win32 == Some(ERROR_SEM_TIMEOUT) {
+        format!("{base}（LBA {lba}；USB 光驱桥接芯片等待超时或复位，请检查供电/USB 线缆并降低刻录倍速）")
+    } else {
+        format!("{base}（LBA {lba}）")
     }
 }
 
@@ -669,6 +757,9 @@ pub fn list(force: bool) -> Vec<OpticalDriveInfo> {
         Ok(r) => r,
         Err(e) => e.into_inner(),
     };
+    if BURN_IN_PROGRESS.load(Ordering::Acquire) {
+        return reports.iter().map(|(_, info)| info.clone()).collect();
+    }
     let mut drives = Vec::new();
     for i in 0..DEVICE_SCAN {
         let id = format!("{DEVICE_PREFIX}{i}");
@@ -710,46 +801,161 @@ impl Drop for DaoTrayLock<'_> {
     }
 }
 
-fn open_locked_for_burn(drive_id: &str) -> Result<WinDrive, String> {
-    if let Some(letter) = drive_letter(drive_id) {
-        if let Ok(vol) = open_handle(&format!(r"\\.\{letter}"), DEVICE_ACCESS) {
-            let mut got = 0u32;
-            for attempt in 0..3 {
-                let locked = unsafe {
-                    DeviceIoControl(
-                        vol.h,
-                        FSCTL_LOCK_VOLUME,
-                        std::ptr::null(),
-                        0,
-                        std::ptr::null_mut(),
-                        0,
-                        &mut got,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if locked != 0 {
-                    break;
-                }
-                if attempt < 2 {
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            }
-            unsafe {
-                DeviceIoControl(
-                    vol.h,
-                    FSCTL_DISMOUNT_VOLUME,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut got,
-                    std::ptr::null_mut(),
-                );
-            }
-            return Ok(vol);
+fn cdrom_device_interface_path(drive_id: &str) -> Option<String> {
+    let target = device_number(drive_id)?;
+    let mut len = 0u32;
+    let cr = unsafe { CM_Get_Device_Interface_List_SizeW(&mut len, &GUID_DEVINTERFACE_CDROM, std::ptr::null(), 0) };
+    if cr != 0 || len <= 1 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    let cr = unsafe { CM_Get_Device_Interface_ListW(&GUID_DEVINTERFACE_CDROM, std::ptr::null(), buf.as_mut_ptr(), len, 0) };
+    if cr != 0 {
+        return None;
+    }
+    for slice in buf.split(|&c| c == 0) {
+        if slice.is_empty() {
+            continue;
+        }
+        let path = String::from_utf16_lossy(slice);
+        if device_number(&path) == Some(target) {
+            return Some(path);
         }
     }
-    open_rw(drive_id)
+    None
+}
+
+fn lock_cdrom_exclusive(h: HANDLE) -> bool {
+    let mut lock = CdromExclusiveLock {
+        access: CdromExclusiveAccess { request_type: EXCLUSIVE_ACCESS_LOCK_DEVICE, flags: 0 },
+        caller_name: [0u8; 64],
+    };
+    let n = CDROM_EXCLUSIVE_CALLER.len().min(lock.caller_name.len());
+    lock.caller_name[..n].copy_from_slice(&CDROM_EXCLUSIVE_CALLER[..n]);
+    for flags in [0u32, CDROM_LOCK_IGNORE_VOLUME] {
+        lock.access.flags = flags;
+        let mut got = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_CDROM_EXCLUSIVE_ACCESS,
+                &lock as *const CdromExclusiveLock as *const c_void,
+                std::mem::size_of::<CdromExclusiveLock>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut got,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn unlock_cdrom_exclusive(h: HANDLE) {
+    let unlock = CdromExclusiveAccess { request_type: EXCLUSIVE_ACCESS_UNLOCK_DEVICE, flags: 0 };
+    let mut got = 0u32;
+    let _ = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_CDROM_EXCLUSIVE_ACCESS,
+            &unlock as *const CdromExclusiveAccess as *const c_void,
+            std::mem::size_of::<CdromExclusiveAccess>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+}
+
+struct BurnHandle {
+    drive: WinDrive,
+    exclusive_locked: bool,
+}
+
+impl Deref for BurnHandle {
+    type Target = WinDrive;
+    fn deref(&self) -> &Self::Target {
+        &self.drive
+    }
+}
+
+impl DerefMut for BurnHandle {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.drive
+    }
+}
+
+impl Drop for BurnHandle {
+    fn drop(&mut self) {
+        if self.exclusive_locked {
+            unlock_cdrom_exclusive(self.drive.h);
+        }
+    }
+}
+
+fn lock_and_dismount_volume(vol: &WinDrive) {
+    let mut got = 0u32;
+    for attempt in 0..3 {
+        let locked = unsafe {
+            DeviceIoControl(
+                vol.h,
+                FSCTL_LOCK_VOLUME,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut got,
+                std::ptr::null_mut(),
+            )
+        };
+        if locked != 0 {
+            break;
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    unsafe {
+        DeviceIoControl(
+            vol.h,
+            FSCTL_DISMOUNT_VOLUME,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut got,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+fn open_locked_for_burn(drive_id: &str) -> Result<BurnHandle, String> {
+    if let Some(letter) = drive_letter(drive_id) {
+        if let Ok(vol) = open_handle(&format!(r"\\.\{letter}"), DEVICE_ACCESS) {
+            lock_and_dismount_volume(&vol);
+        }
+    }
+    if let Some(iface) = cdrom_device_interface_path(drive_id) {
+        if let Ok(drive) = open_handle(&iface, DEVICE_ACCESS) {
+            if lock_cdrom_exclusive(drive.h) {
+                return Ok(BurnHandle { drive, exclusive_locked: true });
+            }
+        }
+    }
+    if let Some(letter) = drive_letter(drive_id) {
+        if let Ok(vol) = open_handle(&format!(r"\\.\{letter}"), DEVICE_ACCESS) {
+            lock_and_dismount_volume(&vol);
+            let exclusive_locked = lock_cdrom_exclusive(vol.h);
+            return Ok(BurnHandle { drive: vol, exclusive_locked });
+        }
+    }
+    let drive = open_rw(drive_id)?;
+    let exclusive_locked = lock_cdrom_exclusive(drive.h);
+    Ok(BurnHandle { drive, exclusive_locked })
 }
 
 fn pick_dao_speed(d: &mut WinDrive, speed: u8, nominal_end_lba: u32) -> (u8, u32, u32, u32) {
@@ -808,17 +1014,91 @@ fn verify_written_spots(
     Ok(())
 }
 
-/// Query the USB/SATA host adapter transfer limit (`StorageAdapterProperty`) and pick an
-/// ECC-aligned write chunk size in `[16, 32]` sectors so USB bridges never reject or stall on
-/// oversized 64 KB SPTD transfers.
-fn query_max_transfer_sectors(d: &WinDrive) -> u32 {
-    #[repr(C)]
-    struct StoragePropertyQuery {
-        property_id: u32,
-        query_type: u32,
-        additional: [u8; 4],
+/// 4096-byte page-aligned DMA buffer so SPTD writes never straddle USBSTOR's physical page ceiling.
+struct AlignedBuffer {
+    ptr: *mut u8,
+    len: usize,
+    layout: Layout,
+}
+
+unsafe impl Send for AlignedBuffer {}
+
+impl AlignedBuffer {
+    fn new_zeroed(len: usize) -> Self {
+        let alloc_len = len.max(4096);
+        let layout = Layout::from_size_align(alloc_len, 4096).expect("valid aligned buffer layout");
+        let ptr = unsafe { alloc_zeroed(layout) };
+        if ptr.is_null() {
+            handle_alloc_error(layout);
+        }
+        Self { ptr, len, layout }
     }
 
+    #[cfg(test)]
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for AlignedBuffer {
+    fn drop(&mut self) {
+        unsafe { dealloc(self.ptr, self.layout) };
+    }
+}
+
+fn select_transfer_sectors(max_len: u32, max_pages: u32, is_usb: bool) -> u32 {
+    let page_bytes = if max_pages > 1 { max_pages.saturating_sub(1).saturating_mul(4096) } else { u32::MAX };
+    let limit_bytes = match (max_len > 0, page_bytes < u32::MAX) {
+        (true, true) => max_len.min(page_bytes),
+        (true, false) => max_len,
+        (false, true) => page_bytes,
+        (false, false) => 65_536,
+    };
+    let sectors = limit_bytes / 2048;
+    let ecc_aligned = (sectors / 16) * 16;
+    let cap = if is_usb { 16 } else { 32 };
+    ecc_aligned.clamp(16, cap)
+}
+
+#[repr(C)]
+struct StoragePropertyQuery {
+    property_id: u32,
+    query_type: u32,
+    additional: [u8; 4],
+}
+
+fn query_is_usb_bus(d: &WinDrive) -> bool {
+    let query = StoragePropertyQuery {
+        property_id: 0, // StorageDeviceProperty
+        query_type: 0,  // PropertyStandardQuery
+        additional: [0; 4],
+    };
+    let mut out = [0u8; 64];
+    let mut got = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            d.h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &query as *const StoragePropertyQuery as *const c_void,
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            out.as_mut_ptr() as *mut c_void,
+            out.len() as u32,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    ok != 0 && got >= 29 && out[28] == STORAGE_BUS_TYPE_USB
+}
+
+/// Query the USB/SATA host adapter transfer limit (`StorageAdapterProperty`) and pick an
+/// ECC-aligned write chunk size (`16` sectors on USB bridges, `[16, 32]` otherwise) so USB
+/// bridges stay well below 64 KB / 17-page BOT transfer ceilings.
+fn query_max_transfer_sectors(d: &WinDrive) -> u32 {
+    let is_usb = query_is_usb_bus(d);
     let query = StoragePropertyQuery {
         property_id: 1, // StorageAdapterProperty
         query_type: 0,  // PropertyStandardQuery
@@ -841,18 +1121,9 @@ fn query_max_transfer_sectors(d: &WinDrive) -> u32 {
     if ok != 0 && got >= 16 {
         let max_len = u32::from_le_bytes([out[8], out[9], out[10], out[11]]);
         let max_pages = u32::from_le_bytes([out[12], out[13], out[14], out[15]]);
-        let page_bytes = if max_pages > 1 { max_pages.saturating_sub(1).saturating_mul(4096) } else { u32::MAX };
-        let limit_bytes = match (max_len > 0, page_bytes < u32::MAX) {
-            (true, true) => max_len.min(page_bytes),
-            (true, false) => max_len,
-            (false, true) => page_bytes,
-            (false, false) => 65_536,
-        };
-        let sectors = limit_bytes / 2048;
-        let ecc_aligned = (sectors / 16) * 16;
-        return ecc_aligned.clamp(16, 32);
+        return select_transfer_sectors(max_len, max_pages, is_usb);
     }
-    32
+    if is_usb { 16 } else { 32 }
 }
 
 /// Runs explicit Optimum Power Calibration (`SEND OPC INFORMATION`, `0x54`). Returns `Ok(true)` if
@@ -902,8 +1173,8 @@ fn burn_dvdr_dao(
     cancel: &AtomicBool,
     on_progress: &(dyn Fn(f64, &str) + Send + Sync),
 ) -> Result<(), DaoBurnError> {
-    const WRITE_TIMEOUT_S: u32 = 180;
-    const BUFFER_POOL_COUNT: usize = 64;
+    const WRITE_TIMEOUT_S: u32 = 300;
+    const BUFFER_POOL_COUNT: usize = 256;
 
     {
         let mut probe = open_rw(drive_id).map_err(DaoBurnError::Failed)?;
@@ -937,7 +1208,7 @@ fn burn_dvdr_dao(
         }
     }
 
-    let lock = DaoTrayLock(&mut d);
+    let lock = DaoTrayLock(&mut *d);
     let _ = lock.0.exec(&mmc::prevent_medium_removal(true), None);
     let _ = lock.0.exec(&mmc::sync_cache(false), None);
 
@@ -1003,10 +1274,10 @@ fn burn_dvdr_dao(
     let chunk_capacity = chunk_sectors as usize * 2048;
 
     on_progress(0.0, "写入数据");
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, usize, Vec<u8>), String>>(BUFFER_POOL_COUNT);
-    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(BUFFER_POOL_COUNT);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, usize, AlignedBuffer), String>>(BUFFER_POOL_COUNT);
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<AlignedBuffer>(BUFFER_POOL_COUNT);
     for _ in 0..BUFFER_POOL_COUNT {
-        let _ = recycle_tx.send(vec![0u8; chunk_capacity]);
+        let _ = recycle_tx.send(AlignedBuffer::new_zeroed(chunk_capacity));
     }
 
     let reader_stop = Arc::new(AtomicBool::new(false));
@@ -1022,12 +1293,10 @@ fn burn_dvdr_dao(
                     Ok(buf) => buf,
                     Err(_) => return,
                 };
-                if chunk.len() < bytes {
-                    chunk.resize(bytes, 0);
-                }
+                let slice = chunk.as_mut_slice();
                 let mut filled = 0usize;
                 while filled < bytes {
-                    match reader.read(&mut chunk[filled..bytes]) {
+                    match reader.read(&mut slice[filled..bytes]) {
                         Ok(0) => break,
                         Ok(n) => filled += n,
                         Err(e) => {
@@ -1037,7 +1306,7 @@ fn burn_dvdr_dao(
                     }
                 }
                 if filled < bytes {
-                    chunk[filled..bytes].fill(0);
+                    slice[filled..bytes].fill(0);
                 }
                 if tx.send(Ok((blocks, bytes, chunk))).is_err() {
                     return;
@@ -1052,8 +1321,6 @@ fn burn_dvdr_dao(
         let mut last_report_lba = 0u32;
         let mut smoothed_mb_s = 0.0f64;
         let mut lba = 0u32;
-        let mut buf_cap_supported = true;
-        let mut pace_buffer = false;
 
         while lba < reserve_sectors {
             if cancel.load(Ordering::Relaxed) {
@@ -1066,60 +1333,35 @@ fn burn_dvdr_dao(
                 Err(_) => return Err(DaoBurnError::Failed("镜像读取线程意外结束".into())),
             };
 
-            if pace_buffer && buf_cap_supported {
-                let cap_deadline = Instant::now() + Duration::from_secs(10);
-                let mut cap_buf = [0u8; 12];
-                loop {
-                    if cancel.load(Ordering::Relaxed) {
-                        let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
-                        return Err(DaoBurnError::Failed("已取消".into()));
-                    }
-                    if Instant::now() >= cap_deadline {
-                        break;
-                    }
-                    match lock.0.exec_with_timeout(&mmc::read_buffer_capacity(), Some(&mut cap_buf[..]), 5) {
-                        Ok(()) => {
-                            if let Some((total, free)) = mmc::parse_buffer_capacity(&cap_buf) {
-                                if total == 0 || free >= bytes as u32 {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                        Err(f) if f.in_progress() => {}
-                        Err(_) => {
-                            buf_cap_supported = false;
-                            break;
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-            }
-
             let cdb = mmc::write10(lba, blocks as u16);
             let retry_deadline = Instant::now() + Duration::from_secs(WRITE_TIMEOUT_S as u64);
+            let mut last_busy_ui = Instant::now();
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
                     return Err(DaoBurnError::Failed("已取消".into()));
                 }
-                let t0 = Instant::now();
                 // Sent once, never repeated on UNIT ATTENTION: after a bus reset or a disc
                 // change the drive may have dropped the track it was writing.
-                match lock.0.exec_dir_once(&cdb, SCSI_IOCTL_DATA_OUT, Some(&mut chunk[..bytes]), WRITE_TIMEOUT_S) {
-                    Ok(()) => {
-                        pace_buffer = t0.elapsed() >= Duration::from_millis(30);
-                        break;
-                    }
-                    Err(f) if f.in_progress() => {
-                        pace_buffer = true;
+                match lock.0.exec_dir_once(&cdb, SCSI_IOCTL_DATA_OUT, Some(&mut chunk.as_mut_slice()[..bytes]), WRITE_TIMEOUT_S) {
+                    Ok(()) => break,
+                    Err(f) if f.write_busy() => {
                         if Instant::now() >= retry_deadline {
-                            return Err(DaoBurnError::Failed(f.text(0x2A)));
+                            return Err(DaoBurnError::Failed(format_write_failure(&f, lba)));
+                        }
+                        if last_busy_ui.elapsed() >= Duration::from_secs(1) {
+                            last_busy_ui = Instant::now();
+                            let pct = (lba as f64 * 99.0 / reserve_sectors as f64).clamp(0.0, 99.0);
+                            if smoothed_mb_s > 0.05 {
+                                let x = smoothed_mb_s / 1.385;
+                                on_progress(pct, &format!("写入数据 · 等待光驱缓存 ({x:.1}x)"));
+                            } else {
+                                on_progress(pct, "写入数据 · 等待光驱缓存");
+                            }
                         }
                         std::thread::sleep(Duration::from_millis(15));
                     }
-                    Err(f) => return Err(DaoBurnError::Failed(f.text(0x2A))),
+                    Err(f) => return Err(DaoBurnError::Failed(format_write_failure(&f, lba))),
                 }
             }
             let _ = recycle_tx.send(chunk);
@@ -1203,6 +1445,7 @@ pub fn burn(
     cancel: Arc<AtomicBool>,
     on_progress: impl Fn(f64, &str) + Send + Sync + 'static,
 ) -> Result<(), String> {
+    let _guard = BurnActivityGuard::enter();
     match burn_dvdr_dao(drive_id, iso, speed, verify, perform_opc, &cancel, &on_progress) {
         Ok(()) => return Ok(()),
         Err(DaoBurnError::Failed(e)) => {
@@ -1216,6 +1459,7 @@ pub fn burn(
 
 /// Quick-erases a written rewritable disc before it is burned again.
 pub fn erase(drive_id: &str) -> Result<(), String> {
+    let _guard = BurnActivityGuard::enter();
     let letter = drive_letter(drive_id).ok_or_else(|| format!("{drive_id} 没有盘符，无法交给刻录机"))?;
     super::imapi::erase(&letter)
 }
@@ -1252,5 +1496,43 @@ mod tests {
             assert_eq!(d.total_sectors, 0, "空仓不该报容量");
             assert_eq!(d.media_type, "None");
         }
+    }
+
+    #[test]
+    fn usb_bus_clamps_transfer_to_single_ecc_block() {
+        assert_eq!(select_transfer_sectors(65_536, 17, true), 16);
+        assert_eq!(select_transfer_sectors(65_536, 17, false), 32);
+        assert_eq!(select_transfer_sectors(32_768, 9, false), 16);
+        assert_eq!(select_transfer_sectors(0, 0, true), 16);
+        assert_eq!(select_transfer_sectors(0, 0, false), 32);
+    }
+
+    #[test]
+    fn aligned_buffer_is_4k_page_aligned_and_zeroed() {
+        let buf = AlignedBuffer::new_zeroed(32 * 1024);
+        assert_eq!((buf.as_slice().as_ptr() as usize) % 4096, 0);
+        assert_eq!(buf.as_slice().len(), 32 * 1024);
+        assert!(buf.as_slice().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn failure_write_busy_covers_scsi_busy_and_not_ready_variants() {
+        assert!(Failure { scsi_status: SCSI_STATUS_BUSY, ..Default::default() }.write_busy());
+        assert!(Failure { sense_key: 0x02, asc: 0x04, ascq: 0x00, ..Default::default() }.write_busy());
+        assert!(Failure { sense_key: 0x02, asc: 0x04, ascq: 0x07, ..Default::default() }.write_busy());
+        assert!(Failure { sense_key: 0x02, asc: 0x04, ascq: 0x08, ..Default::default() }.write_busy());
+        assert!(!Failure { sense_key: 0x05, asc: 0x20, ascq: 0x00, ..Default::default() }.write_busy());
+        assert!(!Failure { win32: Some(ERROR_SEM_TIMEOUT), ..Default::default() }.write_busy());
+    }
+
+    #[test]
+    fn format_write_failure_includes_lba_and_usb_hint_for_sem_timeout() {
+        let usb_msg = format_write_failure(&Failure { win32: Some(ERROR_SEM_TIMEOUT), ..Default::default() }, 66_784);
+        assert!(usb_msg.contains("LBA 66784"), "got: {usb_msg}");
+        assert!(usb_msg.contains("USB"), "got: {usb_msg}");
+
+        let scsi_msg = format_write_failure(&Failure { scsi_status: 0x02, sense_key: 0x03, asc: 0x0C, ascq: 0x00, ..Default::default() }, 128);
+        assert!(scsi_msg.contains("LBA 128"), "got: {scsi_msg}");
+        assert!(!scsi_msg.contains("USB"), "got: {scsi_msg}");
     }
 }

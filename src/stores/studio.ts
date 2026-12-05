@@ -6,7 +6,7 @@ import { isCd } from '../etaModel'
 import { notifyError } from '../notices'
 import { useComposition } from './composition'
 import type { DiscSizeCm } from '../holo/constants'
-import type { SequenceMultiplex } from '../holo/scene'
+import type { DeadZoneFill, PictureColourSolver, SequenceMultiplex } from '../holo/scene'
 import type { ArtworkAnalysis, DiscGeometryPreset, OpticalDriveInfo, PresetLook } from '../types'
 import type { BurnPlan } from './process'
 
@@ -32,6 +32,8 @@ export type BlenderImportPayload =
       name?: string
       colour?: boolean
       exposure?: number
+      colourSolver?: PictureColourSolver
+      deadZoneFill?: DeadZoneFill
       analysis?: ArtworkAnalysis
       sourceKey?: string
       liveUpdate?: boolean
@@ -48,6 +50,8 @@ export type BlenderImportPayload =
       multiplex?: SequenceMultiplex
       stripWidthMm?: number
       suppression?: number
+      spin?: boolean
+      deadZoneFill?: DeadZoneFill
       analysis?: ArtworkAnalysis
       sourceKey?: string
       liveUpdate?: boolean

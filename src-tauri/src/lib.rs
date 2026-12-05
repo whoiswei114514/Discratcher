@@ -114,7 +114,10 @@ fn add_calibration_record(app: AppHandle, record: serde_json::Value) -> Result<(
 /// Probing a drive costs tens of milliseconds, and the page asks every three
 /// seconds, so it runs on a blocking thread rather than the UI one.
 #[tauri::command]
-async fn list_optical_drives(fresh: Option<bool>) -> Result<Vec<OpticalDriveInfo>, String> {
+async fn list_optical_drives(state: State<'_, Studio>, fresh: Option<bool>) -> Result<Vec<OpticalDriveInfo>, String> {
+    if state.is_holding() {
+        return Err("busy".into());
+    }
     blocking(move || {
         // A disc the drive struggles to read answers drutil in seconds, so a poll reads the
         // one already known; only a user's refresh or the end of a job asks the drive again.
