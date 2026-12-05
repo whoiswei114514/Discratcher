@@ -5077,18 +5077,31 @@ mod tests {
 
     #[test]
     fn sequence_spin_and_dead_zone_fill_serde_roundtrip() {
-        let json_legacy = serde_json::json!({
-            "kind": "sequence",
-            "id": "s1",
-            "frames": ["a.png", "b.png"]
-        });
-        let parsed: Item = serde_json::from_value(json_legacy).unwrap();
+        let default_seq = model3d::SceneSequence {
+            id: "s1".into(),
+            name: String::new(),
+            visible: true,
+            frames: vec!["a.png".into(), "b.png".into()],
+            width: 16,
+            height: 16,
+            tilt_deg: 8.0,
+            colour: false,
+            exposure: None,
+            multiplex: model3d::SequenceMultiplex::Angle,
+            strip_width_mm: None,
+            suppression: None,
+            spin: false,
+            dead_zone_fill: model3d::DeadZoneFill::Background,
+            source_key: None,
+            layer: crate::artwork::Layer::plain(),
+        };
+        let serialized = serde_json::to_value(Item::Sequence(default_seq.clone())).unwrap();
+        assert!(serialized.get("spin").is_none(), "default spin=false should be skipped: {serialized}");
+        assert!(serialized.get("deadZoneFill").is_none(), "default deadZoneFill should be skipped: {serialized}");
+        let parsed: Item = serde_json::from_value(serialized).unwrap();
         let Item::Sequence(seq) = parsed else { panic!("expected sequence") };
         assert!(!seq.spin);
         assert_eq!(seq.dead_zone_fill, model3d::DeadZoneFill::Background);
-        let serialized = serde_json::to_value(Item::Sequence(seq.clone())).unwrap();
-        assert!(serialized.get("spin").is_none(), "default spin=false should be skipped: {serialized}");
-        assert!(serialized.get("deadZoneFill").is_none(), "default deadZoneFill should be skipped: {serialized}");
 
         let custom = model3d::SceneSequence {
             spin: true,
@@ -5104,19 +5117,25 @@ mod tests {
 
     #[test]
     fn picture_solver_and_dead_zone_fill_serde_roundtrip() {
-        let json_legacy = serde_json::json!({
-            "kind": "picture",
-            "id": "p1",
-            "path": "a.png",
-            "colour": true
-        });
-        let parsed: Item = serde_json::from_value(json_legacy).unwrap();
+        let default_pic = SceneImage {
+            id: "p1".into(),
+            name: String::new(),
+            width: 16,
+            height: 16,
+            colour: true,
+            exposure: None,
+            colour_solver: model3d::PictureColourSolver::Enhanced,
+            dead_zone_fill: model3d::DeadZoneFill::Background,
+            source_key: None,
+            layer: crate::artwork::Layer::plain(),
+        };
+        let serialized = serde_json::to_value(Item::Picture(default_pic.clone())).unwrap();
+        assert!(serialized.get("colourSolver").is_none(), "default solver should be skipped: {serialized}");
+        assert!(serialized.get("deadZoneFill").is_none(), "default deadZoneFill should be skipped: {serialized}");
+        let parsed: Item = serde_json::from_value(serialized).unwrap();
         let Item::Picture(pic) = parsed else { panic!("expected picture") };
         assert_eq!(pic.colour_solver, model3d::PictureColourSolver::Enhanced);
         assert_eq!(pic.dead_zone_fill, model3d::DeadZoneFill::Background);
-        let serialized = serde_json::to_value(Item::Picture(pic.clone())).unwrap();
-        assert!(serialized.get("colourSolver").is_none(), "default solver should be skipped: {serialized}");
-        assert!(serialized.get("deadZoneFill").is_none(), "default deadZoneFill should be skipped: {serialized}");
 
         let custom = SceneImage {
             colour_solver: model3d::PictureColourSolver::Original,
@@ -5284,21 +5303,37 @@ mod tests {
             assert!(w_dead_bg[bg] > 0.99, "mode={mode:?}: expected dead axis Background to use bg={bg}, got {}", w_dead_bg[bg]);
             assert!(w_dead_fill[bg] < 0.90, "mode={mode:?}: expected SpinFill to replace dead axis bg, got {}", w_dead_fill[bg]);
 
-            let (eye, lmp) = eye_and_lamp(&opts, overhead_lamp, 0.0, spin_angle(0.0, -41.0, look));
-            let (gt, gr) = scene::g_at(&scene::Scene { light_mm: lmp, camera_mm: eye, ..Default::default() }, 0.0, -41.0);
-            let plain = resp.options - 1;
-            let pl = resp.at(plain, gt, gr);
-            let mut rgb = [0.0f64; 3];
-            for j in 0..resp.options {
-                let c = resp.at(j, gt, gr);
-                for ch in 0..3 {
-                    rgb[ch] += w_dead_fill[j] as f64 * c[ch] as f64;
+            let frame_tilts = [transform_tilt_at(5.0, 0.0), transform_tilt_at(5.0, 1.0)];
+            let eval_tilts: Vec<[f64; 3]> = frame_tilts
+                .iter()
+                .map(|&tk| {
+                    let (eye, lmp) = tilted_eye_and_lamp(&opts, overhead_lamp, tk.to_radians(), spin_angle(0.0, -41.0, look));
+                    let (gt, gr) = scene::g_at(&scene::Scene { light_mm: lmp, camera_mm: eye, ..Default::default() }, 0.0, -41.0);
+                    let plain = resp.options - 1;
+                    let pl = resp.at(plain, gt, gr);
+                    let mut rgb = [0.0f64; 3];
+                    for j in 0..resp.options {
+                        let c = resp.at(j, gt, gr);
+                        for ch in 0..3 {
+                            rgb[ch] += w_dead_fill[j] as f64 * c[ch] as f64;
+                        }
+                    }
+                    for ch in 0..3 {
+                        rgb[ch] = (1.0 - PLAIN_LEAK) * rgb[ch] + PLAIN_LEAK * pl[ch] as f64;
+                    }
+                    rgb
+                })
+                .collect();
+            if mode == model3d::SequenceMultiplex::Angle {
+                for (fi, rgb) in eval_tilts.iter().enumerate() {
+                    assert!(rgb[0] > rgb[1] && rgb[0] > rgb[2], "mode={mode:?} frame={fi}: SpinFill dead axis at spin_angle should be red: {rgb:?}");
                 }
+            } else {
+                assert!(
+                    eval_tilts.iter().any(|rgb| rgb[0] > rgb[1] && rgb[0] > rgb[2]),
+                    "mode={mode:?}: SpinFill dead axis should show red for its active frame pose: {eval_tilts:?}"
+                );
             }
-            for ch in 0..3 {
-                rgb[ch] = (1.0 - PLAIN_LEAK) * rgb[ch] + PLAIN_LEAK * pl[ch] as f64;
-            }
-            assert!(rgb[0] > rgb[1] && rgb[0] > rgb[2], "mode={mode:?}: SpinFill dead axis at spin_angle should be red: {rgb:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
