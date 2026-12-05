@@ -609,6 +609,7 @@ where
     }
 }
 
+#[allow(dead_code)]
 fn solve_patch(
     poses: &[(V3, V3)],
     wide_poses: &[(V3, V3, usize)],
@@ -740,6 +741,7 @@ fn solve_patch_with_bg(
     Patch { cells: lit, weights }
 }
 
+#[allow(dead_code)]
 fn solve_patch_rgb(
     poses: &[(V3, V3)],
     wide_poses: &[(V3, V3, usize)],
@@ -1026,6 +1028,7 @@ pub(crate) fn colour_poses(opts: &Options, lamp_mm: V3, angle: f64) -> [((V3, V3
 /// and omitted: direct Oklab least-squares (`COLOUR_OKLAB_CHROMA_WEIGHT = 1.0`) outperformed both
 /// `Clamp` and `LinearCompress` on every bench metric and holds edge-of-reach hues from washing
 /// out directly.
+#[allow(dead_code)]
 pub(crate) fn solve_colour_cell(
     x: f64,
     y: f64,
@@ -5071,6 +5074,323 @@ mod tests {
         }
         sheet.save(format!("{out}/frames-{frames}-{}.png", std::env::var("LAMP").unwrap_or_default())).unwrap();
     }
+
+    #[test]
+    fn sequence_spin_and_dead_zone_fill_serde_roundtrip() {
+        let json_legacy = serde_json::json!({
+            "kind": "sequence",
+            "id": "s1",
+            "frames": ["a.png", "b.png"]
+        });
+        let parsed: Item = serde_json::from_value(json_legacy).unwrap();
+        let Item::Sequence(seq) = parsed else { panic!("expected sequence") };
+        assert!(!seq.spin);
+        assert_eq!(seq.dead_zone_fill, model3d::DeadZoneFill::Background);
+        let serialized = serde_json::to_value(Item::Sequence(seq.clone())).unwrap();
+        assert!(serialized.get("spin").is_none(), "default spin=false should be skipped: {serialized}");
+        assert!(serialized.get("deadZoneFill").is_none(), "default deadZoneFill should be skipped: {serialized}");
+
+        let custom = model3d::SceneSequence {
+            spin: true,
+            dead_zone_fill: model3d::DeadZoneFill::SpinFill,
+            ..seq
+        };
+        let encoded = serde_json::to_string(&Item::Sequence(custom.clone())).unwrap();
+        assert!(encoded.contains("\"spin\":true"), "{encoded}");
+        assert!(encoded.contains("\"deadZoneFill\":\"spinFill\""), "{encoded}");
+        let roundtrip: Item = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(roundtrip, Item::Sequence(custom));
+    }
+
+    #[test]
+    fn picture_solver_and_dead_zone_fill_serde_roundtrip() {
+        let json_legacy = serde_json::json!({
+            "kind": "picture",
+            "id": "p1",
+            "path": "a.png",
+            "colour": true
+        });
+        let parsed: Item = serde_json::from_value(json_legacy).unwrap();
+        let Item::Picture(pic) = parsed else { panic!("expected picture") };
+        assert_eq!(pic.colour_solver, model3d::PictureColourSolver::Enhanced);
+        assert_eq!(pic.dead_zone_fill, model3d::DeadZoneFill::Background);
+        let serialized = serde_json::to_value(Item::Picture(pic.clone())).unwrap();
+        assert!(serialized.get("colourSolver").is_none(), "default solver should be skipped: {serialized}");
+        assert!(serialized.get("deadZoneFill").is_none(), "default deadZoneFill should be skipped: {serialized}");
+
+        let custom = SceneImage {
+            colour_solver: model3d::PictureColourSolver::Original,
+            dead_zone_fill: model3d::DeadZoneFill::SpinFill,
+            ..pic
+        };
+        let encoded = serde_json::to_string(&Item::Picture(custom.clone())).unwrap();
+        assert!(encoded.contains("\"colourSolver\":\"original\""), "{encoded}");
+        assert!(encoded.contains("\"deadZoneFill\":\"spinFill\""), "{encoded}");
+        let roundtrip: Item = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(roundtrip, Item::Picture(custom));
+    }
+
+    #[test]
+    fn sequence_spin_solves_360_without_dead_zone_across_angle_hogel_radial_and_mono() {
+        let dir = std::env::temp_dir().join(format!("discratcher-seq-spin-360-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f0_path = dir.join("f0.png");
+        let f1_path = dir.join("f1.png");
+        image::RgbaImage::from_fn(24, 24, |_, _| image::Rgba([255, 50, 50, 255])).save(&f0_path).unwrap();
+        image::RgbaImage::from_fn(24, 24, |_, _| image::Rgba([255, 220, 40, 255])).save(&f1_path).unwrap();
+
+        let preset = reference_preset();
+        let across = 2.0 * preset.outer_radius_mm;
+        let shared = design::shared_codebook(0.1333);
+        let (cb, resp) = (&shared.0, &shared.1);
+        let bg = design::background_entry(cb).unwrap();
+        let opts = Options { grid: 96, ..Default::default() };
+        let overhead_lamp = [0.0, 150.0, 400.0];
+        let look = spin_look(overhead_lamp);
+
+        let cases = [
+            (false, true, model3d::SequenceMultiplex::Angle, true, "seq_spin_angle_colour"),
+            (false, true, model3d::SequenceMultiplex::Angle, false, "seq_spin_angle_mono"),
+            (false, true, model3d::SequenceMultiplex::HogelGrid, true, "seq_spin_hogel_colour"),
+            (false, true, model3d::SequenceMultiplex::RadialStrips, false, "seq_spin_radial_mono"),
+            (true, false, model3d::SequenceMultiplex::Angle, true, "pos_spin_angle_colour"),
+        ];
+
+        let eval_at_spin = |sol: &Solution, x: f64, y: f64| -> [f64; 3] {
+            let (eye, lmp) = eye_and_lamp(&opts, overhead_lamp, 0.0, spin_angle(x, y, look));
+            let w = sol.solved.cell(x / across + 0.5, y / across + 0.5).unwrap();
+            let (gt, gr) = scene::g_at(&scene::Scene { light_mm: lmp, camera_mm: eye, ..Default::default() }, x, y);
+            let plain = resp.options - 1;
+            let pl = resp.at(plain, gt, gr);
+            let mut rgb = [0.0f64; 3];
+            for j in 0..resp.options {
+                let c = resp.at(j, gt, gr);
+                for ch in 0..3 {
+                    rgb[ch] += w[j] as f64 * c[ch] as f64;
+                }
+            }
+            std::array::from_fn(|ch| (1.0 - PLAIN_LEAK) * rgb[ch] + PLAIN_LEAK * pl[ch] as f64)
+        };
+
+        for (pos_spin, seq_spin, mode, colour, tag) in cases {
+            let seq = model3d::SceneSequence {
+                id: tag.into(),
+                name: tag.into(),
+                visible: true,
+                frames: vec![
+                    f0_path.to_string_lossy().into_owned(),
+                    f1_path.to_string_lossy().into_owned(),
+                ],
+                width: 24,
+                height: 24,
+                tilt_deg: 5.5,
+                colour,
+                exposure: Some(1.0),
+                multiplex: mode,
+                strip_width_mm: Some(2.0),
+                suppression: Some(0.25),
+                spin: seq_spin,
+                dead_zone_fill: model3d::DeadZoneFill::Background,
+                source_key: None,
+                layer: crate::artwork::Layer {
+                    path: f0_path.to_string_lossy().into_owned(),
+                    x: 0.0,
+                    y: 0.0,
+                    size: 1.0,
+                    ..crate::artwork::Layer::plain()
+                },
+            };
+            let position = Position { spin: pos_spin, ..pos("0", 0.0, 90.0) };
+            let sc = Scene {
+                lamp_mm: Some(overhead_lamp),
+                ..Scene::of(vec![position.holding(vec![Item::Sequence(seq)])])
+            };
+            let sol = solve(&sc, &opts, cb, resp, &preset).unwrap();
+            for (px, py) in [(41.0, 0.0), (-41.0, 0.0), (0.0, -41.0), (0.0, 41.0)] {
+                let w = sol.solved.cell(px / across + 0.5, py / across + 0.5).unwrap();
+                assert!(w[bg] < 0.90, "{tag}: ({px}, {py}) collapsed to bg={}: w[bg]={}", bg, w[bg]);
+                let rgb = eval_at_spin(&sol, px, py);
+                let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                assert!(luma > 0.03, "{tag}: ({px}, {py}) spin luma too dark: {luma:.4} ({rgb:?})");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sequence_fixed_angle_spin_fill_replaces_dead_zone_without_altering_sweet_spot() {
+        let dir = std::env::temp_dir().join(format!("discratcher-seq-spinfill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let red_path = dir.join("red.png");
+        image::RgbaImage::from_fn(24, 24, |_, _| image::Rgba([255, 40, 40, 255])).save(&red_path).unwrap();
+        let red_str = red_path.to_string_lossy().into_owned();
+
+        let preset = reference_preset();
+        let across = 2.0 * preset.outer_radius_mm;
+        let shared = design::shared_codebook(0.1333);
+        let (cb, resp) = (&shared.0, &shared.1);
+        let bg = design::background_entry(cb).unwrap();
+        let opts = Options { grid: 96, ..Default::default() };
+        let overhead_lamp = [0.0, 150.0, 400.0];
+        let look = spin_look(overhead_lamp);
+
+        for mode in [model3d::SequenceMultiplex::Angle, model3d::SequenceMultiplex::HogelGrid] {
+            let make_seq = |fill: model3d::DeadZoneFill| model3d::SceneSequence {
+                id: format!("seq-{mode:?}"),
+                name: "SpinFillSeq".into(),
+                visible: true,
+                frames: vec![red_str.clone(), red_str.clone()],
+                width: 24,
+                height: 24,
+                tilt_deg: 5.0,
+                colour: true,
+                exposure: Some(1.0),
+                multiplex: mode,
+                strip_width_mm: Some(2.0),
+                suppression: Some(0.25),
+                spin: false,
+                dead_zone_fill: fill,
+                source_key: None,
+                layer: crate::artwork::Layer {
+                    path: red_str.clone(),
+                    x: 0.0,
+                    y: 0.0,
+                    size: 1.0,
+                    ..crate::artwork::Layer::plain()
+                },
+            };
+            let sc_bg = Scene {
+                lamp_mm: Some(overhead_lamp),
+                ..Scene::of(vec![pos("0", 0.0, 90.0).holding(vec![Item::Sequence(make_seq(model3d::DeadZoneFill::Background))])])
+            };
+            let sc_fill = Scene {
+                lamp_mm: Some(overhead_lamp),
+                ..Scene::of(vec![pos("0", 0.0, 90.0).holding(vec![Item::Sequence(make_seq(model3d::DeadZoneFill::SpinFill))])])
+            };
+            let sol_bg = solve(&sc_bg, &opts, cb, resp, &preset).unwrap();
+            let sol_fill = solve(&sc_fill, &opts, cb, resp, &preset).unwrap();
+
+            // Sweet spot (41, 0) under overhead lamp must remain identical.
+            let w_sweet_bg = sol_bg.solved.cell(41.0 / across + 0.5, 0.5).unwrap();
+            let w_sweet_fill = sol_fill.solved.cell(41.0 / across + 0.5, 0.5).unwrap();
+            let max_diff = w_sweet_bg.iter().zip(w_sweet_fill.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-6, "mode={mode:?}: sweet spot altered by spinFill: max_diff={max_diff}");
+
+            // Dead axis (0, -41) under overhead lamp: Background collapses to bg, SpinFill solves active red at spin_angle.
+            let w_dead_bg = sol_bg.solved.cell(0.5, -41.0 / across + 0.5).unwrap();
+            let w_dead_fill = sol_fill.solved.cell(0.5, -41.0 / across + 0.5).unwrap();
+            assert!(w_dead_bg[bg] > 0.99, "mode={mode:?}: expected dead axis Background to use bg={bg}, got {}", w_dead_bg[bg]);
+            assert!(w_dead_fill[bg] < 0.90, "mode={mode:?}: expected SpinFill to replace dead axis bg, got {}", w_dead_fill[bg]);
+
+            let (eye, lmp) = eye_and_lamp(&opts, overhead_lamp, 0.0, spin_angle(0.0, -41.0, look));
+            let (gt, gr) = scene::g_at(&scene::Scene { light_mm: lmp, camera_mm: eye, ..Default::default() }, 0.0, -41.0);
+            let plain = resp.options - 1;
+            let pl = resp.at(plain, gt, gr);
+            let mut rgb = [0.0f64; 3];
+            for j in 0..resp.options {
+                let c = resp.at(j, gt, gr);
+                for ch in 0..3 {
+                    rgb[ch] += w_dead_fill[j] as f64 * c[ch] as f64;
+                }
+            }
+            for ch in 0..3 {
+                rgb[ch] = (1.0 - PLAIN_LEAK) * rgb[ch] + PLAIN_LEAK * pl[ch] as f64;
+            }
+            assert!(rgb[0] > rgb[1] && rgb[0] > rgb[2], "mode={mode:?}: SpinFill dead axis at spin_angle should be red: {rgb:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colour_picture_original_vs_enhanced_and_spin_fill_behave_distinctly() {
+        let dir = std::env::temp_dir().join(format!("discratcher-pic-solvers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let red_path = dir.join("red.png");
+        image::RgbImage::from_pixel(24, 24, image::Rgb([255, 30, 30])).save(&red_path).unwrap();
+        let red_str = red_path.to_string_lossy().into_owned();
+
+        let preset = reference_preset();
+        let across = 2.0 * preset.outer_radius_mm;
+        let shared = design::shared_codebook(0.1333);
+        let (cb, resp) = (&shared.0, &shared.1);
+        let bg = design::background_entry(cb).unwrap();
+        let opts = Options { grid: 96, ..Default::default() };
+        let overhead_lamp = [0.0, 150.0, 400.0];
+        let look = spin_look(overhead_lamp);
+
+        let make_pic = |colour_solver: model3d::PictureColourSolver, dead_zone_fill: model3d::DeadZoneFill| SceneImage {
+            id: "pic".into(),
+            name: "Red".into(),
+            width: 24,
+            height: 24,
+            colour: true,
+            exposure: Some(1.0),
+            colour_solver,
+            dead_zone_fill,
+            source_key: None,
+            layer: crate::artwork::Layer {
+                path: red_str.clone(),
+                x: 0.0,
+                y: 0.0,
+                size: 1.0,
+                ..crate::artwork::Layer::plain()
+            },
+        };
+        let run = |solver, fill| {
+            let sc = Scene {
+                lamp_mm: Some(overhead_lamp),
+                ..Scene::of(vec![pos("0", 0.0, 90.0).holding(vec![Item::Picture(make_pic(solver, fill))])])
+            };
+            solve(&sc, &opts, cb, resp, &preset).unwrap()
+        };
+
+        let sol_orig = run(model3d::PictureColourSolver::Original, model3d::DeadZoneFill::Background);
+        let sol_enh_bg = run(model3d::PictureColourSolver::Enhanced, model3d::DeadZoneFill::Background);
+        let sol_enh_spin = run(model3d::PictureColourSolver::Enhanced, model3d::DeadZoneFill::SpinFill);
+
+        let lfc_indices: Vec<usize> = cb.entries.iter().enumerate().filter(|(_, e)| e.f0 < 0.29).map(|(j, _)| j).collect();
+        assert!(!lfc_indices.is_empty(), "codebook should contain LFC entries");
+        for (px, py) in [(41.0, 0.0), (0.0, -41.0)] {
+            let w_orig = sol_orig.solved.cell(px / across + 0.5, py / across + 0.5).unwrap();
+            let sum: f32 = w_orig.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-3, "Original weights at ({px}, {py}) must lie on simplex: sum={sum}");
+            for &lj in &lfc_indices {
+                assert_eq!(w_orig[lj], 0.0, "Original solver must never allocate LFC entry {lj} at ({px}, {py})");
+            }
+        }
+
+        // Enhanced + Background vs Enhanced + SpinFill: sweet spot matches, dead axis differs.
+        let w_sweet_bg = sol_enh_bg.solved.cell(41.0 / across + 0.5, 0.5).unwrap();
+        let w_sweet_spin = sol_enh_spin.solved.cell(41.0 / across + 0.5, 0.5).unwrap();
+        let sweet_diff = w_sweet_bg.iter().zip(w_sweet_spin.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(sweet_diff < 1e-6, "Picture SpinFill altered sweet spot: max_diff={sweet_diff}");
+
+        let w_dead_bg = sol_enh_bg.solved.cell(0.5, -41.0 / across + 0.5).unwrap();
+        let w_dead_spin = sol_enh_spin.solved.cell(0.5, -41.0 / across + 0.5).unwrap();
+        assert!(w_dead_bg[bg] > 0.99, "Enhanced + Background dead axis should use bg={bg}, got {}", w_dead_bg[bg]);
+        assert!(w_dead_spin[bg] < 0.90, "Enhanced + SpinFill dead axis should fill with artwork, got bg weight {}", w_dead_spin[bg]);
+
+        let (eye, lmp) = eye_and_lamp(&opts, overhead_lamp, 0.0, spin_angle(0.0, -41.0, look));
+        let (gt, gr) = scene::g_at(&scene::Scene { light_mm: lmp, camera_mm: eye, ..Default::default() }, 0.0, -41.0);
+        let plain = resp.options - 1;
+        let pl = resp.at(plain, gt, gr);
+        let mut rgb = [0.0f64; 3];
+        for j in 0..resp.options {
+            let c = resp.at(j, gt, gr);
+            for ch in 0..3 {
+                rgb[ch] += w_dead_spin[j] as f64 * c[ch] as f64;
+            }
+        }
+        for ch in 0..3 {
+            rgb[ch] = (1.0 - PLAIN_LEAK) * rgb[ch] + PLAIN_LEAK * pl[ch] as f64;
+        }
+        assert!(rgb[0] > rgb[1] && rgb[0] > rgb[2], "Picture SpinFill dead axis at spin_angle should be red: {rgb:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -6187,323 +6507,6 @@ mod frames_study {
                 }
             }
         }
-    }
-
-    #[test]
-    fn sequence_spin_and_dead_zone_fill_serde_roundtrip() {
-        let json_legacy = serde_json::json!({
-            "kind": "sequence",
-            "id": "s1",
-            "frames": ["a.png", "b.png"]
-        });
-        let parsed: Item = serde_json::from_value(json_legacy).unwrap();
-        let Item::Sequence(seq) = parsed else { panic!("expected sequence") };
-        assert!(!seq.spin);
-        assert_eq!(seq.dead_zone_fill, model3d::DeadZoneFill::Background);
-        let serialized = serde_json::to_value(Item::Sequence(seq.clone())).unwrap();
-        assert!(serialized.get("spin").is_none(), "default spin=false should be skipped: {serialized}");
-        assert!(serialized.get("deadZoneFill").is_none(), "default deadZoneFill should be skipped: {serialized}");
-
-        let custom = model3d::SceneSequence {
-            spin: true,
-            dead_zone_fill: model3d::DeadZoneFill::SpinFill,
-            ..seq
-        };
-        let encoded = serde_json::to_string(&Item::Sequence(custom.clone())).unwrap();
-        assert!(encoded.contains("\"spin\":true"), "{encoded}");
-        assert!(encoded.contains("\"deadZoneFill\":\"spinFill\""), "{encoded}");
-        let roundtrip: Item = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(roundtrip, Item::Sequence(custom));
-    }
-
-    #[test]
-    fn picture_solver_and_dead_zone_fill_serde_roundtrip() {
-        let json_legacy = serde_json::json!({
-            "kind": "picture",
-            "id": "p1",
-            "path": "a.png",
-            "colour": true
-        });
-        let parsed: Item = serde_json::from_value(json_legacy).unwrap();
-        let Item::Picture(pic) = parsed else { panic!("expected picture") };
-        assert_eq!(pic.colour_solver, model3d::PictureColourSolver::Enhanced);
-        assert_eq!(pic.dead_zone_fill, model3d::DeadZoneFill::Background);
-        let serialized = serde_json::to_value(Item::Picture(pic.clone())).unwrap();
-        assert!(serialized.get("colourSolver").is_none(), "default solver should be skipped: {serialized}");
-        assert!(serialized.get("deadZoneFill").is_none(), "default deadZoneFill should be skipped: {serialized}");
-
-        let custom = SceneImage {
-            colour_solver: model3d::PictureColourSolver::Original,
-            dead_zone_fill: model3d::DeadZoneFill::SpinFill,
-            ..pic
-        };
-        let encoded = serde_json::to_string(&Item::Picture(custom.clone())).unwrap();
-        assert!(encoded.contains("\"colourSolver\":\"original\""), "{encoded}");
-        assert!(encoded.contains("\"deadZoneFill\":\"spinFill\""), "{encoded}");
-        let roundtrip: Item = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(roundtrip, Item::Picture(custom));
-    }
-
-    #[test]
-    fn sequence_spin_solves_360_without_dead_zone_across_angle_hogel_radial_and_mono() {
-        let dir = std::env::temp_dir().join(format!("discratcher-seq-spin-360-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let f0_path = dir.join("f0.png");
-        let f1_path = dir.join("f1.png");
-        image::RgbaImage::from_fn(24, 24, |_, _| image::Rgba([255, 50, 50, 255])).save(&f0_path).unwrap();
-        image::RgbaImage::from_fn(24, 24, |_, _| image::Rgba([255, 220, 40, 255])).save(&f1_path).unwrap();
-
-        let preset = reference_preset();
-        let across = 2.0 * preset.outer_radius_mm;
-        let shared = design::shared_codebook(0.1333);
-        let (cb, resp) = (&shared.0, &shared.1);
-        let bg = design::background_entry(cb).unwrap();
-        let opts = Options { grid: 96, ..Default::default() };
-        let overhead_lamp = [0.0, 150.0, 400.0];
-        let look = spin_look(overhead_lamp);
-
-        let cases = [
-            (false, true, model3d::SequenceMultiplex::Angle, true, "seq_spin_angle_colour"),
-            (false, true, model3d::SequenceMultiplex::Angle, false, "seq_spin_angle_mono"),
-            (false, true, model3d::SequenceMultiplex::HogelGrid, true, "seq_spin_hogel_colour"),
-            (false, true, model3d::SequenceMultiplex::RadialStrips, false, "seq_spin_radial_mono"),
-            (true, false, model3d::SequenceMultiplex::Angle, true, "pos_spin_angle_colour"),
-        ];
-
-        let eval_at_spin = |sol: &Solution, x: f64, y: f64| -> [f64; 3] {
-            let (eye, lmp) = eye_and_lamp(&opts, overhead_lamp, 0.0, spin_angle(x, y, look));
-            let w = sol.solved.cell(x / across + 0.5, y / across + 0.5).unwrap();
-            let (gt, gr) = scene::g_at(&scene::Scene { light_mm: lmp, camera_mm: eye, ..Default::default() }, x, y);
-            let plain = resp.options - 1;
-            let pl = resp.at(plain, gt, gr);
-            let mut rgb = [0.0f64; 3];
-            for j in 0..resp.options {
-                let c = resp.at(j, gt, gr);
-                for ch in 0..3 {
-                    rgb[ch] += w[j] as f64 * c[ch] as f64;
-                }
-            }
-            std::array::from_fn(|ch| (1.0 - PLAIN_LEAK) * rgb[ch] + PLAIN_LEAK * pl[ch] as f64)
-        };
-
-        for (pos_spin, seq_spin, mode, colour, tag) in cases {
-            let seq = model3d::SceneSequence {
-                id: tag.into(),
-                name: tag.into(),
-                visible: true,
-                frames: vec![
-                    f0_path.to_string_lossy().into_owned(),
-                    f1_path.to_string_lossy().into_owned(),
-                ],
-                width: 24,
-                height: 24,
-                tilt_deg: 5.5,
-                colour,
-                exposure: Some(1.0),
-                multiplex: mode,
-                strip_width_mm: Some(2.0),
-                suppression: Some(0.25),
-                spin: seq_spin,
-                dead_zone_fill: model3d::DeadZoneFill::Background,
-                source_key: None,
-                layer: crate::artwork::Layer {
-                    path: f0_path.to_string_lossy().into_owned(),
-                    x: 0.0,
-                    y: 0.0,
-                    size: 1.0,
-                    ..crate::artwork::Layer::plain()
-                },
-            };
-            let position = Position { spin: pos_spin, ..pos("0", 0.0, 90.0) };
-            let sc = Scene {
-                lamp_mm: Some(overhead_lamp),
-                ..Scene::of(vec![position.holding(vec![Item::Sequence(seq)])])
-            };
-            let sol = solve(&sc, &opts, cb, resp, &preset).unwrap();
-            for (px, py) in [(41.0, 0.0), (-41.0, 0.0), (0.0, -41.0), (0.0, 41.0)] {
-                let w = sol.solved.cell(px / across + 0.5, py / across + 0.5).unwrap();
-                assert!(w[bg] < 0.90, "{tag}: ({px}, {py}) collapsed to bg={}: w[bg]={}", bg, w[bg]);
-                let rgb = eval_at_spin(&sol, px, py);
-                let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-                assert!(luma > 0.03, "{tag}: ({px}, {py}) spin luma too dark: {luma:.4} ({rgb:?})");
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sequence_fixed_angle_spin_fill_replaces_dead_zone_without_altering_sweet_spot() {
-        let dir = std::env::temp_dir().join(format!("discratcher-seq-spinfill-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let red_path = dir.join("red.png");
-        image::RgbaImage::from_fn(24, 24, |_, _| image::Rgba([255, 40, 40, 255])).save(&red_path).unwrap();
-        let red_str = red_path.to_string_lossy().into_owned();
-
-        let preset = reference_preset();
-        let across = 2.0 * preset.outer_radius_mm;
-        let shared = design::shared_codebook(0.1333);
-        let (cb, resp) = (&shared.0, &shared.1);
-        let bg = design::background_entry(cb).unwrap();
-        let opts = Options { grid: 96, ..Default::default() };
-        let overhead_lamp = [0.0, 150.0, 400.0];
-        let look = spin_look(overhead_lamp);
-
-        for mode in [model3d::SequenceMultiplex::Angle, model3d::SequenceMultiplex::HogelGrid] {
-            let make_seq = |fill: model3d::DeadZoneFill| model3d::SceneSequence {
-                id: format!("seq-{mode:?}"),
-                name: "SpinFillSeq".into(),
-                visible: true,
-                frames: vec![red_str.clone(), red_str.clone()],
-                width: 24,
-                height: 24,
-                tilt_deg: 5.0,
-                colour: true,
-                exposure: Some(1.0),
-                multiplex: mode,
-                strip_width_mm: Some(2.0),
-                suppression: Some(0.25),
-                spin: false,
-                dead_zone_fill: fill,
-                source_key: None,
-                layer: crate::artwork::Layer {
-                    path: red_str.clone(),
-                    x: 0.0,
-                    y: 0.0,
-                    size: 1.0,
-                    ..crate::artwork::Layer::plain()
-                },
-            };
-            let sc_bg = Scene {
-                lamp_mm: Some(overhead_lamp),
-                ..Scene::of(vec![pos("0", 0.0, 90.0).holding(vec![Item::Sequence(make_seq(model3d::DeadZoneFill::Background))])])
-            };
-            let sc_fill = Scene {
-                lamp_mm: Some(overhead_lamp),
-                ..Scene::of(vec![pos("0", 0.0, 90.0).holding(vec![Item::Sequence(make_seq(model3d::DeadZoneFill::SpinFill))])])
-            };
-            let sol_bg = solve(&sc_bg, &opts, cb, resp, &preset).unwrap();
-            let sol_fill = solve(&sc_fill, &opts, cb, resp, &preset).unwrap();
-
-            // Sweet spot (41, 0) under overhead lamp must remain identical.
-            let w_sweet_bg = sol_bg.solved.cell(41.0 / across + 0.5, 0.5).unwrap();
-            let w_sweet_fill = sol_fill.solved.cell(41.0 / across + 0.5, 0.5).unwrap();
-            let max_diff = w_sweet_bg.iter().zip(w_sweet_fill.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert!(max_diff < 1e-6, "mode={mode:?}: sweet spot altered by spinFill: max_diff={max_diff}");
-
-            // Dead axis (0, -41) under overhead lamp: Background collapses to bg, SpinFill solves active red at spin_angle.
-            let w_dead_bg = sol_bg.solved.cell(0.5, -41.0 / across + 0.5).unwrap();
-            let w_dead_fill = sol_fill.solved.cell(0.5, -41.0 / across + 0.5).unwrap();
-            assert!(w_dead_bg[bg] > 0.99, "mode={mode:?}: expected dead axis Background to use bg={bg}, got {}", w_dead_bg[bg]);
-            assert!(w_dead_fill[bg] < 0.90, "mode={mode:?}: expected SpinFill to replace dead axis bg, got {}", w_dead_fill[bg]);
-
-            let (eye, lmp) = eye_and_lamp(&opts, overhead_lamp, 0.0, spin_angle(0.0, -41.0, look));
-            let (gt, gr) = scene::g_at(&scene::Scene { light_mm: lmp, camera_mm: eye, ..Default::default() }, 0.0, -41.0);
-            let plain = resp.options - 1;
-            let pl = resp.at(plain, gt, gr);
-            let mut rgb = [0.0f64; 3];
-            for j in 0..resp.options {
-                let c = resp.at(j, gt, gr);
-                for ch in 0..3 {
-                    rgb[ch] += w_dead_fill[j] as f64 * c[ch] as f64;
-                }
-            }
-            for ch in 0..3 {
-                rgb[ch] = (1.0 - PLAIN_LEAK) * rgb[ch] + PLAIN_LEAK * pl[ch] as f64;
-            }
-            assert!(rgb[0] > rgb[1] && rgb[0] > rgb[2], "mode={mode:?}: SpinFill dead axis at spin_angle should be red: {rgb:?}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn colour_picture_original_vs_enhanced_and_spin_fill_behave_distinctly() {
-        let dir = std::env::temp_dir().join(format!("discratcher-pic-solvers-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let red_path = dir.join("red.png");
-        image::RgbImage::from_pixel(24, 24, image::Rgb([255, 30, 30])).save(&red_path).unwrap();
-        let red_str = red_path.to_string_lossy().into_owned();
-
-        let preset = reference_preset();
-        let across = 2.0 * preset.outer_radius_mm;
-        let shared = design::shared_codebook(0.1333);
-        let (cb, resp) = (&shared.0, &shared.1);
-        let bg = design::background_entry(cb).unwrap();
-        let opts = Options { grid: 96, ..Default::default() };
-        let overhead_lamp = [0.0, 150.0, 400.0];
-        let look = spin_look(overhead_lamp);
-
-        let make_pic = |colour_solver: model3d::PictureColourSolver, dead_zone_fill: model3d::DeadZoneFill| SceneImage {
-            id: "pic".into(),
-            name: "Red".into(),
-            width: 24,
-            height: 24,
-            colour: true,
-            exposure: Some(1.0),
-            colour_solver,
-            dead_zone_fill,
-            source_key: None,
-            layer: crate::artwork::Layer {
-                path: red_str.clone(),
-                x: 0.0,
-                y: 0.0,
-                size: 1.0,
-                ..crate::artwork::Layer::plain()
-            },
-        };
-        let run = |solver, fill| {
-            let sc = Scene {
-                lamp_mm: Some(overhead_lamp),
-                ..Scene::of(vec![pos("0", 0.0, 90.0).holding(vec![Item::Picture(make_pic(solver, fill))])])
-            };
-            solve(&sc, &opts, cb, resp, &preset).unwrap()
-        };
-
-        let sol_orig = run(model3d::PictureColourSolver::Original, model3d::DeadZoneFill::Background);
-        let sol_enh_bg = run(model3d::PictureColourSolver::Enhanced, model3d::DeadZoneFill::Background);
-        let sol_enh_spin = run(model3d::PictureColourSolver::Enhanced, model3d::DeadZoneFill::SpinFill);
-
-        let lfc_indices: Vec<usize> = cb.entries.iter().enumerate().filter(|(_, e)| e.f0 < 0.29).map(|(j, _)| j).collect();
-        assert!(!lfc_indices.is_empty(), "codebook should contain LFC entries");
-        for (px, py) in [(41.0, 0.0), (0.0, -41.0)] {
-            let w_orig = sol_orig.solved.cell(px / across + 0.5, py / across + 0.5).unwrap();
-            let sum: f32 = w_orig.iter().sum();
-            assert!((sum - 1.0).abs() < 1e-3, "Original weights at ({px}, {py}) must lie on simplex: sum={sum}");
-            for &lj in &lfc_indices {
-                assert_eq!(w_orig[lj], 0.0, "Original solver must never allocate LFC entry {lj} at ({px}, {py})");
-            }
-        }
-
-        // Enhanced + Background vs Enhanced + SpinFill: sweet spot matches, dead axis differs.
-        let w_sweet_bg = sol_enh_bg.solved.cell(41.0 / across + 0.5, 0.5).unwrap();
-        let w_sweet_spin = sol_enh_spin.solved.cell(41.0 / across + 0.5, 0.5).unwrap();
-        let sweet_diff = w_sweet_bg.iter().zip(w_sweet_spin.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        assert!(sweet_diff < 1e-6, "Picture SpinFill altered sweet spot: max_diff={sweet_diff}");
-
-        let w_dead_bg = sol_enh_bg.solved.cell(0.5, -41.0 / across + 0.5).unwrap();
-        let w_dead_spin = sol_enh_spin.solved.cell(0.5, -41.0 / across + 0.5).unwrap();
-        assert!(w_dead_bg[bg] > 0.99, "Enhanced + Background dead axis should use bg={bg}, got {}", w_dead_bg[bg]);
-        assert!(w_dead_spin[bg] < 0.90, "Enhanced + SpinFill dead axis should fill with artwork, got bg weight {}", w_dead_spin[bg]);
-
-        let (eye, lmp) = eye_and_lamp(&opts, overhead_lamp, 0.0, spin_angle(0.0, -41.0, look));
-        let (gt, gr) = scene::g_at(&scene::Scene { light_mm: lmp, camera_mm: eye, ..Default::default() }, 0.0, -41.0);
-        let plain = resp.options - 1;
-        let pl = resp.at(plain, gt, gr);
-        let mut rgb = [0.0f64; 3];
-        for j in 0..resp.options {
-            let c = resp.at(j, gt, gr);
-            for ch in 0..3 {
-                rgb[ch] += w_dead_spin[j] as f64 * c[ch] as f64;
-            }
-        }
-        for ch in 0..3 {
-            rgb[ch] = (1.0 - PLAIN_LEAK) * rgb[ch] + PLAIN_LEAK * pl[ch] as f64;
-        }
-        assert!(rgb[0] > rgb[1] && rgb[0] > rgb[2], "Picture SpinFill dead axis at spin_angle should be red: {rgb:?}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
