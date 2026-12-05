@@ -70,9 +70,14 @@ const COLOUR_GN_QP_TOL2: f64 = 1e-10;
 /// Default chroma weight for colour 3D models and colour sequences.
 pub const DEFAULT_COLOUR_CHROMA: f64 = 2.5;
 /// Default strip / hogel pitch in mm for H1-H2 spatial sequence multiplexing.
-pub const DEFAULT_SEQUENCE_STRIP_MM: f64 = 0.6;
+pub const DEFAULT_SEQUENCE_STRIP_MM: f64 = 0.25;
 /// Default off-angle dark suppression weight for spatial sequence multiplexing.
-pub const DEFAULT_SEQUENCE_SUPPRESSION: f64 = 0.45;
+pub const DEFAULT_SEQUENCE_SUPPRESSION: f64 = 0.25;
+/// Minimum |g_t| separation before an off-angle pose can be dark-suppressed in spatial multiplexing.
+const SPATIAL_MIN_GT_GAP_COLOUR: f64 = 0.16;
+const SPATIAL_MIN_GT_GAP_MONO: f64 = 0.12;
+/// Maximum spatial partitions before interleaving frames into sparse groups so fill factor stays >= 25%.
+const SPATIAL_MAX_GROUPS: usize = 4;
 /// Default target brightness scale for colour pictures.
 pub const DEFAULT_PICTURE_EXPOSURE: f64 = 1.0;
 /// The lamp, in the viewer's frame: right, up, towards the viewer.
@@ -782,25 +787,221 @@ pub(crate) fn solve_colour_cell(
     solve_colour_cell_poses(x, y, exposure, &pose_targets, resp)
 }
 
-fn solve_colour_cell_suppressed(
+fn solve_colour_cell_hybrid(
     x: f64,
     y: f64,
-    target_lin: [f64; 3],
     exposure: f64,
-    target_pose: (V3, V3),
-    off_poses: &[(V3, V3)],
-    suppression: f64,
+    lit_targets: &[((V3, V3), f64, [f64; 3])],
+    dark_poses: &[((V3, V3), f64)],
     resp: &Responses,
 ) -> Vec<f32> {
-    let mut pose_targets = Vec::with_capacity(1 + off_poses.len());
-    pose_targets.push((target_pose, 1.0, target_lin));
-    if !off_poses.is_empty() && suppression > 1e-6 {
-        let w_off = suppression / off_poses.len() as f64;
-        for &pose in off_poses {
-            pose_targets.push((pose, w_off, [0.0; 3]));
+    let k = resp.options;
+    let plain = k - 1;
+    let luma = |p: [f64; 3]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+    let inv_exp = 1.0 / exposure.max(1e-9);
+
+    let add_row = |g: &mut [f64], h: &mut [f64], row: &[f64], b: f64| {
+        for p in 0..k {
+            h[p] += row[p] * b;
+            let (a, g_row) = (row[p], &mut g[p * k + p..(p + 1) * k]);
+            for (g_cell, &r) in g_row.iter_mut().zip(&row[p..]) {
+                *g_cell += a * r;
+            }
+        }
+    };
+
+    // Precompute linear-luminance dark suppression quadratic G_dark once per cell.
+    // Avoiding cube-root Oklab near [0, 0, 0] prevents the Y^(-2/3) gradient explosion
+    // from crushing lit target poses toward black.
+    let mut g_dark = vec![0.0f64; k * k];
+    let mut h_dummy = vec![0.0f64; k];
+    let mut row = vec![0.0f64; k];
+    let mut dark_rows: Vec<(f64, Vec<f64>)> = Vec::with_capacity(dark_poses.len());
+    for &(pose, weight) in dark_poses {
+        if weight <= 1e-9 {
+            continue;
+        }
+        let sc = scene::Scene { light_mm: pose.1, camera_mm: pose.0, ..Default::default() };
+        let (gt, gr) = scene::g_at(&sc, x, y);
+        let pl = resp.at(plain, gt, gr);
+        let pl_f64 = [pl[0] as f64, pl[1] as f64, pl[2] as f64];
+        let mut lum_cols = Vec::with_capacity(k);
+        let sw = weight.sqrt();
+        for j in 0..k {
+            let c = resp.at(j, gt, gr);
+            let rgb = [
+                ((1.0 - PLAIN_LEAK) * c[0] as f64 + PLAIN_LEAK * pl_f64[0]) * inv_exp,
+                ((1.0 - PLAIN_LEAK) * c[1] as f64 + PLAIN_LEAK * pl_f64[1]) * inv_exp,
+                ((1.0 - PLAIN_LEAK) * c[2] as f64 + PLAIN_LEAK * pl_f64[2]) * inv_exp,
+            ];
+            let y_val = luma(rgb);
+            lum_cols.push(y_val);
+            row[j] = sw * y_val;
+        }
+        add_row(&mut g_dark, &mut h_dummy, &row, 0.0);
+        dark_rows.push((weight, lum_cols));
+    }
+    for p in 0..k {
+        for q in 0..p {
+            g_dark[p * k + q] = g_dark[q * k + p];
         }
     }
-    solve_colour_cell_poses(x, y, exposure, &pose_targets, resp)
+
+    if lit_targets.is_empty() {
+        for j in 0..k {
+            g_dark[j * k + j] += 1e-12;
+        }
+        let h_zero = vec![0.0f64; k];
+        return design::solve_simplex_qp(&g_dark, &h_zero, k).into_iter().map(|v| v as f32).collect();
+    }
+
+    let n_lit = lit_targets.len();
+    let w_sum: f64 = lit_targets.iter().map(|p| p.1).sum::<f64>().max(1e-12);
+    let alphas: Vec<f64> = lit_targets.iter().map(|p| p.1 / w_sum).collect();
+    let target_lins: Vec<[f64; 3]> = lit_targets.iter().map(|p| p.2).collect();
+    let target_labs: Vec<[f64; 3]> = target_lins.iter().map(|&t| linear_srgb_to_oklab(t)).collect();
+
+    let mut cols: Vec<[f64; 3]> = Vec::with_capacity(n_lit * k);
+    for &((eye, lamp), _, _) in lit_targets {
+        let (gt, gr) = scene::g_at(&scene::Scene { light_mm: lamp, camera_mm: eye, ..Default::default() }, x, y);
+        let pl = resp.at(plain, gt, gr);
+        for j in 0..k {
+            let c = resp.at(j, gt, gr);
+            cols.push([
+                ((1.0 - PLAIN_LEAK) * c[0] as f64 + PLAIN_LEAK * pl[0] as f64) * inv_exp,
+                ((1.0 - PLAIN_LEAK) * c[1] as f64 + PLAIN_LEAK * pl[1] as f64) * inv_exp,
+                ((1.0 - PLAIN_LEAK) * c[2] as f64 + PLAIN_LEAK * pl[2] as f64) * inv_exp,
+            ]);
+        }
+    }
+
+    let mut g = g_dark.clone();
+    let mut h = vec![0.0f64; k];
+    for (m, &am) in alphas.iter().enumerate() {
+        let sw = am.sqrt();
+        let p_cols = &cols[m * k..(m + 1) * k];
+        let t_lin = target_lins[m];
+        for ch in 0..3 {
+            for j in 0..k {
+                row[j] = sw * p_cols[j][ch];
+            }
+            add_row(&mut g, &mut h, &row, sw * t_lin[ch]);
+        }
+    }
+    for p in 0..k {
+        for q in 0..p {
+            g[p * k + q] = g[q * k + p];
+        }
+    }
+    let mut w = vec![0.0f64; k];
+    design::solve_simplex_qp_warm_into(&g, &h, k, None, COLOUR_WARM_QP_TOL2, &mut w);
+
+    let cw = COLOUR_OKLAB_CHROMA_WEIGHT;
+    let cw2 = cw * cw;
+    let eval_obj = |w: &[f64]| -> f64 {
+        let mut total = 0.0;
+        for (m, &am) in alphas.iter().enumerate() {
+            let p_cols = &cols[m * k..(m + 1) * k];
+            let mut c = [0.0f64; 3];
+            for (j, &wj) in w.iter().enumerate() {
+                if wj > 0.0 {
+                    c[0] += wj * p_cols[j][0];
+                    c[1] += wj * p_cols[j][1];
+                    c[2] += wj * p_cols[j][2];
+                }
+            }
+            let lab = linear_srgb_to_oklab(c);
+            let t_lab = target_labs[m];
+            let dl = lab[0] - t_lab[0];
+            let da = lab[1] - t_lab[1];
+            let db = lab[2] - t_lab[2];
+            total += am * (dl * dl + cw2 * (da * da + db * db));
+        }
+        for (wd, lum_cols) in &dark_rows {
+            let mut y_acc = 0.0;
+            for (j, &wj) in w.iter().enumerate() {
+                if wj > 0.0 {
+                    y_acc += wj * lum_cols[j];
+                }
+            }
+            total += wd * y_acc * y_acc;
+        }
+        total
+    };
+
+    let mut f_cur = eval_obj(&w);
+    let mut w_cand = vec![0.0f64; k];
+    let mut w_try = vec![0.0f64; k];
+
+    for _ in 0..COLOUR_GN_ITERS {
+        g.copy_from_slice(&g_dark);
+        h.fill(0.0);
+        for (m, &am) in alphas.iter().enumerate() {
+            let p_cols = &cols[m * k..(m + 1) * k];
+            let mut c = [0.0f64; 3];
+            for (j, &wj) in w.iter().enumerate() {
+                if wj > 0.0 {
+                    c[0] += wj * p_cols[j][0];
+                    c[1] += wj * p_cols[j][1];
+                    c[2] += wj * p_cols[j][2];
+                }
+            }
+            let lab = linear_srgb_to_oklab(c);
+            let t_lab = target_labs[m];
+            let jac = oklab_jacobian(c);
+            let sw_base = am.sqrt();
+            for ch in 0..3 {
+                let sw = if ch == 0 { sw_base } else { sw_base * cw };
+                let jc = jac[ch][0] * c[0] + jac[ch][1] * c[1] + jac[ch][2] * c[2];
+                let rhs_val = sw * (jc - lab[ch] + t_lab[ch]);
+                for j in 0..k {
+                    let col = p_cols[j];
+                    row[j] = sw * (jac[ch][0] * col[0] + jac[ch][1] * col[1] + jac[ch][2] * col[2]);
+                }
+                add_row(&mut g, &mut h, &row, rhs_val);
+            }
+        }
+        for p in 0..k {
+            for q in 0..p {
+                g[p * k + q] = g[q * k + p];
+            }
+        }
+        design::solve_simplex_qp_warm_into(&g, &h, k, Some(&w), COLOUR_GN_QP_TOL2, &mut w_cand);
+        let f_cand = eval_obj(&w_cand);
+        let mut accepted = false;
+        let mut diff2 = 0.0;
+        if f_cand < f_cur {
+            for j in 0..k {
+                let d = w_cand[j] - w[j];
+                diff2 += d * d;
+            }
+            w.copy_from_slice(&w_cand);
+            f_cur = f_cand;
+            accepted = true;
+        } else {
+            for &step in &[0.5f64, 0.25, 0.125] {
+                for j in 0..k {
+                    w_try[j] = (1.0 - step) * w[j] + step * w_cand[j];
+                }
+                let f_try = eval_obj(&w_try);
+                if f_try < f_cur {
+                    for j in 0..k {
+                        let d = w_try[j] - w[j];
+                        diff2 += d * d;
+                    }
+                    w.copy_from_slice(&w_try);
+                    f_cur = f_try;
+                    accepted = true;
+                    break;
+                }
+            }
+        }
+        if !accepted || diff2 < COLOUR_GN_TOL2 {
+            break;
+        }
+    }
+
+    w.into_iter().map(|v| v as f32).collect()
 }
 
 fn solve_colour_cell_poses(
@@ -972,15 +1173,13 @@ fn solve_colour_cell_poses(
     w.into_iter().map(|v| v as f32).collect()
 }
 
-fn solve_mono_cell_suppressed(
+fn solve_mono_cell_hybrid(
     x: f64,
     y: f64,
-    target_lin: f64,
     exposure: f64,
     chroma_weight: f64,
-    target_pose: (V3, V3),
-    off_poses: &[(V3, V3)],
-    suppression: f64,
+    targets: &[((V3, V3), f64, f64)],
+    dark_poses: &[((V3, V3), f64)],
     resp: &Responses,
 ) -> Vec<f32> {
     let k = resp.options;
@@ -1000,33 +1199,38 @@ fn solve_mono_cell_suppressed(
         }
     };
 
-    let (gt, gr) = scene::g_at(&scene::Scene { light_mm: target_pose.1, camera_mm: target_pose.0, ..Default::default() }, x, y);
-    let cols: Vec<[f32; 3]> = (0..k).map(|j| resp.at(j, gt, gr)).collect();
-    let t = target_lin * exposure;
-    for j in 0..k {
-        row[j] = (1.0 - PLAIN_LEAK) * luma(cols[j]);
-    }
-    add(&row, (t - PLAIN_LEAK * luma(cols[plain])).max(0.0));
-    if colour > 0.0 && t > 1e-6 {
-        let grey = luma(cols[plain]);
-        for ch in 0..3 {
-            for j in 0..k {
-                row[j] = colour * (1.0 - PLAIN_LEAK) * (cols[j][ch] as f64 - luma(cols[j]));
+    let w_sum: f64 = targets.iter().map(|t| t.1).sum::<f64>().max(1e-12);
+    for &(pose, weight, target_lin) in targets {
+        let sw = (weight / w_sum).sqrt();
+        let (gt, gr) = scene::g_at(&scene::Scene { light_mm: pose.1, camera_mm: pose.0, ..Default::default() }, x, y);
+        let cols: Vec<[f32; 3]> = (0..k).map(|j| resp.at(j, gt, gr)).collect();
+        let t = target_lin * exposure;
+        for j in 0..k {
+            row[j] = sw * (1.0 - PLAIN_LEAK) * luma(cols[j]);
+        }
+        add(&row, sw * (t - PLAIN_LEAK * luma(cols[plain])).max(0.0));
+        if colour > 0.0 && t > 1e-6 {
+            let grey = luma(cols[plain]);
+            for ch in 0..3 {
+                for j in 0..k {
+                    row[j] = sw * colour * (1.0 - PLAIN_LEAK) * (cols[j][ch] as f64 - luma(cols[j]));
+                }
+                add(&row, -sw * colour * PLAIN_LEAK * (cols[plain][ch] as f64 - grey));
             }
-            add(&row, -colour * PLAIN_LEAK * (cols[plain][ch] as f64 - grey));
         }
     }
 
-    if !off_poses.is_empty() && suppression > 1e-6 {
-        let sw = (suppression / off_poses.len() as f64).sqrt();
-        for &(eye, lamp) in off_poses {
-            let (ogt, ogr) = scene::g_at(&scene::Scene { light_mm: lamp, camera_mm: eye, ..Default::default() }, x, y);
-            let ocols: Vec<[f32; 3]> = (0..k).map(|j| resp.at(j, ogt, ogr)).collect();
-            for j in 0..k {
-                row[j] = sw * (1.0 - PLAIN_LEAK) * luma(ocols[j]);
-            }
-            add(&row, 0.0);
+    for &(pose, weight) in dark_poses {
+        if weight <= 1e-9 {
+            continue;
         }
+        let sw = weight.sqrt();
+        let (ogt, ogr) = scene::g_at(&scene::Scene { light_mm: pose.1, camera_mm: pose.0, ..Default::default() }, x, y);
+        let ocols: Vec<[f32; 3]> = (0..k).map(|j| resp.at(j, ogt, ogr)).collect();
+        for j in 0..k {
+            row[j] = sw * (1.0 - PLAIN_LEAK) * luma(ocols[j]);
+        }
+        add(&row, 0.0);
     }
 
     for p in 0..k {
@@ -1144,26 +1348,46 @@ fn solve_sequence_patch(
         }
         model3d::SequenceMultiplex::RadialStrips | model3d::SequenceMultiplex::HogelGrid => {
             let m = frames.len();
-            let pitch = seq.strip_width_mm.unwrap_or(DEFAULT_SEQUENCE_STRIP_MM).clamp(0.25, 4.0);
+            let cell_mm = across / n as f64;
+            let pitch = seq.strip_width_mm.unwrap_or(DEFAULT_SEQUENCE_STRIP_MM).clamp(0.20, 4.0);
+            let block_cells = (pitch / cell_mm).round().max(1.0) as usize;
             let suppression = seq.suppression.unwrap_or(DEFAULT_SEQUENCE_SUPPRESSION).clamp(0.0, 3.0);
-            let hogel_stride = ((m as f64).sqrt().round() as usize).max(1);
+            // Cap spatial partitions at 4 so fill factor per group stays >= 25% even on 8..24f sequences;
+            // extra frames within a group are sparsely interleaved with 4x wider angular spacing.
+            let groups = if m <= SPATIAL_MAX_GROUPS {
+                m
+            } else if m <= 6 {
+                3
+            } else {
+                SPATIAL_MAX_GROUPS
+            };
+            let zone_frames: Vec<Vec<usize>> = (0..groups)
+                .map(|g| (0..m).filter(|&i| i % groups == g).collect())
+                .collect();
+            let other_poses_per_group: Vec<Vec<(V3, V3)>> = {
+                let frame_poses: Vec<(V3, V3)> = (0..m)
+                    .map(|k| {
+                        let t_k = if m <= 1 { 0.5 } else { k as f64 / (m - 1) as f64 };
+                        transform_pose(seq_opts, lamp, tilt, t_k, phi_rad)
+                    })
+                    .collect();
+                (0..groups)
+                    .map(|g| {
+                        let mut others: Vec<usize> = (0..m).filter(|&i| i % groups != g).collect();
+                        if others.len() > 8 {
+                            let step = others.len() as f64 / 8.0;
+                            others = (0..8)
+                                .map(|j| others[((j as f64 * step).floor() as usize).min(others.len() - 1)])
+                                .collect();
+                        }
+                        others.into_iter().map(|i| frame_poses[i]).collect()
+                    })
+                    .collect()
+            };
             let frame_poses: Vec<(V3, V3)> = (0..m)
                 .map(|k| {
                     let t_k = if m <= 1 { 0.5 } else { k as f64 / (m - 1) as f64 };
                     transform_pose(seq_opts, lamp, tilt, t_k, phi_rad)
-                })
-                .collect();
-            let off_poses_per_frame: Vec<Vec<(V3, V3)>> = (0..m)
-                .map(|k| {
-                    let min_gap = if seq.colour && m >= 4 { 2 } else { 1 };
-                    let mut others: Vec<usize> = (0..m).filter(|&i| i.abs_diff(k) >= min_gap).collect();
-                    if others.len() > 8 {
-                        let step = others.len() as f64 / 8.0;
-                        others = (0..8)
-                            .map(|j| others[((j as f64 * step).floor() as usize).min(others.len() - 1)])
-                            .collect();
-                    }
-                    others.into_iter().map(|i| frame_poses[i]).collect()
                 })
                 .collect();
             let comps: Vec<crate::artwork::Composition> = frames
@@ -1175,9 +1399,9 @@ fn solve_sequence_patch(
                 cell: u32,
                 x: f64,
                 y: f64,
-                frame_idx: usize,
-                luma: f64,
-                rgb_lin: [f64; 3],
+                group_idx: usize,
+                nx: f64,
+                ny: f64,
             }
 
             let is_radial = seq.multiplex == model3d::SequenceMultiplex::RadialStrips;
@@ -1188,60 +1412,122 @@ fn solve_sequence_patch(
                 if !flat::on_ring(x, y, preset) {
                     continue;
                 }
-                let frame_idx = if is_radial {
+                let group_idx = if is_radial {
                     let r = x.hypot(y);
-                    (((r - preset.inner_radius_mm).max(0.0) / pitch).floor() as usize) % m
+                    (((r - preset.inner_radius_mm).max(0.0) / pitch.max(cell_mm)).floor() as usize) % groups
                 } else {
-                    let bx = ((x + preset.outer_radius_mm).max(0.0) / pitch).floor() as usize;
-                    let by = ((y + preset.outer_radius_mm).max(0.0) / pitch).floor() as usize;
-                    (bx + hogel_stride * by) % m
+                    let bx = (c % n) / block_cells;
+                    let by = (c / n) / block_cells;
+                    match groups {
+                        0 | 1 => 0,
+                        2 => (bx + by) & 1,
+                        3 => (bx + 2 * by) % 3,
+                        _ => [[0usize, 2], [3, 1]][by & 1][bx & 1],
+                    }
                 };
                 let [lx_mm, ly_mm, _] = turn([x, y, 0.0], -phi_rad);
                 let (nx, ny) = (lx_mm / across, ly_mm / across);
-                let (rgb, cov) = comps[frame_idx].sample_rgb_alpha(nx, ny);
-                let cov_clamped = cov.clamp(0.0, 1.0) as f64;
-                if cov_clamped > 1e-3 {
-                    let (g, _) = comps[frame_idx].sample_luma_alpha(nx, ny);
-                    let lin = (g / 255.0).clamp(0.0, 1.0).powf(2.2) as f64 * cov_clamped;
-                    let rgb_lin = [0, 1, 2].map(|ch| srgb_to_linear(rgb[ch]) * cov_clamped);
-                    active.push(SpatialCell { cell: c as u32, x, y, frame_idx, luma: lin, rgb_lin });
-                } else {
-                    // If another frame covers this spot, own the cell as dark rather than letting layers leak through.
-                    let any_covered = comps.iter().enumerate().any(|(idx, comp)| {
-                        idx != frame_idx && comp.sample_rgb_alpha(nx, ny).1 > 1e-3
-                    });
-                    if any_covered {
-                        active.push(SpatialCell { cell: c as u32, x, y, frame_idx, luma: 0.0, rgb_lin: [0.0; 3] });
-                    }
+                let any_covered = comps.iter().any(|comp| comp.sample_rgb_alpha(nx, ny).1 > 1e-3);
+                if any_covered {
+                    active.push(SpatialCell { cell: c as u32, x, y, group_idx, nx, ny });
                 }
             }
 
+            let min_gt_gap = if seq.colour { SPATIAL_MIN_GT_GAP_COLOUR } else { SPATIAL_MIN_GT_GAP_MONO };
             let weights: Vec<f32> = active
                 .par_iter()
                 .flat_map_iter(|sc| {
-                    let target_pose = frame_poses[sc.frame_idx];
-                    let off_poses = &off_poses_per_frame[sc.frame_idx];
+                    let zframes = &zone_frames[sc.group_idx];
+                    let off_pool = &other_poses_per_group[sc.group_idx];
+
+                    let filter_off_poses = |lit_gts: &[f64]| -> Vec<((V3, V3), f64)> {
+                        if off_pool.is_empty() || suppression <= 1e-6 || lit_gts.is_empty() {
+                            return Vec::new();
+                        }
+                        let mut kept = Vec::new();
+                        for &pose in off_pool {
+                            let (ogt, _) = scene::g_at(
+                                &scene::Scene { light_mm: pose.1, camera_mm: pose.0, ..Default::default() },
+                                sc.x,
+                                sc.y,
+                            );
+                            if lit_gts.iter().all(|&lg| (ogt.abs() - lg.abs()).abs() >= min_gt_gap) {
+                                kept.push(pose);
+                            }
+                        }
+                        if kept.is_empty() {
+                            Vec::new()
+                        } else {
+                            let w_off = suppression / kept.len() as f64;
+                            kept.into_iter().map(|p| (p, w_off)).collect()
+                        }
+                    };
+
                     if seq.colour {
-                        solve_colour_cell_suppressed(
+                        let mut lit_targets: Vec<((V3, V3), f64, [f64; 3])> = Vec::new();
+                        let mut dark_poses: Vec<((V3, V3), f64)> = Vec::new();
+                        let mut lit_gts: Vec<f64> = Vec::new();
+                        for &fi in zframes {
+                            let pose = frame_poses[fi];
+                            let (rgb, cov) = comps[fi].sample_rgb_alpha(sc.nx, sc.ny);
+                            let cov_clamped = cov.clamp(0.0, 1.0) as f64;
+                            let rgb_lin = if cov_clamped > 1e-3 {
+                                [0, 1, 2].map(|ch| srgb_to_linear(rgb[ch]) * cov_clamped)
+                            } else {
+                                [0.0; 3]
+                            };
+                            let lum = 0.2126 * rgb_lin[0] + 0.7152 * rgb_lin[1] + 0.0722 * rgb_lin[2];
+                            if lum > 1e-3 {
+                                let (gt, _) = scene::g_at(
+                                    &scene::Scene { light_mm: pose.1, camera_mm: pose.0, ..Default::default() },
+                                    sc.x,
+                                    sc.y,
+                                );
+                                lit_gts.push(gt);
+                                lit_targets.push((pose, 1.0, rgb_lin));
+                            } else {
+                                dark_poses.push((pose, 1.0));
+                            }
+                        }
+                        dark_poses.extend(filter_off_poses(&lit_gts));
+                        solve_colour_cell_hybrid(
                             sc.x,
                             sc.y,
-                            sc.rgb_lin,
                             seq_opts.exposure,
-                            target_pose,
-                            off_poses,
-                            suppression,
+                            &lit_targets,
+                            &dark_poses,
                             resp,
                         )
                     } else {
-                        solve_mono_cell_suppressed(
+                        let mut targets: Vec<((V3, V3), f64, f64)> = Vec::new();
+                        let mut lit_gts: Vec<f64> = Vec::new();
+                        for &fi in zframes {
+                            let pose = frame_poses[fi];
+                            let (g, cov) = comps[fi].sample_luma_alpha(sc.nx, sc.ny);
+                            let cov_clamped = cov.clamp(0.0, 1.0) as f64;
+                            let lin = if cov_clamped > 1e-3 {
+                                (g / 255.0).clamp(0.0, 1.0).powf(2.2) as f64 * cov_clamped
+                            } else {
+                                0.0
+                            };
+                            if lin > 1e-3 {
+                                let (gt, _) = scene::g_at(
+                                    &scene::Scene { light_mm: pose.1, camera_mm: pose.0, ..Default::default() },
+                                    sc.x,
+                                    sc.y,
+                                );
+                                lit_gts.push(gt);
+                            }
+                            targets.push((pose, 1.0, lin));
+                        }
+                        let dark_poses = filter_off_poses(&lit_gts);
+                        solve_mono_cell_hybrid(
                             sc.x,
                             sc.y,
-                            sc.luma,
                             seq_opts.exposure,
                             seq_opts.chroma_weight,
-                            target_pose,
-                            off_poses,
-                            suppression,
+                            &targets,
+                            &dark_poses,
                             resp,
                         )
                     }
@@ -1303,15 +1589,13 @@ fn solve_sequence_patch(
                         solve_colour_cell_poses(sc.x, sc.y, seq_opts.exposure, &pose_targets, resp)
                     } else {
                         let pose = eye_and_lamp(seq_opts, lamp, 0.0, sc.sector_phi);
-                        solve_mono_cell_suppressed(
+                        solve_mono_cell_hybrid(
                             sc.x,
                             sc.y,
-                            sc.luma,
                             seq_opts.exposure,
                             seq_opts.chroma_weight,
-                            pose,
+                            &[(pose, 1.0, sc.luma)],
                             &[],
-                            0.0,
                             resp,
                         )
                     }
@@ -1399,7 +1683,7 @@ pub fn solve(scene: &Scene, opts: &Options, cb: &Codebook, resp: &Responses, pre
         let pos = &positions[s.at];
         let seq = s.seq;
         let views = seq.frames.len().clamp(8, TRANSFORM_VIEWS);
-        let tilt = if seq.tilt_deg > 0.0 { seq.tilt_deg.min(MAX_TILT_DEG) } else { 8.0 };
+        let tilt = if seq.tilt_deg > 0.0 { seq.tilt_deg.min(MAX_TILT_DEG) } else { 5.0 };
         let seq_opts = if seq.colour {
             Options {
                 chroma_weight: pos.neutral.unwrap_or(DEFAULT_COLOUR_CHROMA).max(0.0),
@@ -2706,6 +2990,157 @@ mod tests {
             }
         }
         assert_eq!(lit_sectors, 4, "all 4 sector wedges must receive solved weights");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h1h2_spatial_multiplex_preserves_image_contrast_and_colour() {
+        let dir = std::env::temp_dir().join(format!("discratcher-h1h2-contrast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_split_frames = |count: usize, tag: &str| -> Vec<String> {
+            (0..count)
+                .map(|i| {
+                    let path = dir.join(format!("{tag}_{i}.png"));
+                    let img = image::RgbaImage::from_fn(32, 32, |x, y| {
+                        let bright = match i % 4 {
+                            0 => x < 16,
+                            1 => x >= 16,
+                            2 => y < 16,
+                            _ => (x as i32 - 16).abs() < 7 && (y as i32 - 16).abs() < 7,
+                        };
+                        if !bright {
+                            image::Rgba([0, 0, 0, 255])
+                        } else {
+                            match i % 4 {
+                                0 => image::Rgba([255, 25, 25, 255]),
+                                1 => image::Rgba([25, 235, 25, 255]),
+                                2 => image::Rgba([30, 80, 255, 255]),
+                                _ => image::Rgba([245, 245, 245, 255]),
+                            }
+                        }
+                    });
+                    img.save(&path).unwrap();
+                    path.to_string_lossy().into_owned()
+                })
+                .collect()
+        };
+
+        let preset = reference_preset();
+        let across = 2.0 * preset.outer_radius_mm;
+        let shared = design::shared_codebook(0.1333);
+        let (cb, resp) = (&shared.0, &shared.1);
+        let opts = Options { grid: 128, ..Default::default() };
+        let lamp = LAMP_MM;
+        let srgb_to_lin = |v: u8| -> f64 {
+            let c = v as f64 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+
+        for (count, tag, min_contrast) in [(4usize, "f4", 2.0f64), (8usize, "f8", 1.8f64)] {
+            let paths = make_split_frames(count, tag);
+            for mode in [model3d::SequenceMultiplex::HogelGrid, model3d::SequenceMultiplex::RadialStrips] {
+                let seq = model3d::SceneSequence {
+                    id: format!("seq-{tag}-{mode:?}"),
+                    name: "SpatialContrast".into(),
+                    visible: true,
+                    frames: paths.clone(),
+                    width: 32,
+                    height: 32,
+                    tilt_deg: 5.0,
+                    colour: true,
+                    exposure: None,
+                    multiplex: mode,
+                    strip_width_mm: None,
+                    suppression: None,
+                    source_key: None,
+                    layer: crate::artwork::Layer {
+                        path: paths[0].clone(),
+                        x: 0.0,
+                        y: -41.0 / across,
+                        size: 28.0 / across,
+                        ..crate::artwork::Layer::plain()
+                    },
+                };
+                let sc = Scene {
+                    lamp_mm: Some(lamp),
+                    ..Scene::of(vec![pos("0", 0.0, 90.0).holding(vec![Item::Sequence(seq)])])
+                };
+                let sol = solve(&sc, &opts, cb, resp, &preset).unwrap();
+                let mut total_contrast = 0.0;
+                for fi in 0..count {
+                    let t_k = fi as f64 / (count - 1) as f64;
+                    let (eye, lmp) = transform_pose(&opts, lamp, 5.0, t_k, 0.0);
+                    let px = design::render(&sol.solved, resp, &preset, &ViewSpec::lamp("", eye, lmp), 128, 0.0);
+                    let mut bright_y = 0.0f64;
+                    let mut bright_n = 0usize;
+                    let mut dark_y = 0.0f64;
+                    let mut dark_n = 0usize;
+                    let mut bright_rgb = [0.0f64; 3];
+                    for py in 0..128usize {
+                        for pxx in 0..128usize {
+                            let x = ((pxx as f64 + 0.5) / 128.0 - 0.5) * across;
+                            let y = ((py as f64 + 0.5) / 128.0 - 0.5) * across;
+                            if (x - 0.0).abs() > 11.0 || (y + 41.0).abs() > 11.0 {
+                                continue;
+                            }
+                            let idx = (py * 128 + pxx) * 4;
+                            let rgb = [srgb_to_lin(px[idx]), srgb_to_lin(px[idx + 1]), srgb_to_lin(px[idx + 2])];
+                            let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                            let is_bright = match fi % 4 {
+                                0 => x < -2.0,
+                                1 => x > 2.0,
+                                2 => y < -43.0,
+                                _ => x.abs() < 4.5 && (y + 41.0).abs() < 4.5,
+                            };
+                            let is_dark = match fi % 4 {
+                                0 => x > 2.0,
+                                1 => x < -2.0,
+                                2 => y > -39.0,
+                                _ => x.abs() > 7.0 || (y + 41.0).abs() > 7.0,
+                            };
+                            if is_bright {
+                                bright_y += lum;
+                                bright_n += 1;
+                                for ch in 0..3 {
+                                    bright_rgb[ch] += rgb[ch];
+                                }
+                            } else if is_dark {
+                                dark_y += lum;
+                                dark_n += 1;
+                            }
+                        }
+                    }
+                    let b_mean = bright_y / bright_n.max(1) as f64;
+                    let d_mean = dark_y / dark_n.max(1) as f64;
+                    let contrast = b_mean / d_mean.max(1e-6);
+                    total_contrast += contrast;
+                    assert!(
+                        b_mean > 0.005,
+                        "count={count} mode={mode:?} frame={fi}: bright region crushed near black (b_mean={b_mean:.5})"
+                    );
+                    if count == 4 && fi == 0 {
+                        assert!(
+                            bright_rgb[0] > bright_rgb[1] && bright_rgb[0] > bright_rgb[2],
+                            "count=4 mode={mode:?} frame=0 red hue lost: {bright_rgb:?}"
+                        );
+                    }
+                    if count == 4 && fi == 2 {
+                        assert!(
+                            bright_rgb[2] > bright_rgb[0],
+                            "count=4 mode={mode:?} frame=2 blue hue lost: {bright_rgb:?}"
+                        );
+                    }
+                }
+                let mean_contrast = total_contrast / count as f64;
+                assert!(
+                    mean_contrast >= min_contrast,
+                    "count={count} mode={mode:?}: mean contrast {mean_contrast:.2}x < {min_contrast:.2}x"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

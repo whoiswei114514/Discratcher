@@ -475,6 +475,19 @@ impl TrayLock {
         }
         Ok(())
     }
+
+    fn send_opc(&self) -> Result<(), String> {
+        let cdb = [0x54u8, 0x01, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut sense = [0u8; 18];
+        let hr = unsafe { ((*(*self.0).vtbl).send_command_no_data)(self.0 as *mut c_void, cdb.as_ptr(), cdb.len() as u32, sense.as_mut_ptr(), 90) };
+        let sense_key = sense[2] & 0x0F;
+        let asc = sense[12];
+        trace(&format!("send_opc: hr=0x{:08X} sense={:02X}/{:02X}/{:02X}", hr as u32, sense_key, asc, sense[13]));
+        if hr < 0 && sense_key == 0x03 && asc == 0x73 {
+            return Err("光驱无法在这张盘上校准激光功率（OPC 失败）".into());
+        }
+        Ok(())
+    }
 }
 
 impl Drop for TrayLock {
@@ -809,6 +822,7 @@ pub fn burn(
     iso: &str,
     speed: u8,
     verify: bool,
+    perform_opc: bool,
     cancel: Arc<AtomicBool>,
     on_progress: impl Fn(f64, &str) + Send + Sync + 'static,
 ) -> Result<(), String> {
@@ -887,6 +901,12 @@ pub fn burn(
     // Held until Write returns, whatever it returns. A drive that will not lock still burns.
     let tray = TrayLock::hold(&recorder);
     trace(&format!("tray: {}", tray.as_ref().map_or_else(|e| e.clone(), |_| "locked".into())));
+    if perform_opc {
+        reporter(0.0, "校准激光功率 (OPC)…");
+        if let Ok(ref lock) = tray {
+            lock.send_opc()?;
+        }
+    }
     trace("write: begin");
     let written = shared.call("Write", vec![Variant::from_unknown(stream.0)]);
     trace("write: returned");

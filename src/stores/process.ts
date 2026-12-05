@@ -76,6 +76,7 @@ export interface ProcessRequest {
   /** Called once a real burn (not a test burn, not the virtual drive) has finished. */
   onBurned?: () => void
   cleanup?: () => Promise<unknown>
+  isoPath?: () => string
   onDone?: () => void
   /** The step that writes the disc: its progress is the share written. */
   writeStep?: number
@@ -131,7 +132,8 @@ export const useProcess = defineStore('process', () => {
   const burned = ref(false)
   /** Share of the disc written so far, 0 to 1; never goes back, like the dye. */
   const written = ref(0)
-  const burnSettings = reactive({ speed: 4, verify: false })
+  const burnSettings = reactive({ speed: 4, verify: false, performOpc: s.config.performOpc })
+  const keptIsoPath = ref<string | null>(null)
   /** A question a running step cannot answer itself; the page renders it as a dialog. */
   const pendingAsk = ref<{ question: string; accept: string } | null>(null)
   let askResolve: ((yes: boolean) => void) | null = null
@@ -184,6 +186,7 @@ export const useProcess = defineStore('process', () => {
     status.value = 'confirm'
     stepIndex.value = 0
     keepImage.value = !!req.writes && !!req.redo
+    keptIsoPath.value = null
     percent.value = null
     failureText.value = ''
     pendingAsk.value = null
@@ -209,6 +212,7 @@ export const useProcess = defineStore('process', () => {
 
   function openBurn(plan: BurnPlan) {
     let path = ''
+    burnSettings.performOpc = s.config.performOpc
     // One backend call does both: it erases a written rewritable disc, then writes. The
     // page shows them as two steps, and the call's own phase says which one is running.
     let burning: Promise<unknown> | null = null
@@ -218,7 +222,7 @@ export const useProcess = defineStore('process', () => {
       if (!burning) {
         // Again at the write: the disc may have been changed while the image was made.
         checkFamily(plan)
-        const p = call('burn_iso_to_drive', { driveId: s.drive!.id, isoPath: path, speed: burnSettings.speed, verify: burnSettings.verify })
+        const p = call('burn_iso_to_drive', { driveId: s.drive!.id, isoPath: path, speed: burnSettings.speed, verify: burnSettings.verify, performOpc: burnSettings.performOpc })
         burning = p.catch((e) => {
           burning = null
           throw e
@@ -291,6 +295,7 @@ export const useProcess = defineStore('process', () => {
       viewing: plan.viewing,
       picture: plan.picture,
       restep,
+      isoPath: () => path,
       cleanup: () => (path ? call('remove_cached_iso', { path }) : Promise.resolve()),
       steps,
     })
@@ -321,8 +326,15 @@ export const useProcess = defineStore('process', () => {
         failed = true
         throw e
       } finally {
-        // The image of a failed burn on a rewritable disc is what redo writes again.
-        if (!failed || !keepImage.value) await req.cleanup?.().catch(() => {})
+        // Respect autoCleanIso on completion; on failure keep the ISO when redo is possible or autoCleanIso is off.
+        if (!failed) {
+          if (s.config.autoCleanIso) await req.cleanup?.().catch(() => {})
+          else keptIsoPath.value = req.isoPath?.() || null
+        } else if (!keepImage.value && s.config.autoCleanIso) {
+          await req.cleanup?.().catch(() => {})
+        } else if (!s.config.autoCleanIso) {
+          keptIsoPath.value = req.isoPath?.() || null
+        }
       }
     })
     pendingAsk.value = null
@@ -372,11 +384,12 @@ export const useProcess = defineStore('process', () => {
   }
 
   function close() {
-    // The image of a failed burn was kept for redo; leaving the page drops it.
+    // The image of a failed burn was kept for redo; leaving the page drops it only when autoCleanIso is enabled.
     if (keepImage.value) {
       keepImage.value = false
-      void request.value?.cleanup?.().catch(() => {})
+      if (s.config.autoCleanIso) void request.value?.cleanup?.().catch(() => {})
     }
+    keptIsoPath.value = null
     status.value = 'idle'
     request.value = null
     if (s.view === 'process') s.back()
@@ -388,10 +401,9 @@ export const useProcess = defineStore('process', () => {
       // The first word from the write ends the erase step; the picture only follows the
       // write step, so nothing the erase reports can reveal it.
       if (p.phase === 'write') eraseDone?.()
-      // The step's own label says what is happening; the tools' English lines do not.
-      report(p.percent)
+      report(p.percent, p.message || undefined)
     })
   }
 
-  return { request, burned, written, status, stepIndex, percent, message, failure, stopping, burnSettings, dangerous, totalSeconds, stepSeconds, laterSeconds, open, openBurn, start, redo, stop, close, listen, pendingAsk, answerAsk }
+  return { request, burned, written, status, stepIndex, percent, message, failure, stopping, burnSettings, keptIsoPath, dangerous, totalSeconds, stepSeconds, laterSeconds, open, openBurn, start, redo, stop, close, listen, pendingAsk, answerAsk }
 })

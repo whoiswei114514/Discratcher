@@ -430,6 +430,28 @@ pub mod mmc {
         [0xBB, 0, k[0], k[1], 0xFF, 0xFF, 0, 0, 0, 0, 0, 0]
     }
 
+    /// SET CD SPEED specifying both read and write speeds in KB/s (bytes 2..3 and 4..5).
+    pub fn set_write_speed(read_kbps: u16, write_kbps: u16) -> [u8; 12] {
+        let r = read_kbps.to_be_bytes();
+        let w = write_kbps.to_be_bytes();
+        [0xBB, 0, r[0], r[1], w[0], w[1], 0, 0, 0, 0, 0, 0]
+    }
+
+    /// READ BUFFER CAPACITY (`0x5C`): queries total and currently free drive buffer bytes.
+    pub fn read_buffer_capacity() -> [u8; 10] {
+        [0x5C, 0, 0, 0, 0, 0, 0, 0, 12, 0]
+    }
+
+    /// Parses a READ BUFFER CAPACITY (`0x5C`) reply into `(total_bytes, free_bytes)`.
+    pub fn parse_buffer_capacity(b: &[u8]) -> Option<(u32, u32)> {
+        if b.len() < 12 {
+            return None;
+        }
+        let total = u32::from_be_bytes([b[4], b[5], b[6], b[7]]);
+        let free = u32::from_be_bytes([b[8], b[9], b[10], b[11]]);
+        Some((total, free))
+    }
+
     pub fn prevent_medium_removal(prevent: bool) -> [u8; 6] {
         [0x1E, 0, 0, 0, u8::from(prevent), 0]
     }
@@ -537,6 +559,9 @@ pub mod mmc {
             out[11] = 0x04;
             out[12] = 0x08;
             out[13] = 0x00;
+            if page_len >= 14 {
+                out[14..22].fill(0);
+            }
         }
         Some(out)
     }
@@ -915,6 +940,7 @@ pub mod mmc {
                 (minimal[8], minimal[10], minimal[11], minimal[12], minimal[13]),
                 (0x05, 0x42, 0x04, 0x08, 0x00)
             );
+            assert_eq!(&minimal[14..22], &[0u8; 8]);
 
             // With an 8-byte block descriptor that must be stripped before MODE SELECT(10).
             let mut with_bd = vec![0u8; 68];
@@ -944,6 +970,11 @@ pub mod mmc {
             assert_eq!(sd[0], 0x08);
             assert_eq!(&sd[8..12], &2_297_887u32.to_be_bytes());
             assert_eq!(&sd[20..28], &[0, 0, 0x2B, 0x48, 0, 0, 0x03, 0xE8]);
+            assert_eq!(set_write_speed(0xFFFF, 5540), [0xBB, 0, 0xFF, 0xFF, 0x15, 0xA4, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(read_buffer_capacity(), [0x5C, 0, 0, 0, 0, 0, 0, 0, 12, 0]);
+            let cap = [0x00, 0x0A, 0, 0, 0x00, 0x20, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00];
+            assert_eq!(parse_buffer_capacity(&cap), Some((0x0020_0000, 0x0008_0000)));
+            assert_eq!(parse_buffer_capacity(&[0u8; 8]), None);
         }
     }
 }

@@ -598,7 +598,7 @@
                 v-if="selectedSequence.multiplex === 'radialStrips' || selectedSequence.multiplex === 'hogelGrid'"
                 :model-value="selectedSequence.stripWidthMm ?? DEFAULT_SEQUENCE_STRIP_MM"
                 :label="t('holo.seqStripWidth')"
-                :min="0.25"
+                :min="0.2"
                 :max="4"
                 :step="0.05"
                 :format="(x) => `${x.toFixed(2)} mm`"
@@ -1714,8 +1714,8 @@ const calcModeOptions = computed<UiSelectOption[]>(() => [
 ])
 const sequenceMultiplexOptions = computed<UiSelectOption[]>(() => [
   { value: 'angle', label: t('holo.seqMultiplexAngle') },
-  { value: 'radialStrips', label: t('holo.seqMultiplexRadialStrips') },
   { value: 'hogelGrid', label: t('holo.seqMultiplexHogelGrid') },
+  { value: 'radialStrips', label: t('holo.seqMultiplexRadialStrips') },
   { value: 'sectors', label: t('holo.seqMultiplexSectors') },
 ])
 const sequenceMultiplexHints: Record<SequenceMultiplex, string> = {
@@ -2828,14 +2828,14 @@ async function addSequenceFrames(
       kind: 'sequence',
       visible: true,
       frames: [...frames],
-      tiltDeg: typeof optsArg?.tiltDeg === 'number' && Number.isFinite(optsArg.tiltDeg) ? Math.min(30, Math.max(1, optsArg.tiltDeg)) : 8,
+      tiltDeg: typeof optsArg?.tiltDeg === 'number' && Number.isFinite(optsArg.tiltDeg) ? Math.min(30, Math.max(1, optsArg.tiltDeg)) : 5,
       colour: optsArg?.colour ?? true,
       ...(typeof optsArg?.exposure === 'number' && Number.isFinite(optsArg.exposure)
         ? { exposure: Math.min(1.5, Math.max(0.3, optsArg.exposure)) }
         : {}),
       ...(optsArg?.multiplex && optsArg.multiplex !== 'angle' ? { multiplex: optsArg.multiplex } : {}),
       ...(typeof optsArg?.stripWidthMm === 'number' && Number.isFinite(optsArg.stripWidthMm)
-        ? { stripWidthMm: Math.min(4, Math.max(0.25, optsArg.stripWidthMm)) }
+        ? { stripWidthMm: Math.min(4, Math.max(0.2, optsArg.stripWidthMm)) }
         : {}),
       ...(typeof optsArg?.suppression === 'number' && Number.isFinite(optsArg.suppression)
         ? { suppression: Math.min(3, Math.max(0, optsArg.suppression)) }
@@ -2917,7 +2917,7 @@ function setSelectedSequenceMultiplex(mode: SequenceMultiplex) {
 function setSelectedSequenceStripWidth(v: number) {
   const seq = selectedSequence.value
   if (!seq) return
-  const next = Math.round(Math.min(4, Math.max(0.25, v)) * 20) / 20
+  const next = Math.round(Math.min(4, Math.max(0.2, v)) * 20) / 20
   if (next === DEFAULT_SEQUENCE_STRIP_MM) delete seq.stripWidthMm
   else seq.stripWidthMm = next
 }

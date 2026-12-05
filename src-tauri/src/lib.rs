@@ -274,6 +274,68 @@ fn remove_cached_iso(app: AppHandle, path: String) -> Result<(), String> {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IsoCacheInfo {
+    dir: String,
+    files: usize,
+    total_bytes: u64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClearIsoResult {
+    files: usize,
+    bytes: u64,
+}
+
+fn is_iso_file(path: &Path) -> bool {
+    path.is_file() && path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("iso"))
+}
+
+#[tauri::command]
+fn iso_cache_info(app: AppHandle) -> Result<IsoCacheInfo, String> {
+    let dir = iso_cache_dir(&app)?;
+    let mut files = 0usize;
+    let mut total_bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if is_iso_file(&p) {
+                files += 1;
+                if let Ok(meta) = entry.metadata() {
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    Ok(IsoCacheInfo {
+        dir: dir.to_string_lossy().into_owned(),
+        files,
+        total_bytes,
+    })
+}
+
+#[tauri::command]
+fn clear_cached_isos(app: AppHandle) -> Result<ClearIsoResult, String> {
+    let dir = iso_cache_dir(&app)?;
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let rd = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !is_iso_file(&p) {
+            continue;
+        }
+        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        if std::fs::remove_file(&p).is_ok() {
+            files += 1;
+            bytes = bytes.saturating_add(len);
+        }
+    }
+    Ok(ClearIsoResult { files, bytes })
+}
+
 #[tauri::command]
 async fn generate_calibration_iso(app: AppHandle, output_path: String, total_sectors: u32) -> Result<(), String> {
     blocking(move || {
@@ -841,7 +903,9 @@ async fn burn_iso_to_drive(
     iso_path: String,
     speed: u8,
     verify: bool,
+    perform_opc: Option<bool>,
 ) -> Result<(), String> {
+    let perform_opc = perform_opc.unwrap_or(true);
     let cancel = fresh_cancel(&state);
     // Quitting mid-burn stops the burner and waits for it, rather than leave it writing alone.
     let held = Holding::new(&state);
@@ -853,13 +917,14 @@ async fn burn_iso_to_drive(
         #[cfg(target_os = "windows")]
         {
             let reporter = app.clone();
-            return disc_core::drive::windows::burn(&drive_id, &iso_path, speed, verify, cancel, move |percent, phase| {
+            return disc_core::drive::windows::burn(&drive_id, &iso_path, speed, verify, perform_opc, cancel, move |percent, phase| {
                 let p = burner::BurnProgress { percent: Some(percent), message: phase.to_string(), ..Default::default() };
                 let _ = reporter.emit("burn://progress", p);
             });
         }
         #[cfg(not(target_os = "windows"))]
         {
+            let _ = perform_opc;
             let argv = burner::burn_command(&drive_id, &iso_path, speed, verify)?;
             let mut emit = |p: burner::BurnProgress| {
                 let _ = app.emit("burn://progress", p);
@@ -1020,6 +1085,8 @@ pub fn run() {
             quit_app,
             cache_iso_path,
             remove_cached_iso,
+            iso_cache_info,
+            clear_cached_isos,
             holo_sync_live_scene,
             blender_status,
             blender_set_path,

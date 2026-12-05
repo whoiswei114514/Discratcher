@@ -133,6 +133,51 @@
               <UiIcon :path="mdiAlertOctagonOutline" />
               <div>{{ t('carve.servoWarn') }}</div>
             </div>
+
+            <div class="setting-row">
+              <div class="setting-label">
+                <span>{{ t('settings.performOpc') }}</span>
+                <span class="small muted">{{ t('settings.performOpcHint') }}</span>
+              </div>
+              <div class="setting-control">
+                <UiSwitch v-model="c.performOpc" :aria-label="t('settings.performOpc')" />
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-label">
+                <span>{{ t('settings.autoCleanIso') }}</span>
+                <span class="small muted">{{ t('settings.autoCleanIsoHint') }}</span>
+              </div>
+              <div class="setting-control">
+                <UiSwitch v-model="c.autoCleanIso" :aria-label="t('settings.autoCleanIso')" />
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-label">
+                <span>{{ t('settings.isoCache') }}</span>
+                <span class="small muted mono">{{ isoCacheText }}</span>
+              </div>
+              <div class="setting-control">
+                <UiButton
+                  variant="ghost"
+                  :icon="mdiFolderOpenOutline"
+                  :disabled="!isoCache?.dir"
+                  @click="isoCache?.dir && revealPath(isoCache.dir)"
+                >
+                  {{ t('settings.isoCacheOpen') }}
+                </UiButton>
+                <UiButton
+                  variant="soft"
+                  :icon="mdiTrashCanOutline"
+                  :disabled="isoCacheBusy || !isoCache || isoCache.files === 0"
+                  @click="clearIsoCache"
+                >
+                  {{ t('settings.isoCacheClear') }}
+                </UiButton>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -345,6 +390,7 @@ import {
   mdiPuzzleOutline,
   mdiRefresh,
   mdiShieldCheckOutline,
+  mdiTrashCanOutline,
   mdiUpdate,
 } from '@mdi/js'
 import { computed, onMounted, ref } from 'vue'
@@ -394,6 +440,48 @@ const customAccent = computed(() => !ACCENTS.some((a) => a.hex === accent.value)
 
 const fallbackLocation = ref('')
 const shownLocation = computed(() => s.designLocation || fallbackLocation.value)
+
+interface IsoCacheInfo {
+  dir: string
+  files: number
+  totalBytes: number
+}
+
+const isoCache = ref<IsoCacheInfo | null>(null)
+const isoCacheBusy = ref(false)
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`
+  return `${bytes} B`
+}
+
+const isoCacheText = computed(() => {
+  if (!isoCache.value || isoCache.value.files === 0) return t('settings.isoCacheEmpty')
+  return t('settings.isoCacheCount', { n: isoCache.value.files, size: formatBytes(isoCache.value.totalBytes) })
+})
+
+async function refreshIsoCache() {
+  try {
+    isoCache.value = await call<IsoCacheInfo>('iso_cache_info')
+  } catch {
+    isoCache.value = null
+  }
+}
+
+async function clearIsoCache() {
+  isoCacheBusy.value = true
+  try {
+    const res = await call<{ files: number; bytes: number }>('clear_cached_isos')
+    await refreshIsoCache()
+    notifySuccess(t('settings.isoCacheCleared', { n: res.files, size: formatBytes(res.bytes) }))
+  } catch (e) {
+    notifyError(String(e))
+  } finally {
+    isoCacheBusy.value = false
+  }
+}
 
 async function chooseDesignLocation() {
   const picked = await pickFolder(shownLocation.value || undefined)
@@ -576,6 +664,7 @@ async function launchKoikatsu(target: 'studio' | 'game') {
 
 onMounted(async () => {
   fallbackLocation.value = await defaultDesignLocation()
+  void refreshIsoCache()
   void refreshBlenderStatus()
   void refreshKoikatsuStatus()
 })

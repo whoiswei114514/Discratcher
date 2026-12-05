@@ -31,6 +31,7 @@ const DEVICE_ACCESS: u32 = GENERIC_READ | GENERIC_WRITE;
 const IOCTL_SCSI_PASS_THROUGH_DIRECT: u32 = 0x0004_D014;
 /// Answers which drive a handle belongs to, whatever name it was opened under.
 const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
+const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
 /// Asks whether the medium changed, without reading the medium: the commands that do
 /// read it spin the drive up, and the page asks every three seconds.
 const IOCTL_STORAGE_CHECK_VERIFY: u32 = 0x002D_0801;
@@ -117,11 +118,15 @@ impl Failure {
     }
 
     fn in_progress(&self) -> bool {
-        self.win32.is_none() && self.sense_key == 0x02 && self.asc == 0x04 && matches!(self.ascq, 0x01 | 0x07 | 0x08)
+        self.win32.is_none() && self.sense_key == 0x02 && self.asc == 0x04 && matches!(self.ascq, 0x01 | 0x04 | 0x07 | 0x08)
     }
 
     fn is_invalid_command(&self) -> bool {
         self.win32.is_none() && self.sense_key == 0x05 && matches!(self.asc, 0x20 | 0x24)
+    }
+
+    fn is_sequence_error(&self) -> bool {
+        self.win32.is_none() && self.sense_key == 0x05 && self.asc == 0x2C
     }
 
     /// Named in the message: a sense code alone says nothing about which step failed.
@@ -154,6 +159,7 @@ fn command_name(op: u8) -> &'static str {
         0x55 => "MODE SELECT(10)",
         0x5A => "MODE SENSE(10)",
         0x5B => "CLOSE TRACK/SESSION",
+        0x5C => "READ BUFFER CAPACITY",
         0xA8 => "READ(12)",
         0xAC => "GET PERFORMANCE",
         0xB6 => "SET STREAMING",
@@ -785,6 +791,79 @@ fn verify_written_spots(
     Ok(())
 }
 
+/// Query the USB/SATA host adapter transfer limit (`StorageAdapterProperty`) and pick an
+/// ECC-aligned write chunk size in `[16, 32]` sectors so USB bridges never reject or stall on
+/// oversized 64 KB SPTD transfers.
+fn query_max_transfer_sectors(d: &WinDrive) -> u32 {
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_type: u32,
+        additional: [u8; 4],
+    }
+
+    let query = StoragePropertyQuery {
+        property_id: 1, // StorageAdapterProperty
+        query_type: 0,  // PropertyStandardQuery
+        additional: [0; 4],
+    };
+    let mut out = [0u8; 64];
+    let mut got = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            d.h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &query as *const StoragePropertyQuery as *const c_void,
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            out.as_mut_ptr() as *mut c_void,
+            out.len() as u32,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 && got >= 16 {
+        let max_len = u32::from_le_bytes([out[8], out[9], out[10], out[11]]);
+        let max_pages = u32::from_le_bytes([out[12], out[13], out[14], out[15]]);
+        let page_bytes = if max_pages > 1 { max_pages.saturating_sub(1).saturating_mul(4096) } else { u32::MAX };
+        let limit_bytes = match (max_len > 0, page_bytes < u32::MAX) {
+            (true, true) => max_len.min(page_bytes),
+            (true, false) => max_len,
+            (false, true) => page_bytes,
+            (false, false) => 65_536,
+        };
+        let sectors = limit_bytes / 2048;
+        let ecc_aligned = (sectors / 16) * 16;
+        return ecc_aligned.clamp(16, 32);
+    }
+    32
+}
+
+/// Runs explicit Optimum Power Calibration (`SEND OPC INFORMATION`, `0x54`). Returns `Ok(true)` if
+/// OPC completed or is unsupported, `Ok(false)` if the drive returned `05/2C` (Command Sequence Error)
+/// and wants `RESERVE TRACK` first, or `Err` on fatal OPC failure (`03/73`) / cancellation.
+fn run_opc(
+    d: &mut WinDrive,
+    cancel: &AtomicBool,
+    on_progress: &(dyn Fn(f64, &str) + Send + Sync),
+) -> Result<bool, DaoBurnError> {
+    on_progress(0.0, "校准激光功率 (OPC)…");
+    match d.exec_with_timeout(&mmc::send_opc(true), None, 90) {
+        Ok(()) => {
+            d.wait_ready(cancel, true, Duration::from_secs(90)).map_err(DaoBurnError::Failed)?;
+            Ok(true)
+        }
+        Err(f) if f.in_progress() => {
+            d.wait_ready(cancel, true, Duration::from_secs(90)).map_err(DaoBurnError::Failed)?;
+            Ok(true)
+        }
+        Err(f) if f.is_sequence_error() => Ok(false),
+        Err(f) if f.win32.is_none() && f.sense_key == 0x03 && f.asc == 0x73 => {
+            Err(DaoBurnError::Failed(format!("光驱无法在这张盘上校准激光功率（{}）", f.text(0x54))))
+        }
+        Err(_) => Ok(true),
+    }
+}
+
 /// Burns a blank single-layer `DVD-R` via direct SCSI MMC-5 Disc-at-Once (DAO).
 /// Returns `DaoBurnError::Unsupported` only before sending any `WRITE(10)` so callers can fall
 /// back to IMAPI2 safely.
@@ -793,11 +872,12 @@ fn burn_dvdr_dao(
     iso: &str,
     speed: u8,
     verify: bool,
+    perform_opc: bool,
     cancel: &AtomicBool,
     on_progress: &(dyn Fn(f64, &str) + Send + Sync),
 ) -> Result<(), DaoBurnError> {
-    const DAO_CHUNK_SECTORS: u32 = 32;
     const WRITE_TIMEOUT_S: u32 = 180;
+    const BUFFER_POOL_COUNT: usize = 64;
 
     {
         let mut probe = open_rw(drive_id).map_err(DaoBurnError::Failed)?;
@@ -838,7 +918,7 @@ fn burn_dvdr_dao(
     let (wrc, end_lba, read_kbps, write_kbps) = pick_dao_speed(lock.0, speed, reserve_sectors.saturating_sub(1));
     let mut stream_desc = mmc::set_streaming_descriptor(wrc, end_lba, read_kbps, write_kbps);
     if lock.0.exec_out(&mmc::set_streaming_cdb(stream_desc.len() as u16), &mut stream_desc, TIMEOUT_S).is_err() {
-        let _ = lock.0.exec(&mmc::set_speed(write_kbps.min(u16::MAX as u32) as u16), None);
+        let _ = lock.0.exec(&mmc::set_write_speed(0xFFFF, write_kbps.min(u16::MAX as u32) as u16), None);
     }
     on_progress(0.0, &format!("写入速度 {}x", (write_kbps as f64 / 138.5).round() / 10.0));
 
@@ -847,7 +927,9 @@ fn burn_dvdr_dao(
         .exec(&mmc::mode_sense_10(0x05, mp_buf.len() as u16), Some(&mut mp_buf[..]))
         .map_err(|_| DaoBurnError::Unsupported)?;
     let mut dao_applied = false;
-    for with_link_size in [true, false] {
+    // Try standard MMC-5 DVD-R DAO (LS_V=0, FP=0, TrackMode=4, LinkSize=0) first; only fall back
+    // to link-size variant if a drive explicitly rejects it.
+    for with_link_size in [false, true] {
         let Some(mut dao_page) = mmc::build_mode_page_05_dao(&mp_buf, with_link_size) else {
             return Err(DaoBurnError::Unsupported);
         };
@@ -874,15 +956,11 @@ fn burn_dvdr_dao(
         return Err(DaoBurnError::Unsupported);
     }
 
-    on_progress(0.0, "校准激光功率");
-    match lock.0.exec_with_timeout(&mmc::send_opc(true), None, 60) {
-        Ok(()) => {}
-        Err(f) if f.in_progress() => lock.0.wait_ready(cancel, true, Duration::from_secs(60)).map_err(DaoBurnError::Failed)?,
-        Err(f) if f.win32.is_none() && f.sense_key == 0x03 && f.asc == 0x73 => {
-            return Err(DaoBurnError::Failed(format!("光驱无法在这张盘上校准激光功率（{}）", f.text(0x54))));
-        }
-        Err(_) => {}
-    }
+    let opc_done = if perform_opc {
+        run_opc(lock.0, cancel, on_progress)?
+    } else {
+        true
+    };
 
     match lock.0.exec_with_timeout(&mmc::reserve_track(reserve_sectors), None, 30) {
         Ok(()) => {}
@@ -890,8 +968,21 @@ fn burn_dvdr_dao(
         Err(f) => return Err(DaoBurnError::Failed(f.text(0x53))),
     }
 
+    if perform_opc && !opc_done {
+        let _ = run_opc(lock.0, cancel, on_progress)?;
+    }
+    lock.0.wait_ready(cancel, true, Duration::from_secs(30)).map_err(DaoBurnError::Failed)?;
+
+    let chunk_sectors = query_max_transfer_sectors(lock.0);
+    let chunk_capacity = chunk_sectors as usize * 2048;
+
     on_progress(0.0, "写入数据");
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, Vec<u8>), String>>(256);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, usize, Vec<u8>), String>>(BUFFER_POOL_COUNT);
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(BUFFER_POOL_COUNT);
+    for _ in 0..BUFFER_POOL_COUNT {
+        let _ = recycle_tx.send(vec![0u8; chunk_capacity]);
+    }
+
     let reader_stop = Arc::new(AtomicBool::new(false));
     let reader_thread = {
         let reader_stop = reader_stop.clone();
@@ -899,9 +990,15 @@ fn burn_dvdr_dao(
             let mut reader = BufReader::with_capacity(4 << 20, file);
             let mut lba = 0u32;
             while lba < reserve_sectors && !reader_stop.load(Ordering::Relaxed) {
-                let blocks = DAO_CHUNK_SECTORS.min(reserve_sectors - lba);
+                let blocks = chunk_sectors.min(reserve_sectors - lba);
                 let bytes = blocks as usize * 2048;
-                let mut chunk = vec![0u8; bytes];
+                let mut chunk = match recycle_rx.recv() {
+                    Ok(buf) => buf,
+                    Err(_) => return,
+                };
+                if chunk.len() < bytes {
+                    chunk.resize(bytes, 0);
+                }
                 let mut filled = 0usize;
                 while filled < bytes {
                     match reader.read(&mut chunk[filled..bytes]) {
@@ -913,7 +1010,10 @@ fn burn_dvdr_dao(
                         }
                     }
                 }
-                if tx.send(Ok((blocks, chunk))).is_err() {
+                if filled < bytes {
+                    chunk[filled..bytes].fill(0);
+                }
+                if tx.send(Ok((blocks, bytes, chunk))).is_err() {
                     return;
                 }
                 lba += blocks;
@@ -922,18 +1022,55 @@ fn burn_dvdr_dao(
     };
 
     let write_res: Result<(), DaoBurnError> = (|| {
-        let mut last_report = Instant::now() - Duration::from_secs(1);
+        let mut last_report = Instant::now();
+        let mut last_report_lba = 0u32;
+        let mut smoothed_mb_s = 0.0f64;
         let mut lba = 0u32;
+        let mut buf_cap_supported = true;
+        let mut pace_buffer = false;
+
         while lba < reserve_sectors {
             if cancel.load(Ordering::Relaxed) {
                 let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
                 return Err(DaoBurnError::Failed("已取消".into()));
             }
-            let (blocks, mut chunk) = match rx.recv() {
-                Ok(Ok(pair)) => pair,
+            let (blocks, bytes, mut chunk) = match rx.recv() {
+                Ok(Ok(triple)) => triple,
                 Ok(Err(e)) => return Err(DaoBurnError::Failed(e)),
                 Err(_) => return Err(DaoBurnError::Failed("镜像读取线程意外结束".into())),
             };
+
+            if pace_buffer && buf_cap_supported {
+                let cap_deadline = Instant::now() + Duration::from_secs(10);
+                let mut cap_buf = [0u8; 12];
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
+                        return Err(DaoBurnError::Failed("已取消".into()));
+                    }
+                    if Instant::now() >= cap_deadline {
+                        break;
+                    }
+                    match lock.0.exec_with_timeout(&mmc::read_buffer_capacity(), Some(&mut cap_buf[..]), 5) {
+                        Ok(()) => {
+                            if let Some((total, free)) = mmc::parse_buffer_capacity(&cap_buf) {
+                                if total == 0 || free >= bytes as u32 {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        Err(f) if f.in_progress() => {}
+                        Err(_) => {
+                            buf_cap_supported = false;
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+
             let cdb = mmc::write10(lba, blocks as u16);
             let retry_deadline = Instant::now() + Duration::from_secs(WRITE_TIMEOUT_S as u64);
             loop {
@@ -941,24 +1078,45 @@ fn burn_dvdr_dao(
                     let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
                     return Err(DaoBurnError::Failed("已取消".into()));
                 }
+                let t0 = Instant::now();
                 // Sent once, never repeated on UNIT ATTENTION: after a bus reset or a disc
                 // change the drive may have dropped the track it was writing.
-                match lock.0.exec_dir_once(&cdb, SCSI_IOCTL_DATA_OUT, Some(&mut chunk), WRITE_TIMEOUT_S) {
-                    Ok(()) => break,
+                match lock.0.exec_dir_once(&cdb, SCSI_IOCTL_DATA_OUT, Some(&mut chunk[..bytes]), WRITE_TIMEOUT_S) {
+                    Ok(()) => {
+                        pace_buffer = t0.elapsed() >= Duration::from_millis(30);
+                        break;
+                    }
                     Err(f) if f.in_progress() => {
+                        pace_buffer = true;
                         if Instant::now() >= retry_deadline {
                             return Err(DaoBurnError::Failed(f.text(0x2A)));
                         }
-                        std::thread::sleep(Duration::from_millis(5));
+                        std::thread::sleep(Duration::from_millis(15));
                     }
                     Err(f) => return Err(DaoBurnError::Failed(f.text(0x2A))),
                 }
             }
+            let _ = recycle_tx.send(chunk);
             lba += blocks;
-            if last_report.elapsed() >= Duration::from_millis(500) || lba >= reserve_sectors {
+            let dt = last_report.elapsed().as_secs_f64();
+            if dt >= 0.5 || lba >= reserve_sectors {
+                if dt >= 0.4 && lba > last_report_lba {
+                    let inst_mb_s = ((lba - last_report_lba) as f64 * 2048.0) / dt / 1e6;
+                    smoothed_mb_s = if smoothed_mb_s <= 0.0 {
+                        inst_mb_s
+                    } else {
+                        0.6 * inst_mb_s + 0.4 * smoothed_mb_s
+                    };
+                }
                 last_report = Instant::now();
+                last_report_lba = lba;
                 let pct = (lba as f64 * 99.0 / reserve_sectors as f64).clamp(0.0, 99.0);
-                on_progress(pct, "写入数据");
+                if smoothed_mb_s > 0.05 {
+                    let x = smoothed_mb_s / 1.385;
+                    on_progress(pct, &format!("写入数据 · {x:.1}x ({smoothed_mb_s:.1} MB/s)"));
+                } else {
+                    on_progress(pct, "写入数据");
+                }
             }
         }
         Ok(())
@@ -966,6 +1124,7 @@ fn burn_dvdr_dao(
 
     reader_stop.store(true, Ordering::Relaxed);
     drop(rx);
+    drop(recycle_tx);
     let _ = reader_thread.join();
     write_res?;
 
@@ -1005,10 +1164,11 @@ pub fn burn(
     iso: &str,
     speed: u8,
     verify: bool,
+    perform_opc: bool,
     cancel: Arc<AtomicBool>,
     on_progress: impl Fn(f64, &str) + Send + Sync + 'static,
 ) -> Result<(), String> {
-    match burn_dvdr_dao(drive_id, iso, speed, verify, &cancel, &on_progress) {
+    match burn_dvdr_dao(drive_id, iso, speed, verify, perform_opc, &cancel, &on_progress) {
         Ok(()) => return Ok(()),
         Err(DaoBurnError::Failed(e)) => {
             return Err(if e == "已取消" { e } else { format!("刻录失败：{e}") });
@@ -1016,7 +1176,7 @@ pub fn burn(
         Err(DaoBurnError::Unsupported) => {}
     }
     let letter = drive_letter(drive_id).ok_or_else(|| format!("{drive_id} 没有盘符，无法交给刻录机"))?;
-    super::imapi::burn(&letter, iso, speed, verify, cancel, on_progress)
+    super::imapi::burn(&letter, iso, speed, verify, perform_opc, cancel, on_progress)
 }
 
 #[cfg(test)]

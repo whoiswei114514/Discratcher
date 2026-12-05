@@ -13,20 +13,21 @@
           <div>{{ warning }}</div>
         </div>
         <p class="small muted">{{ t(s.drive?.rewritable ? 'burn.estimateRw' : 'burn.estimate', { n: minutes }) }}</p>
-        <UiAdvanced>
-          <div class="field">
-            <div class="field-head">
-              <span class="small muted">{{ t('burn.speed') }}</span>
-              <span v-if="s.drive?.maxWriteSpeed" class="mono muted small">{{ t('burn.speedMax', { n: s.drive.maxWriteSpeed }) }}</span>
-            </div>
-            <UiSelect
-              v-model="speedString"
-              :label="t('burn.speed')"
-              :options="speedOptions"
-              :disabled="!speedOptions.length || !!s.job"
-              :placeholder="t('burn.speedNone')"
-            />
+        <div class="field">
+          <div class="field-head">
+            <span class="small muted">{{ t('burn.speed') }}</span>
+            <span v-if="s.drive?.maxWriteSpeed" class="mono muted small">{{ t('burn.speedMax', { n: s.drive.maxWriteSpeed }) }}</span>
           </div>
+          <UiSelect
+            v-model="speedString"
+            :label="t('burn.speed')"
+            :options="speedOptions"
+            :disabled="!speedOptions.length || !!s.job"
+            :placeholder="t('burn.speedNone')"
+          />
+        </div>
+        <UiAdvanced>
+          <UiSwitch v-model="b.performOpc">{{ t('burn.performOpc') }}</UiSwitch>
           <UiSwitch v-model="b.verify">{{ t('burn.verify') }}</UiSwitch>
         </UiAdvanced>
         <div class="actions">
@@ -78,7 +79,10 @@
             <UiButton variant="solid" size="lg" :icon="mdiRestart" @click="p.redo.run()">{{ say(p.redo.label) }}</UiButton>
             <UiButton variant="ghost" size="lg" @click="p.close()">{{ t('common.back') }}</UiButton>
           </template>
-          <UiButton v-else-if="p.status === 'done' || p.status === 'failed'" :variant="p.status === 'done' ? 'solid' : 'soft'" size="lg" @click="p.close()">{{ t(p.status === 'done' ? 'common.done' : 'common.back') }}</UiButton>
+          <template v-else-if="p.status === 'done' || p.status === 'failed'">
+            <UiButton :variant="p.status === 'done' ? 'solid' : 'soft'" size="lg" @click="p.close()">{{ t(p.status === 'done' ? 'common.done' : 'common.back') }}</UiButton>
+            <UiButton v-if="p.keptIsoPath" variant="ghost" size="lg" :icon="mdiFolderOpenOutline" @click="revealKeptIso">{{ t('burn.revealKeptIso') }}</UiButton>
+          </template>
           <UiButton v-else-if="p.stopping" variant="danger" size="lg" disabled>{{ t('burn.stopping') }}</UiButton>
           <template v-else-if="confirmStop">
             <UiButton variant="ghost" size="lg" @click="confirmStop = false">{{ t('burn.continue') }}</UiButton>
@@ -101,7 +105,7 @@
 </template>
 
 <script setup lang="ts">
-import { mdiAlertOctagonOutline, mdiAlertOutline, mdiCheck, mdiCircleOutline, mdiClose, mdiFire, mdiProgressClock, mdiRestart, mdiStar, mdiStarOutline } from '@mdi/js'
+import { mdiAlertOctagonOutline, mdiAlertOutline, mdiCheck, mdiCircleOutline, mdiClose, mdiFire, mdiFolderOpenOutline, mdiProgressClock, mdiRestart, mdiStar, mdiStarOutline } from '@mdi/js'
 import { computed, ref, watch } from 'vue'
 import ContributeDialog from '../components/ContributeDialog.vue'
 import DrivePicker from '../components/DrivePicker.vue'
@@ -112,7 +116,7 @@ import UiDialog from '../components/UiDialog.vue'
 import UiIcon from '../components/UiIcon.vue'
 import UiSelect from '../components/UiSelect.vue'
 import UiSwitch from '../components/UiSwitch.vue'
-import { openInBrowser } from '../api'
+import { openInBrowser, revealPath } from '../api'
 import { ratingUrl } from '../catalog'
 import { canBurn } from '../disc'
 import { notifyError } from '../notices'
@@ -138,6 +142,14 @@ const sharing = ref(false)
 async function rate(score: number) {
   try {
     await openInBrowser(ratingUrl(rating.value!, score))
+  } catch (e) {
+    notifyError(String(e))
+  }
+}
+async function revealKeptIso() {
+  if (!p.keptIsoPath) return
+  try {
+    await revealPath(p.keptIsoPath)
   } catch (e) {
     notifyError(String(e))
   }

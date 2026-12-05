@@ -422,11 +422,17 @@ export async function call(cmd: string, a: Record<string, any>): Promise<unknown
     case 'koikatsu_launch':
       return null
     case 'cache_iso_path': return `/cache/${a.name}`
+    case 'iso_cache_info': return { dir: '/cache', files: 0, totalBytes: 0 }
+    case 'clear_cached_isos': return { files: 0, bytes: 0 }
     case 'burn_iso_to_drive':
       stop = false
+      if (a.performOpc !== false) {
+        emit('burn://progress', { phase: 'write', percent: 0, message: '校准激光功率 (OPC)…' })
+        await wait(300)
+      }
       for (let p = 0; p <= 100; p += 4) {
         if (stop) { stop = false; throw '已取消' }
-        emit('burn://progress', { percent: p, message: '正在写入' })
+        emit('burn://progress', { phase: 'write', percent: p, message: `写入数据 · ${a.speed ?? 4}.0x (${((a.speed ?? 4) * 1.385).toFixed(1)} MB/s)` })
         await wait(250)
       }
       globalThis.__mockDisc = 'written'

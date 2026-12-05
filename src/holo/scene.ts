@@ -207,9 +207,9 @@ export type HoloImage = Layer & { kind: 'picture'; colour: boolean; exposure?: n
 
 /** How a multi-frame sequence distributes its frames across the disc (`disc_core::holo::model3d::SequenceMultiplex`). */
 export type SequenceMultiplex = 'angle' | 'radialStrips' | 'hogelGrid' | 'sectors'
-export const SEQUENCE_MULTIPLEX_MODES: readonly SequenceMultiplex[] = ['angle', 'radialStrips', 'hogelGrid', 'sectors']
-export const DEFAULT_SEQUENCE_STRIP_MM = 0.6
-export const DEFAULT_SEQUENCE_SUPPRESSION = 0.45
+export const SEQUENCE_MULTIPLEX_MODES: readonly SequenceMultiplex[] = ['angle', 'hogelGrid', 'radialStrips', 'sectors']
+export const DEFAULT_SEQUENCE_STRIP_MM = 0.25
+export const DEFAULT_SEQUENCE_SUPPRESSION = 0.25
 
 /** A tilt-driven frame sequence placed on the disc (`disc_core::holo::model3d::SceneSequence`). */
 export type HoloSequence = Layer & {
