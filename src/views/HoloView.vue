@@ -563,7 +563,18 @@
                 :options="pictureColourOptions"
                 @update:model-value="setSelectedSequenceColour($event === 'colour')"
               />
+              <div class="motion-row">
+                <span class="small muted">{{ t('holo.seqMultiplex') }}</span>
+                <UiSelect
+                  :model-value="selectedSequence.multiplex ?? 'angle'"
+                  :label="t('holo.seqMultiplex')"
+                  :options="sequenceMultiplexOptions"
+                  @update:model-value="setSelectedSequenceMultiplex($event as SequenceMultiplex)"
+                />
+              </div>
+              <p class="hint">{{ t(sequenceMultiplexHints[selectedSequence.multiplex ?? 'angle']) }}</p>
               <UiSlider
+                v-if="(selectedSequence.multiplex ?? 'angle') !== 'sectors'"
                 :model-value="selectedSequence.tiltDeg"
                 :label="t('holo.tiltRange')"
                 :min="1"
@@ -573,6 +584,30 @@
                 :ends="[t('holo.tiltLow'), t('holo.tiltHigh')]"
                 @pointerdown="beginControlEdit"
                 @update:model-value="setSelectedSequenceTilt"
+              />
+              <UiSlider
+                v-if="selectedSequence.multiplex === 'radialStrips' || selectedSequence.multiplex === 'hogelGrid'"
+                :model-value="selectedSequence.stripWidthMm ?? DEFAULT_SEQUENCE_STRIP_MM"
+                :label="t('holo.seqStripWidth')"
+                :min="0.25"
+                :max="4"
+                :step="0.05"
+                :format="(x) => `${x.toFixed(2)} mm`"
+                :ends="[t('holo.seqStripFine'), t('holo.seqStripWide')]"
+                @pointerdown="beginControlEdit"
+                @update:model-value="setSelectedSequenceStripWidth"
+              />
+              <UiSlider
+                v-if="selectedSequence.multiplex === 'radialStrips' || selectedSequence.multiplex === 'hogelGrid'"
+                :model-value="selectedSequence.suppression ?? DEFAULT_SEQUENCE_SUPPRESSION"
+                :label="t('holo.seqSuppression')"
+                :min="0"
+                :max="2"
+                :step="0.05"
+                :format="(x) => x.toFixed(2)"
+                :ends="[t('holo.seqSuppressionLow'), t('holo.seqSuppressionHigh')]"
+                @pointerdown="beginControlEdit"
+                @update:model-value="setSelectedSequenceSuppression"
               />
               <UiSlider
                 :model-value="selectedSequence.exposure ?? DEFAULT_PICTURE_EXPOSURE"
@@ -1298,6 +1333,9 @@ import {
   type HoloInkStyle,
   DEFAULT_PARALLAX,
   DEFAULT_CROP_DEG,
+  DEFAULT_SEQUENCE_STRIP_MM,
+  DEFAULT_SEQUENCE_SUPPRESSION,
+  type SequenceMultiplex,
   type HoloItem,
   type HoloMaskCrop,
   type HoloMode,
@@ -1477,11 +1515,15 @@ function lookOf(q: HoloPosition): { mode: HoloMode; tiltDeg: number } {
   const mineModels = q.items.filter((o): o is HoloSceneObject => isModel(o) && o.visible)
   const mineSeqs = q.items.filter((seq): seq is HoloSequence => isSequence(seq) && seq.visible && seq.frames.length > 0)
   const selSeq = mineSeqs.find((seq) => seq.id === selectedImageId.value)
-  if (selSeq) return { mode: 'transform', tiltDeg: selSeq.tiltDeg || 8 }
+  if (selSeq) return selSeq.multiplex === 'sectors'
+    ? { mode: 'real', tiltDeg: DEFAULT_TRANSFORM_TILT_DEG }
+    : { mode: 'transform', tiltDeg: selSeq.tiltDeg || 8 }
   const selModel = mineModels.find((o) => o.id === selectedId.value)
   if (selModel) return { mode: selModel.mode, tiltDeg: tiltOf(selModel) }
   const firstSeq = mineSeqs[0]
-  if (firstSeq) return { mode: 'transform', tiltDeg: firstSeq.tiltDeg || 8 }
+  if (firstSeq) return firstSeq.multiplex === 'sectors'
+    ? { mode: 'real', tiltDeg: DEFAULT_TRANSFORM_TILT_DEG }
+    : { mode: 'transform', tiltDeg: firstSeq.tiltDeg || 8 }
   const chosen = mineModels.find((o) => o.mode === 'transform')
   return chosen ? { mode: chosen.mode, tiltDeg: tiltOf(chosen) } : { mode: 'real', tiltDeg: DEFAULT_TRANSFORM_TILT_DEG }
 }
@@ -1550,6 +1592,18 @@ const calcModeOptions = computed<UiSelectOption[]>(() => [
   { value: 'real', label: t('holo.calcModeReal') },
   { value: 'transform', label: t('holo.calcModeTransform') },
 ])
+const sequenceMultiplexOptions = computed<UiSelectOption[]>(() => [
+  { value: 'angle', label: t('holo.seqMultiplexAngle') },
+  { value: 'radialStrips', label: t('holo.seqMultiplexRadialStrips') },
+  { value: 'hogelGrid', label: t('holo.seqMultiplexHogelGrid') },
+  { value: 'sectors', label: t('holo.seqMultiplexSectors') },
+])
+const sequenceMultiplexHints: Record<SequenceMultiplex, string> = {
+  angle: 'holo.seqMultiplexHintAngle',
+  radialStrips: 'holo.seqMultiplexHintRadialStrips',
+  hogelGrid: 'holo.seqMultiplexHintHogelGrid',
+  sectors: 'holo.seqMultiplexHintSectors',
+}
 const motionPresetLabels: Record<MotionPresetId, string> = {
   none: 'holo.motionNone',
   spinY: 'holo.motionSpinY',
@@ -2438,6 +2492,11 @@ function toggleSeqPlay() {
 function scrubSeqFrame(v: number) {
   stopSeqPlay()
   previewT.value = v
+  const seq = selectedSequence.value
+  if (seq?.multiplex === 'sectors' && tab.value === 'preview' && seq.frames.length > 0) {
+    const idx = sequenceFrameIndex(seq)
+    lookTurn.value = wrapDeg(position.value.phiDeg + idx * (360 / seq.frames.length))
+  }
 }
 watch(selectedSequence, (seq) => {
   if (!seq) stopSeqPlay()
@@ -2519,7 +2578,17 @@ function removeImage(id: string) {
 
 async function addSequenceFrames(
   rawFrames: string[],
-  optsArg?: { name?: string; colour?: boolean; tiltDeg?: number; exposure?: number; firstAnalysis?: ArtworkAnalysis; sourceKey?: string },
+  optsArg?: {
+    name?: string
+    colour?: boolean
+    tiltDeg?: number
+    exposure?: number
+    multiplex?: SequenceMultiplex
+    stripWidthMm?: number
+    suppression?: number
+    firstAnalysis?: ArtworkAnalysis
+    sourceKey?: string
+  },
 ) {
   const frames = rawFrames.filter((f) => typeof f === 'string' && f.trim().length > 0)
   if (!frames.length) return
@@ -2557,6 +2626,13 @@ async function addSequenceFrames(
       colour: optsArg?.colour ?? false,
       ...(typeof optsArg?.exposure === 'number' && Number.isFinite(optsArg.exposure)
         ? { exposure: Math.min(1.5, Math.max(0.3, optsArg.exposure)) }
+        : {}),
+      ...(optsArg?.multiplex && optsArg.multiplex !== 'angle' ? { multiplex: optsArg.multiplex } : {}),
+      ...(typeof optsArg?.stripWidthMm === 'number' && Number.isFinite(optsArg.stripWidthMm)
+        ? { stripWidthMm: Math.min(4, Math.max(0.25, optsArg.stripWidthMm)) }
+        : {}),
+      ...(typeof optsArg?.suppression === 'number' && Number.isFinite(optsArg.suppression)
+        ? { suppression: Math.min(3, Math.max(0, optsArg.suppression)) }
         : {}),
       ...(optsArg?.sourceKey ? { sourceKey: optsArg.sourceKey } : {}),
     }
@@ -2622,6 +2698,30 @@ function setSelectedSequenceExposure(v: number) {
   const next = Math.round(v * 20) / 20
   if (next === DEFAULT_PICTURE_EXPOSURE) delete seq.exposure
   else seq.exposure = next
+}
+
+function setSelectedSequenceMultiplex(mode: SequenceMultiplex) {
+  const seq = selectedSequence.value
+  if (!seq || (seq.multiplex ?? 'angle') === mode) return
+  pushHistory()
+  if (mode === 'angle') delete seq.multiplex
+  else seq.multiplex = mode
+}
+
+function setSelectedSequenceStripWidth(v: number) {
+  const seq = selectedSequence.value
+  if (!seq) return
+  const next = Math.round(Math.min(4, Math.max(0.25, v)) * 20) / 20
+  if (next === DEFAULT_SEQUENCE_STRIP_MM) delete seq.stripWidthMm
+  else seq.stripWidthMm = next
+}
+
+function setSelectedSequenceSuppression(v: number) {
+  const seq = selectedSequence.value
+  if (!seq) return
+  const next = Math.round(Math.min(3, Math.max(0, v)) * 20) / 20
+  if (next === DEFAULT_SEQUENCE_SUPPRESSION) delete seq.suppression
+  else seq.suppression = next
 }
 
 /** A copy of a model, picture, or sequence, nudged aside so it can be told apart. */
@@ -4209,6 +4309,9 @@ async function handleBlenderImport(payload: BlenderImportPayload) {
       colour: payload.colour,
       tiltDeg: payload.tiltDeg,
       exposure: payload.exposure,
+      multiplex: payload.multiplex,
+      stripWidthMm: payload.stripWidthMm,
+      suppression: payload.suppression,
       firstAnalysis: payload.analysis,
       sourceKey: payload.sourceKey,
     })
@@ -4584,6 +4687,16 @@ async function handleSceneCommand(cmd: BlenderSceneCommand) {
       if (isSequence(target)) {
         if (typeof patch.visible === 'boolean') target.visible = patch.visible
         if (typeof patch.tiltDeg === 'number' && Number.isFinite(patch.tiltDeg)) target.tiltDeg = Math.min(30, Math.max(1, patch.tiltDeg))
+        if (patch.multiplex === 'angle') delete target.multiplex
+        else if (patch.multiplex === 'radialStrips' || patch.multiplex === 'hogelGrid' || patch.multiplex === 'sectors') {
+          target.multiplex = patch.multiplex
+        }
+        if (typeof patch.stripWidthMm === 'number' && Number.isFinite(patch.stripWidthMm)) {
+          target.stripWidthMm = Math.min(4, Math.max(0.25, patch.stripWidthMm))
+        }
+        if (typeof patch.suppression === 'number' && Number.isFinite(patch.suppression)) {
+          target.suppression = Math.min(3, Math.max(0, patch.suppression))
+        }
       }
     }
     if (typeof patch.positionId === 'string' || typeof patch.index === 'number') {

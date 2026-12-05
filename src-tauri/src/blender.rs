@@ -146,6 +146,12 @@ struct ImportPictureReq {
     #[serde(default)]
     exposure: Option<f64>,
     #[serde(default)]
+    multiplex: Option<String>,
+    #[serde(default)]
+    strip_width_mm: Option<f64>,
+    #[serde(default)]
+    suppression: Option<f64>,
+    #[serde(default)]
     source_key: Option<String>,
     #[serde(default)]
     live_update: Option<bool>,
@@ -168,6 +174,12 @@ struct ImportSequenceReq {
     tilt_deg: Option<f64>,
     #[serde(default)]
     exposure: Option<f64>,
+    #[serde(default)]
+    multiplex: Option<String>,
+    #[serde(default)]
+    strip_width_mm: Option<f64>,
+    #[serde(default)]
+    suppression: Option<f64>,
     #[serde(default)]
     source_key: Option<String>,
     #[serde(default)]
@@ -964,6 +976,15 @@ fn execute_import_picture(app: &AppHandle, req: ImportPictureReq) -> Result<Valu
     if let Some(exp) = req.exposure {
         payload["exposure"] = json!(exp);
     }
+    if let Some(ref mpx) = req.multiplex {
+        payload["multiplex"] = json!(mpx);
+    }
+    if let Some(sw) = req.strip_width_mm {
+        payload["stripWidthMm"] = json!(sw);
+    }
+    if let Some(sup) = req.suppression {
+        payload["suppression"] = json!(sup);
+    }
 
     let _ = app.emit("blender://import", &payload);
     if focus {
@@ -1017,6 +1038,15 @@ fn execute_import_sequence(app: &AppHandle, req: ImportSequenceReq) -> Result<Va
     }
     if let Some(exp) = req.exposure {
         payload["exposure"] = json!(exp);
+    }
+    if let Some(ref mpx) = req.multiplex {
+        payload["multiplex"] = json!(mpx);
+    }
+    if let Some(sw) = req.strip_width_mm {
+        payload["stripWidthMm"] = json!(sw);
+    }
+    if let Some(sup) = req.suppression {
+        payload["suppression"] = json!(sup);
     }
 
     let _ = app.emit("blender://import", &payload);
@@ -2115,6 +2145,9 @@ fn mcp_tools_list() -> Vec<Value> {
                     "colour": { "type": "boolean" },
                     "tiltDeg": { "type": "number" },
                     "exposure": { "type": "number" },
+                    "multiplex": { "type": "string", "enum": ["angle", "radialStrips", "hogelGrid", "sectors"], "description": "Sequence multiplexing mode: angle (carrier multiplexing) or H1-H2 spatial modes (radialStrips, hogelGrid, sectors)." },
+                    "stripWidthMm": { "type": "number", "minimum": 0.25, "maximum": 4.0, "description": "Radial strip width or hogel pitch in mm for spatial sequence modes." },
+                    "suppression": { "type": "number", "minimum": 0.0, "maximum": 3.0, "description": "Off-angle dark suppression weight for radialStrips / hogelGrid modes." },
                     "sourceKey": { "type": "string" },
                     "liveUpdate": { "type": "boolean" },
                     "focusWindow": { "type": "boolean" }
@@ -2150,6 +2183,9 @@ fn mcp_tools_list() -> Vec<Value> {
                             "tiltDeg": { "type": "number", "minimum": 0, "maximum": 30 },
                             "colour": { "type": "boolean" },
                             "exposure": { "type": "number", "minimum": 0.05, "maximum": 3 },
+                            "multiplex": { "type": "string", "enum": ["angle", "radialStrips", "hogelGrid", "sectors"] },
+                            "stripWidthMm": { "type": "number", "minimum": 0.25, "maximum": 4.0 },
+                            "suppression": { "type": "number", "minimum": 0.0, "maximum": 3.0 },
                             "style": {
                                 "type": "object",
                                 "properties": {

@@ -205,6 +205,12 @@ export interface HoloPosition {
 /** `exposure`: for a colour picture, target brightness scale; absent takes `DEFAULT_PICTURE_EXPOSURE`. */
 export type HoloImage = Layer & { kind: 'picture'; colour: boolean; exposure?: number; sourceKey?: string }
 
+/** How a multi-frame sequence distributes its frames across the disc (`disc_core::holo::model3d::SequenceMultiplex`). */
+export type SequenceMultiplex = 'angle' | 'radialStrips' | 'hogelGrid' | 'sectors'
+export const SEQUENCE_MULTIPLEX_MODES: readonly SequenceMultiplex[] = ['angle', 'radialStrips', 'hogelGrid', 'sectors']
+export const DEFAULT_SEQUENCE_STRIP_MM = 0.6
+export const DEFAULT_SEQUENCE_SUPPRESSION = 0.45
+
 /** A tilt-driven frame sequence placed on the disc (`disc_core::holo::model3d::SceneSequence`). */
 export type HoloSequence = Layer & {
   kind: 'sequence'
@@ -213,6 +219,9 @@ export type HoloSequence = Layer & {
   tiltDeg: number
   colour: boolean
   exposure?: number
+  multiplex?: SequenceMultiplex
+  stripWidthMm?: number
+  suppression?: number
   sourceKey?: string
 }
 
@@ -623,6 +632,12 @@ function asSequence(item: unknown): HoloSequence | null {
   l.path = frames[0]
   if (!l.id) l.id = makeSequenceId()
   const tiltDeg = typeof raw.tiltDeg === 'number' && Number.isFinite(raw.tiltDeg) ? Math.min(30, Math.max(1, raw.tiltDeg)) : 8
+  const multiplex: SequenceMultiplex | undefined =
+    raw.multiplex === 'radialStrips' || raw.multiplex === 'hogelGrid' || raw.multiplex === 'sectors'
+      ? raw.multiplex
+      : raw.multiplex === 'angle'
+        ? 'angle'
+        : undefined
   return {
     ...l,
     kind: 'sequence',
@@ -631,6 +646,13 @@ function asSequence(item: unknown): HoloSequence | null {
     tiltDeg,
     colour: !!raw.colour,
     ...(typeof raw.exposure === 'number' && Number.isFinite(raw.exposure) ? { exposure: Math.min(1.5, Math.max(0.3, raw.exposure)) } : {}),
+    ...(multiplex && multiplex !== 'angle' ? { multiplex } : {}),
+    ...(typeof raw.stripWidthMm === 'number' && Number.isFinite(raw.stripWidthMm)
+      ? { stripWidthMm: Math.min(4, Math.max(0.25, raw.stripWidthMm)) }
+      : {}),
+    ...(typeof raw.suppression === 'number' && Number.isFinite(raw.suppression)
+      ? { suppression: Math.min(3, Math.max(0, raw.suppression)) }
+      : {}),
     ...(typeof raw.sourceKey === 'string' && raw.sourceKey ? { sourceKey: raw.sourceKey } : {}),
   }
 }

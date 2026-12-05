@@ -6,6 +6,7 @@ import { isCd } from '../etaModel'
 import { notifyError } from '../notices'
 import { useComposition } from './composition'
 import type { DiscSizeCm } from '../holo/constants'
+import type { SequenceMultiplex } from '../holo/scene'
 import type { ArtworkAnalysis, DiscGeometryPreset, OpticalDriveInfo, PresetLook } from '../types'
 import type { BurnPlan } from './process'
 
@@ -44,6 +45,9 @@ export type BlenderImportPayload =
       colour?: boolean
       tiltDeg?: number
       exposure?: number
+      multiplex?: SequenceMultiplex
+      stripWidthMm?: number
+      suppression?: number
       analysis?: ArtworkAnalysis
       sourceKey?: string
       liveUpdate?: boolean

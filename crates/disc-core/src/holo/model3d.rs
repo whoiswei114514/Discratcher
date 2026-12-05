@@ -790,6 +790,24 @@ pub struct Position {
     pub items: Vec<Item>,
 }
 
+/// How a multi-frame sequence distributes its frames across the disc.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SequenceMultiplex {
+    /// Original angle/carrier multiplexing: every cell solves all views simultaneously.
+    #[default]
+    Angle,
+    /// H1-H2-style radial concentric micro-strips: each radial ring strip encodes one frame
+    /// tuned to its target tilt angle with dark suppression at other angles.
+    RadialStrips,
+    /// H1-H2-style 2D micro-hogel grid: 2D spatial blocks partition frames across the area,
+    /// each cell encoding one frame + off-angle dark suppression.
+    HogelGrid,
+    /// Macro azimuth sectors: N disjoint angular wedges around the disc, each solved at 100%
+    /// sync-frame density for its viewing rotation angle (zero 1/N brightness split).
+    Sectors,
+}
+
 /// An animated image sequence placed on a viewing position, revealed across tilt.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -810,6 +828,15 @@ pub struct SceneSequence {
     pub colour: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure: Option<f64>,
+    /// Multiplexing strategy: classic angle multiplexing or H1-H2 spatial multiplexing modes.
+    #[serde(default)]
+    pub multiplex: SequenceMultiplex,
+    /// Spatial strip width or hogel pitch in mm for `RadialStrips` / `HogelGrid` (default 0.6 mm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip_width_mm: Option<f64>,
+    /// Off-angle dark suppression weight for spatial modes (`0.0..3.0`, default 0.45).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppression: Option<f64>,
     /// Optional external live-link source key (e.g. Blender workspace sync).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_key: Option<String>,
