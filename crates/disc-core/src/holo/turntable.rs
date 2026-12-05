@@ -76,6 +76,9 @@ pub const DEFAULT_SEQUENCE_SUPPRESSION: f64 = 0.25;
 /// Physical peak reflectance range over which dead-zone cells feather smoothly to background.
 const DEAD_ZONE_REACH_LO: f64 = 0.02;
 const DEAD_ZONE_REACH_HI: f64 = 0.08;
+/// Nominal tangential diffraction parameter |g_t| range over which dead-zone cells feather to background.
+const DEAD_ZONE_GT_LO: f64 = 0.04;
+const DEAD_ZONE_GT_HI: f64 = 0.085;
 /// Cross-pitch spread (+-deg) and weight to reject cells whose hue shifts rapidly with head pitch.
 const ROBUST_PITCH_DEG: f64 = 0.5;
 const ROBUST_PITCH_WEIGHT: f64 = 0.25;
@@ -111,9 +114,34 @@ fn bg_onehot(k: usize, bg: usize) -> Vec<f32> {
     v
 }
 
+#[derive(Default)]
+struct GtTracker {
+    nom: f64,
+    all: f64,
+    has_nom: bool,
+}
+
+impl GtTracker {
+    #[inline]
+    fn record(&mut self, gt: f64, weight: f64) {
+        let abs_gt = gt.abs();
+        self.all = self.all.max(abs_gt);
+        if weight >= 0.5 {
+            self.nom = self.nom.max(abs_gt);
+            self.has_nom = true;
+        }
+    }
+
+    #[inline]
+    fn effective(&self) -> f64 {
+        if self.has_nom { self.nom } else { self.all }
+    }
+}
+
 #[inline]
-fn feather_to_bg(w: &mut [f32], bg: usize, reach: f64) {
-    let beta = smoothstep(DEAD_ZONE_REACH_LO, DEAD_ZONE_REACH_HI, reach) as f32;
+fn feather_to_bg(w: &mut [f32], bg: usize, reach: f64, abs_gt: f64) {
+    let beta = (smoothstep(DEAD_ZONE_REACH_LO, DEAD_ZONE_REACH_HI, reach)
+        * smoothstep(DEAD_ZONE_GT_LO, DEAD_ZONE_GT_HI, abs_gt)) as f32;
     if beta >= 1.0 || bg >= w.len() {
         return;
     }
@@ -603,8 +631,10 @@ fn solve_patch_with_bg(
                 }
             };
             let mut cell_max_reach = 0.0f64;
+            let mut cell_max_abs_gt = 0.0f64;
             for (v, (eye, lamp)) in poses.iter().enumerate() {
                 let (gt, gr) = scene::g_at(&scene::Scene { light_mm: *lamp, camera_mm: *eye, ..Default::default() }, x, y);
+                cell_max_abs_gt = cell_max_abs_gt.max(gt.abs());
                 let cols: Vec<[f32; 3]> = (0..k).map(|j| resp.at(j, gt, gr)).collect();
                 let py = luma(cols[plain]);
                 for &col in &cols {
@@ -648,7 +678,7 @@ fn solve_patch_with_bg(
                 }
             }
             if let Some(bg_idx) = bg {
-                if cell_max_reach <= DEAD_ZONE_REACH_LO {
+                if cell_max_reach <= DEAD_ZONE_REACH_LO || cell_max_abs_gt <= DEAD_ZONE_GT_LO {
                     return bg_onehot(k, bg_idx);
                 }
             }
@@ -659,7 +689,7 @@ fn solve_patch_with_bg(
             }
             let mut w: Vec<f32> = design::solve_simplex_qp(&g, &h, k).into_iter().map(|v| v as f32).collect();
             if let Some(bg_idx) = bg {
-                feather_to_bg(&mut w, bg_idx, cell_max_reach);
+                feather_to_bg(&mut w, bg_idx, cell_max_reach, cell_max_abs_gt);
             }
             w
         })
@@ -736,8 +766,10 @@ fn solve_patch_rgb_with_bg(
                 }
             };
             let mut cell_max_reach = 0.0f64;
+            let mut cell_max_abs_gt = 0.0f64;
             for (v, (eye, lamp)) in poses.iter().enumerate() {
                 let (gt, gr) = scene::g_at(&scene::Scene { light_mm: *lamp, camera_mm: *eye, ..Default::default() }, x, y);
+                cell_max_abs_gt = cell_max_abs_gt.max(gt.abs());
                 let cols: Vec<[f32; 3]> = (0..k).map(|j| resp.at(j, gt, gr)).collect();
                 let plain_y = luma(cols[plain]);
                 for &col in &cols {
@@ -786,7 +818,7 @@ fn solve_patch_rgb_with_bg(
                 }
             }
             if let Some(bg_idx) = bg {
-                if cell_max_reach <= DEAD_ZONE_REACH_LO {
+                if cell_max_reach <= DEAD_ZONE_REACH_LO || cell_max_abs_gt <= DEAD_ZONE_GT_LO {
                     return bg_onehot(k, bg_idx);
                 }
             }
@@ -797,7 +829,7 @@ fn solve_patch_rgb_with_bg(
             }
             let mut w: Vec<f32> = design::solve_simplex_qp(&g, &h, k).into_iter().map(|v| v as f32).collect();
             if let Some(bg_idx) = bg {
-                feather_to_bg(&mut w, bg_idx, cell_max_reach);
+                feather_to_bg(&mut w, bg_idx, cell_max_reach, cell_max_abs_gt);
             }
             w
         })
@@ -996,12 +1028,14 @@ fn solve_colour_cell_hybrid(
     let mut row = vec![0.0f64; k];
     let mut dark_rows: Vec<(f64, Vec<[f64; 3]>)> = Vec::with_capacity(dark_poses.len());
     let mut dark_max_reach = 0.0f64;
+    let mut dark_gt = GtTracker::default();
     for &(pose, weight) in dark_poses {
         if weight <= 1e-9 {
             continue;
         }
         let sc = scene::Scene { light_mm: pose.1, camera_mm: pose.0, ..Default::default() };
         let (gt, gr) = scene::g_at(&sc, x, y);
+        dark_gt.record(gt, weight);
         let pl = resp.at(plain, gt, gr);
         let pl_f64 = [pl[0] as f64, pl[1] as f64, pl[2] as f64];
         let mut rgb_cols = Vec::with_capacity(k);
@@ -1035,7 +1069,8 @@ fn solve_colour_cell_hybrid(
     }
 
     if lit_targets.is_empty() {
-        if dark_max_reach <= DEAD_ZONE_REACH_LO {
+        let dark_max_gt = dark_gt.effective();
+        if dark_max_reach <= DEAD_ZONE_REACH_LO || dark_max_gt <= DEAD_ZONE_GT_LO {
             return bg_onehot(k, bg);
         }
         for j in 0..k {
@@ -1043,7 +1078,7 @@ fn solve_colour_cell_hybrid(
         }
         let h_zero = vec![0.0f64; k];
         let mut w: Vec<f32> = design::solve_simplex_qp(&g_dark, &h_zero, k).into_iter().map(|v| v as f32).collect();
-        feather_to_bg(&mut w, bg, dark_max_reach);
+        feather_to_bg(&mut w, bg, dark_max_reach, dark_max_gt);
         return w;
     }
 
@@ -1051,8 +1086,10 @@ fn solve_colour_cell_hybrid(
     let mut cols: Vec<[f64; 3]> = Vec::with_capacity(n_lit * k);
     let mut eff_w: Vec<f64> = Vec::with_capacity(n_lit);
     let mut cell_max_reach = 0.0f64;
+    let mut lit_gt = GtTracker::default();
     for &((eye, lamp), w_pose, _) in lit_targets {
         let (gt, gr) = scene::g_at(&scene::Scene { light_mm: lamp, camera_mm: eye, ..Default::default() }, x, y);
+        lit_gt.record(gt, w_pose);
         let pl = resp.at(plain, gt, gr);
         let mut max_reach = 0.0f64;
         for j in 0..k {
@@ -1075,7 +1112,8 @@ fn solve_colour_cell_hybrid(
         eff_w.push(w_pose * (max_reach / 0.12).clamp(0.0, 1.0));
     }
 
-    if cell_max_reach <= DEAD_ZONE_REACH_LO {
+    let eff_gt = lit_gt.effective();
+    if cell_max_reach <= DEAD_ZONE_REACH_LO || eff_gt <= DEAD_ZONE_GT_LO {
         return bg_onehot(k, bg);
     }
 
@@ -1216,7 +1254,7 @@ fn solve_colour_cell_hybrid(
     }
 
     let mut out: Vec<f32> = w.into_iter().map(|v| v as f32).collect();
-    feather_to_bg(&mut out, bg, cell_max_reach);
+    feather_to_bg(&mut out, bg, cell_max_reach, eff_gt);
     out
 }
 
@@ -1241,8 +1279,10 @@ fn solve_colour_cell_poses(
     let mut cols: Vec<[f64; 3]> = Vec::with_capacity(n_poses * k);
     let mut eff_w: Vec<f64> = Vec::with_capacity(n_poses);
     let mut cell_max_reach = 0.0f64;
+    let mut pose_gt = GtTracker::default();
     for &((eye, lamp), w_pose, _) in pose_targets {
         let (gt, gr) = scene::g_at(&scene::Scene { light_mm: lamp, camera_mm: eye, ..Default::default() }, x, y);
+        pose_gt.record(gt, w_pose);
         let pl = resp.at(plain, gt, gr);
         let mut max_reach = 0.0f64;
         for j in 0..k {
@@ -1267,8 +1307,9 @@ fn solve_colour_cell_poses(
         });
     }
 
+    let eff_gt = pose_gt.effective();
     if let Some(bg_idx) = bg {
-        if cell_max_reach <= DEAD_ZONE_REACH_LO {
+        if cell_max_reach <= DEAD_ZONE_REACH_LO || eff_gt <= DEAD_ZONE_GT_LO {
             return bg_onehot(k, bg_idx);
         }
     }
@@ -1416,7 +1457,7 @@ fn solve_colour_cell_poses(
 
     let mut out: Vec<f32> = w.into_iter().map(|v| v as f32).collect();
     if let Some(bg_idx) = bg {
-        feather_to_bg(&mut out, bg_idx, cell_max_reach);
+        feather_to_bg(&mut out, bg_idx, cell_max_reach, eff_gt);
     }
     out
 }
@@ -1450,9 +1491,11 @@ fn solve_mono_cell_hybrid(
 
     let w_sum: f64 = targets.iter().map(|t| t.1).sum::<f64>().max(1e-12);
     let mut cell_max_reach = 0.0f64;
+    let mut target_gt = GtTracker::default();
     for &(pose, weight, target_lin) in targets {
         let sw = (weight / w_sum).sqrt();
         let (gt, gr) = scene::g_at(&scene::Scene { light_mm: pose.1, camera_mm: pose.0, ..Default::default() }, x, y);
+        target_gt.record(gt, weight);
         let cols: Vec<[f32; 3]> = (0..k).map(|j| resp.at(j, gt, gr)).collect();
         let py = luma(cols[plain]);
         for &col in &cols {
@@ -1473,7 +1516,8 @@ fn solve_mono_cell_hybrid(
         }
     }
 
-    if cell_max_reach <= DEAD_ZONE_REACH_LO {
+    let eff_gt = target_gt.effective();
+    if cell_max_reach <= DEAD_ZONE_REACH_LO || eff_gt <= DEAD_ZONE_GT_LO {
         return bg_onehot(k, bg);
     }
 
@@ -1496,7 +1540,7 @@ fn solve_mono_cell_hybrid(
         }
     }
     let mut w: Vec<f32> = design::solve_simplex_qp(&g, &h, k).into_iter().map(|w| w as f32).collect();
-    feather_to_bg(&mut w, bg, cell_max_reach);
+    feather_to_bg(&mut w, bg, cell_max_reach, eff_gt);
     w
 }
 
@@ -4257,20 +4301,20 @@ mod tests {
         let overhead_lamp = [0.0, 150.0, 350.0];
         let (e_neg, l_neg) = tilted_eye_and_lamp(&opts, overhead_lamp, (-5.0f64).to_radians(), 0.0);
         let (e_pos, l_pos) = tilted_eye_and_lamp(&opts, overhead_lamp, 5.0f64.to_radians(), 0.0);
-        // Pitch around X preserves x = 0 symmetry while sweeping disc y and |g_t| at 12h (0, -41).
+        // Pitch around X preserves x = 0 symmetry while sweeping disc y and |g_t| at 3h (41, 0).
         assert!(e_neg[0].abs() < 1e-6 && e_pos[0].abs() < 1e-6, "overhead tilt must stay in yz plane");
-        let (gt_neg, _) = scene::g_at(&scene::Scene { light_mm: l_neg, camera_mm: e_neg, ..Default::default() }, 0.0, -41.0);
-        let (gt_pos, _) = scene::g_at(&scene::Scene { light_mm: l_pos, camera_mm: e_pos, ..Default::default() }, 0.0, -41.0);
+        let (gt_neg, _) = scene::g_at(&scene::Scene { light_mm: l_neg, camera_mm: e_neg, ..Default::default() }, 41.0, 0.0);
+        let (gt_pos, _) = scene::g_at(&scene::Scene { light_mm: l_pos, camera_mm: e_pos, ..Default::default() }, 41.0, 0.0);
         assert!(
             (gt_neg.abs() - gt_pos.abs()).abs() > 0.15,
-            "overhead pitch must sweep |g_t| along 12h/6h: neg={gt_neg:.3} pos={gt_pos:.3}"
+            "overhead pitch must sweep |g_t| along 3h/9h: neg={gt_neg:.3} pos={gt_pos:.3}"
         );
-        // And left/right binocular offsets at 12h must have identical |g_t|!
+        // And left/right binocular offsets at 3h must have identical |g_t|!
         let (e_l, l_l) = eye_and_lamp(&opts, overhead_lamp, -EYE_HALF_MM, 0.0);
         let (e_r, l_r) = eye_and_lamp(&opts, overhead_lamp, EYE_HALF_MM, 0.0);
-        let (gt_l, _) = scene::g_at(&scene::Scene { light_mm: l_l, camera_mm: e_l, ..Default::default() }, 0.0, -41.0);
-        let (gt_r, _) = scene::g_at(&scene::Scene { light_mm: l_r, camera_mm: e_r, ..Default::default() }, 0.0, -41.0);
-        assert!((gt_l.abs() - gt_r.abs()).abs() < 0.02, "overhead binocular |g_t| must match at 12h: L={gt_l:.3} R={gt_r:.3}");
+        let (gt_l, _) = scene::g_at(&scene::Scene { light_mm: l_l, camera_mm: e_l, ..Default::default() }, 41.0, 0.0);
+        let (gt_r, _) = scene::g_at(&scene::Scene { light_mm: l_r, camera_mm: e_r, ..Default::default() }, 41.0, 0.0);
+        assert!((gt_l.abs() - gt_r.abs()).abs() < 0.02, "overhead binocular |g_t| must match at 3h: L={gt_l:.3} R={gt_r:.3}");
     }
 
     #[test]
