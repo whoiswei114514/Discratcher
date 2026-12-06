@@ -14,7 +14,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::{Deref, DerefMut};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
@@ -226,10 +226,26 @@ impl Failure {
 fn format_write_failure(f: &Failure, lba: u32) -> String {
     let base = f.text(0x2A);
     if f.win32 == Some(ERROR_SEM_TIMEOUT) {
-        format!("{base}（LBA {lba}；USB 光驱桥接芯片等待超时或复位，请检查供电/USB 线缆并降低刻录倍速）")
-    } else {
-        format!("{base}（LBA {lba}）")
+        return format!("{base}（LBA {lba}；USB 光驱桥接芯片等待超时或复位，请检查供电/USB 线缆并降低刻录倍速）");
     }
+    if f.win32.is_none() {
+        match (f.sense_key, f.asc, f.ascq) {
+            (0x03, 0x0C, _) => {
+                return format!("{base}（LBA {lba}；光盘介质写入错误，常见于光驱中途激光功率校准 WOPC 失败、盘片染料批次不兼容、外接光驱 12V 供电不稳或倍速过高；建议开启 OPC、降低倍速、检查 12V 供电或更换盘片如 Verbatim AZO）");
+            }
+            (0x03, 0x73, _) => {
+                return format!("{base}（LBA {lba}；光盘功率校准区 PCA 写入失败或已满，请更换新的空白光盘）");
+            }
+            (0x04, _, _) => {
+                return format!("{base}（LBA {lba}；光驱硬件错误，请检查外接光驱 12V 供电或光头状态）");
+            }
+            (0x05, 0x21, 0x02) => {
+                return format!("{base}（LBA {lba}；写入地址无效，光驱可能已中止当前轨道或盘片状态异常）");
+            }
+            _ => {}
+        }
+    }
+    format!("{base}（LBA {lba}）")
 }
 
 fn command_name(op: u8) -> &'static str {
@@ -1126,9 +1142,49 @@ fn query_max_transfer_sectors(d: &WinDrive) -> u32 {
     if is_usb { 16 } else { 32 }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum OpcAction {
+    WaitReady,
+    RetryOnceAfterReady,
+    DeferAfterReserve,
+    UnsupportedSkip,
+    Fatal(String),
+}
+
+fn classify_opc_error(f: &Failure) -> OpcAction {
+    if f.in_progress() {
+        OpcAction::WaitReady
+    } else if f.write_busy() {
+        OpcAction::RetryOnceAfterReady
+    } else if f.is_sequence_error() {
+        OpcAction::DeferAfterReserve
+    } else if f.is_invalid_command() || (f.win32.is_none() && f.sense_key == 0x05 && f.asc == 0x26) {
+        OpcAction::UnsupportedSkip
+    } else if f.win32.is_none() && f.sense_key == 0x03 && f.asc == 0x73 {
+        OpcAction::Fatal(format!("光驱无法在这张盘上校准激光功率（{}）", f.text(0x54)))
+    } else if f.win32.is_none() && f.sense_key == 0x03 && f.asc == 0x0C {
+        OpcAction::Fatal(format!(
+            "光驱在激光功率校准 (OPC) 时写入失败（{}；盘片染料可能不兼容或光驱 12V 供电不稳）",
+            f.text(0x54)
+        ))
+    } else if f.win32.is_some() || matches!(f.sense_key, 0x03 | 0x04) {
+        OpcAction::Fatal(format!("激光功率校准 (OPC) 失败（{}）", f.text(0x54)))
+    } else {
+        OpcAction::UnsupportedSkip
+    }
+}
+
+fn dao_link_size_order(feature_0021_reply: Option<&[u8]>) -> [bool; 2] {
+    if feature_0021_reply.is_some_and(mmc::feature_0021_has_link_size_16) {
+        [true, false]
+    } else {
+        [false, true]
+    }
+}
+
 /// Runs explicit Optimum Power Calibration (`SEND OPC INFORMATION`, `0x54`). Returns `Ok(true)` if
 /// OPC completed or is unsupported, `Ok(false)` if the drive returned `05/2C` (Command Sequence Error)
-/// and wants `RESERVE TRACK` first, or `Err` on fatal OPC failure (`03/73`) / cancellation.
+/// and wants `RESERVE TRACK` first, or `Err` on fatal OPC failure / cancellation.
 fn run_opc(
     d: &mut WinDrive,
     cancel: &AtomicBool,
@@ -1144,21 +1200,30 @@ fn run_opc(
             }
         })
     };
-    match d.exec_with_timeout(&mmc::send_opc(true), None, 90) {
-        Ok(()) => {
-            wait_opc(d).map_err(DaoBurnError::Failed)?;
-            Ok(true)
+    for attempt in 0..2 {
+        match d.exec_with_timeout(&mmc::send_opc(true), None, 90) {
+            Ok(()) => {
+                wait_opc(d).map_err(DaoBurnError::Failed)?;
+                return Ok(true);
+            }
+            Err(f) => match classify_opc_error(&f) {
+                OpcAction::WaitReady => {
+                    wait_opc(d).map_err(DaoBurnError::Failed)?;
+                    return Ok(true);
+                }
+                OpcAction::RetryOnceAfterReady if attempt == 0 => {
+                    wait_opc(d).map_err(DaoBurnError::Failed)?;
+                }
+                OpcAction::RetryOnceAfterReady => {
+                    return Err(DaoBurnError::Failed(format!("激光功率校准 (OPC) 持续忙（{}）", f.text(0x54))));
+                }
+                OpcAction::DeferAfterReserve => return Ok(false),
+                OpcAction::UnsupportedSkip => return Ok(true),
+                OpcAction::Fatal(msg) => return Err(DaoBurnError::Failed(msg)),
+            },
         }
-        Err(f) if f.in_progress() => {
-            wait_opc(d).map_err(DaoBurnError::Failed)?;
-            Ok(true)
-        }
-        Err(f) if f.is_sequence_error() => Ok(false),
-        Err(f) if f.win32.is_none() && f.sense_key == 0x03 && f.asc == 0x73 => {
-            Err(DaoBurnError::Failed(format!("光驱无法在这张盘上校准激光功率（{}）", f.text(0x54))))
-        }
-        Err(_) => Ok(true),
     }
+    Ok(true)
 }
 
 /// Burns a blank single-layer `DVD-R` via direct SCSI MMC-5 Disc-at-Once (DAO).
@@ -1174,7 +1239,7 @@ fn burn_dvdr_dao(
     on_progress: &(dyn Fn(f64, &str) + Send + Sync),
 ) -> Result<(), DaoBurnError> {
     const WRITE_TIMEOUT_S: u32 = 300;
-    const BUFFER_POOL_COUNT: usize = 256;
+    const BUFFER_POOL_COUNT: usize = 512;
 
     {
         let mut probe = open_rw(drive_id).map_err(DaoBurnError::Failed)?;
@@ -1219,14 +1284,28 @@ fn burn_dvdr_dao(
     }
     on_progress(0.0, &format!("写入速度 {}x", (write_kbps as f64 / 138.5).round() / 10.0));
 
+    let mut mp_def = vec![0u8; 64];
+    if lock.0.exec(&mmc::mode_sense_10_defaults(0x05, mp_def.len() as u16), Some(&mut mp_def[..])).is_ok() {
+        if let Some(mut reset_page) = mmc::build_mode_page_05_reset(&mp_def) {
+            if let Ok(len) = u16::try_from(reset_page.len()) {
+                let _ = lock.0.exec_out(&mmc::mode_select_10(len), &mut reset_page, TIMEOUT_S);
+            }
+        }
+    }
+
+    let mut feat_0021 = [0u8; 32];
+    let feat_opt = lock.0
+        .exec(&mmc::get_config_feature(0x0021, feat_0021.len() as u16), Some(&mut feat_0021[..]))
+        .ok()
+        .map(|()| &feat_0021[..]);
+    let link_order = dao_link_size_order(feat_opt);
+
     let mut mp_buf = vec![0u8; 64];
     lock.0
         .exec(&mmc::mode_sense_10(0x05, mp_buf.len() as u16), Some(&mut mp_buf[..]))
         .map_err(|_| DaoBurnError::Unsupported)?;
     let mut dao_applied = false;
-    // Try standard MMC-5 DVD-R DAO (LS_V=0, FP=0, TrackMode=4, LinkSize=0) first; only fall back
-    // to link-size variant if a drive explicitly rejects it.
-    for with_link_size in [false, true] {
+    for with_link_size in link_order {
         let Some(mut dao_page) = mmc::build_mode_page_05_dao(&mp_buf, with_link_size) else {
             return Err(DaoBurnError::Unsupported);
         };
@@ -1280,10 +1359,23 @@ fn burn_dvdr_dao(
         let _ = recycle_tx.send(AlignedBuffer::new_zeroed(chunk_capacity));
     }
 
+    struct PrefillDoneGuard(Arc<(Mutex<(usize, bool)>, Condvar)>);
+    impl Drop for PrefillDoneGuard {
+        fn drop(&mut self) {
+            if let Ok(mut state) = self.0 .0.lock() {
+                state.1 = true;
+                self.0 .1.notify_all();
+            }
+        }
+    }
+
+    let prefill = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
     let reader_stop = Arc::new(AtomicBool::new(false));
     let reader_thread = {
         let reader_stop = reader_stop.clone();
+        let reader_prefill = prefill.clone();
         std::thread::spawn(move || {
+            let _prefill_done = PrefillDoneGuard(reader_prefill.clone());
             let mut reader = BufReader::with_capacity(4 << 20, file);
             let mut lba = 0u32;
             while lba < reserve_sectors && !reader_stop.load(Ordering::Relaxed) {
@@ -1311,10 +1403,31 @@ fn burn_dvdr_dao(
                 if tx.send(Ok((blocks, bytes, chunk))).is_err() {
                     return;
                 }
+                if let Ok(mut state) = reader_prefill.0.lock() {
+                    state.0 += 1;
+                    reader_prefill.1.notify_all();
+                }
                 lba += blocks;
             }
         })
     };
+
+    let total_chunks = reserve_sectors.div_ceil(chunk_sectors) as usize;
+    let prefill_target = total_chunks.min(128);
+    {
+        let prefill_deadline = Instant::now() + Duration::from_secs(2);
+        if let Ok(mut guard) = prefill.0.lock() {
+            while guard.0 < prefill_target && !guard.1 && !cancel.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                if now >= prefill_deadline {
+                    break;
+                }
+                let wait_for = (prefill_deadline - now).min(Duration::from_millis(50));
+                let res = prefill.1.wait_timeout(guard, wait_for).unwrap_or_else(|e| e.into_inner());
+                guard = res.0;
+            }
+        }
+    }
 
     let write_res: Result<(), DaoBurnError> = (|| {
         let mut last_report = Instant::now();
@@ -1533,6 +1646,74 @@ mod tests {
 
         let scsi_msg = format_write_failure(&Failure { scsi_status: 0x02, sense_key: 0x03, asc: 0x0C, ascq: 0x00, ..Default::default() }, 128);
         assert!(scsi_msg.contains("LBA 128"), "got: {scsi_msg}");
+        assert!(scsi_msg.contains("WOPC"), "got: {scsi_msg}");
         assert!(!scsi_msg.contains("USB"), "got: {scsi_msg}");
+
+        let pca_msg = format_write_failure(&Failure { scsi_status: 0x02, sense_key: 0x03, asc: 0x73, ascq: 0x03, ..Default::default() }, 64);
+        assert!(pca_msg.contains("PCA"), "got: {pca_msg}");
+
+        let hw_msg = format_write_failure(&Failure { scsi_status: 0x02, sense_key: 0x04, asc: 0x00, ascq: 0x00, ..Default::default() }, 64);
+        assert!(hw_msg.contains("硬件"), "got: {hw_msg}");
+
+        let addr_msg = format_write_failure(&Failure { scsi_status: 0x02, sense_key: 0x05, asc: 0x21, ascq: 0x02, ..Default::default() }, 66_800);
+        assert!(addr_msg.contains("地址无效"), "got: {addr_msg}");
+    }
+
+    #[test]
+    fn dao_link_size_order_prefers_16_when_advertised_by_feature_0021() {
+        let real_feat: [u8; 20] = [
+            0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x11,
+            0x00, 0x21, 0x0D, 0x08, 0x01, 0x00, 0x07, 0x02,
+            0x01, 0x10, 0x00, 0x00,
+        ];
+        assert_eq!(dao_link_size_order(Some(&real_feat)), [true, false]);
+        assert_eq!(dao_link_size_order(None), [false, true]);
+        let mut without_16 = real_feat;
+        without_16[17] = 0x07;
+        assert_eq!(dao_link_size_order(Some(&without_16)), [false, true]);
+    }
+
+    #[test]
+    fn classify_opc_error_distinguishes_retryable_deferred_unsupported_and_fatal() {
+        assert_eq!(
+            classify_opc_error(&Failure { sense_key: 0x02, asc: 0x04, ascq: 0x08, ..Default::default() }),
+            OpcAction::WaitReady
+        );
+        assert_eq!(
+            classify_opc_error(&Failure { scsi_status: SCSI_STATUS_BUSY, ..Default::default() }),
+            OpcAction::RetryOnceAfterReady
+        );
+        assert_eq!(
+            classify_opc_error(&Failure { sense_key: 0x02, asc: 0x04, ascq: 0x00, ..Default::default() }),
+            OpcAction::RetryOnceAfterReady
+        );
+        assert_eq!(
+            classify_opc_error(&Failure { sense_key: 0x05, asc: 0x2C, ascq: 0x00, ..Default::default() }),
+            OpcAction::DeferAfterReserve
+        );
+        assert_eq!(
+            classify_opc_error(&Failure { sense_key: 0x05, asc: 0x20, ascq: 0x00, ..Default::default() }),
+            OpcAction::UnsupportedSkip
+        );
+        assert_eq!(
+            classify_opc_error(&Failure { sense_key: 0x05, asc: 0x26, ascq: 0x00, ..Default::default() }),
+            OpcAction::UnsupportedSkip
+        );
+        assert!(matches!(
+            classify_opc_error(&Failure { sense_key: 0x03, asc: 0x73, ascq: 0x03, ..Default::default() }),
+            OpcAction::Fatal(_)
+        ));
+        assert!(matches!(
+            classify_opc_error(&Failure { sense_key: 0x03, asc: 0x0C, ascq: 0x00, ..Default::default() }),
+            OpcAction::Fatal(_)
+        ));
+        assert!(matches!(
+            classify_opc_error(&Failure { sense_key: 0x04, asc: 0x00, ascq: 0x00, ..Default::default() }),
+            OpcAction::Fatal(_)
+        ));
+        assert!(matches!(
+            classify_opc_error(&Failure { win32: Some(ERROR_SEM_TIMEOUT), ..Default::default() }),
+            OpcAction::Fatal(_)
+        ));
     }
 }

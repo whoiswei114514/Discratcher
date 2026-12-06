@@ -544,14 +544,18 @@ pub mod mmc {
         [0x5A, 0, page & 0x3F, 0, 0, 0, 0, l[0], l[1], 0]
     }
 
+    /// Queries the firmware default values (`PC = 10b`) for a Mode Page via MODE SENSE(10).
+    pub fn mode_sense_10_defaults(page: u8, len: u16) -> [u8; 10] {
+        let l = len.to_be_bytes();
+        [0x5A, 0, 0x80 | (page & 0x3F), 0, 0, 0, 0, l[0], l[1], 0]
+    }
+
     pub fn mode_select_10(len: u16) -> [u8; 10] {
         let l = len.to_be_bytes();
         [0x55, 0x10, 0, 0, 0, 0, 0, l[0], l[1], 0]
     }
 
-    /// Rebuilds Mode Page 0x05 (Write Parameters) from a MODE SENSE(10) reply for
-    /// single-session Mode-1 DVD-R Disc-at-Once (WriteType=2, BUFE=1).
-    pub fn build_mode_page_05_dao(mode_sense_reply: &[u8], with_link_size: bool) -> Option<Vec<u8>> {
+    fn copy_mode_page_05(mode_sense_reply: &[u8]) -> Option<(Vec<u8>, usize)> {
         if mode_sense_reply.len() < 8 {
             return None;
         }
@@ -567,6 +571,19 @@ pub mod mmc {
         let mut out = vec![0u8; 8 + 2 + page_len];
         out[8..].copy_from_slice(&mode_sense_reply[p..p + 2 + page_len]);
         out[8] = 0x05;
+        Some((out, page_len))
+    }
+
+    /// Rebuilds Mode Page 0x05 (Write Parameters) unchanged from a `MODE SENSE(10) PC=10b`
+    /// default-values reply so a drive starts from a clean default state before DAO setup.
+    pub fn build_mode_page_05_reset(mode_sense_reply: &[u8]) -> Option<Vec<u8>> {
+        copy_mode_page_05(mode_sense_reply).map(|(out, _)| out)
+    }
+
+    /// Rebuilds Mode Page 0x05 (Write Parameters) from a MODE SENSE(10) reply for
+    /// single-session Mode-1 DVD-R Disc-at-Once (WriteType=2, BUFE=1).
+    pub fn build_mode_page_05_dao(mode_sense_reply: &[u8], with_link_size: bool) -> Option<Vec<u8>> {
+        let (mut out, page_len) = copy_mode_page_05(mode_sense_reply)?;
         if with_link_size {
             out[10] = 0x62;
             out[11] = 0x25;
@@ -585,6 +602,29 @@ pub mod mmc {
             }
         }
         Some(out)
+    }
+
+    /// Queries a single MMC feature descriptor via GET CONFIGURATION (`RT = 0x02`).
+    pub fn get_config_feature(feature: u16, len: u16) -> [u8; 10] {
+        let f = feature.to_be_bytes();
+        let l = len.to_be_bytes();
+        [0x46, 0x02, f[0], f[1], 0, 0, 0, l[0], l[1], 0]
+    }
+
+    /// Checks whether a GET CONFIGURATION reply for Feature `0x0021` (Incremental Streaming
+    /// Writable) is marked Current and advertises ECC-block Link Size `16`.
+    pub fn feature_0021_has_link_size_16(reply: &[u8]) -> bool {
+        if reply.len() < 16 {
+            return false;
+        }
+        let feature = u16::from_be_bytes([reply[8], reply[9]]);
+        let current = (reply[10] & 0x01) != 0;
+        let add_len = reply[11] as usize;
+        if feature != 0x0021 || !current || add_len < 4 || 12 + add_len > reply.len() {
+            return false;
+        }
+        let num_link_sizes = (reply[15] as usize).min(add_len - 4);
+        16 + num_link_sizes <= reply.len() && reply[16..16 + num_link_sizes].contains(&16)
     }
 
     pub fn send_opc(do_opc: bool) -> [u8; 10] {
@@ -996,6 +1036,57 @@ pub mod mmc {
             let cap = [0x00, 0x0A, 0, 0, 0x00, 0x20, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00];
             assert_eq!(parse_buffer_capacity(&cap), Some((0x0020_0000, 0x0008_0000)));
             assert_eq!(parse_buffer_capacity(&[0u8; 8]), None);
+            assert_eq!(mode_sense_10_defaults(0x05, 64), [0x5A, 0, 0x85, 0, 0, 0, 0, 0, 64, 0]);
+            assert_eq!(get_config_feature(0x0021, 32), [0x46, 0x02, 0x00, 0x21, 0, 0, 0, 0, 32, 0]);
+        }
+
+        #[test]
+        fn resets_mode_page_05_from_defaults_and_detects_feature_0021_link_size_16() {
+            let mut def = vec![0u8; 60];
+            def[1] = 0x3A;
+            def[8] = 0x85;
+            def[9] = 0x32;
+            def[10] = 0x41;
+            def[11] = 0xC4;
+            def[12] = 0x08;
+            def[23] = 0x96;
+            let reset = build_mode_page_05_reset(&def).unwrap();
+            assert_eq!(reset.len(), 60);
+            assert_eq!(&reset[..8], &[0u8; 8]);
+            assert_eq!((reset[8], reset[9], reset[10], reset[11], reset[12], reset[23]), (0x05, 0x32, 0x41, 0xC4, 0x08, 0x96));
+
+            let mut def_bd = vec![0u8; 68];
+            def_bd[7] = 8;
+            def_bd[16] = 0x85;
+            def_bd[17] = 0x32;
+            def_bd[18] = 0x41;
+            def_bd[19] = 0xC4;
+            def_bd[20] = 0x08;
+            def_bd[31] = 0x96;
+            let reset_bd = build_mode_page_05_reset(&def_bd).unwrap();
+            assert_eq!(reset_bd.len(), 60);
+            assert_eq!((reset_bd[8], reset_bd[10], reset_bd[11], reset_bd[12], reset_bd[23]), (0x05, 0x41, 0xC4, 0x08, 0x96));
+
+            let real_feat: [u8; 20] = [
+                0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x11,
+                0x00, 0x21, 0x0D, 0x08, 0x01, 0x00, 0x07, 0x02,
+                0x01, 0x10, 0x00, 0x00,
+            ];
+            assert!(feature_0021_has_link_size_16(&real_feat));
+
+            let mut not_current = real_feat;
+            not_current[10] = 0x0C;
+            assert!(!feature_0021_has_link_size_16(&not_current));
+
+            let mut no_16 = real_feat;
+            no_16[17] = 0x07;
+            assert!(!feature_0021_has_link_size_16(&no_16));
+
+            let mut wrong_feat = real_feat;
+            wrong_feat[9] = 0x20;
+            assert!(!feature_0021_has_link_size_16(&wrong_feat));
+
+            assert!(!feature_0021_has_link_size_16(&real_feat[..12]));
         }
     }
 }
