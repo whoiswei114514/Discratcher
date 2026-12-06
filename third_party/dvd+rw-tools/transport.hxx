@@ -18,6 +18,8 @@
 //   (volume unlock/close -> exclusive unlock/close -> MCN restore/close).
 // - Decode both fixed (0x70/0x71) and descriptor (0x72/0x73) SCSI sense formats and
 //   reject short DATA_OUT transfers on WRITE CDBs (0x2A/0xAA/0x2E).
+// - Reset Mode Page 0x05 via best-effort MODE SENSE(10) PC=10b (0x85) -> MODE SELECT(10)
+//   before applying DAO/Incremental Write Parameters, and emit opt-in [SETUP] hex traces.
 //
 
 #if defined(__unix) || defined(__unix__)
@@ -1399,6 +1401,21 @@ static inline void win32_qpc_utc_bracket(LARGE_INTEGER *out_l, uint64_t *out_utc
     QueryPerformanceCounter(out_r);
 }
 
+static inline int win32_trace_mode(void)
+{
+    static int cached_mode = -1;
+    if (cached_mode < 0)
+    {	const char *tenv = getenv("DISCRATCHER_GROWISOFS_TRACE");
+	if (tenv == NULL || tenv[0] == '\0' || strcmp(tenv, "0") == 0)
+	    cached_mode = 0;
+	else if (strcmp(tenv, "all") == 0 || strcmp(tenv, "ALL") == 0 || strcmp(tenv, "2") == 0)
+	    cached_mode = 2;
+	else
+	    cached_mode = 1;
+    }
+    return cached_mode;
+}
+
 static WCHAR *win32_find_cdrom_interface_w(HANDLE vol_h)
 {
     DISCRATCHER_STORAGE_DEVICE_NUMBER target_sdn;
@@ -1761,10 +1778,10 @@ public:
 			}
     int associate (const char *file,const struct stat *ref=NULL)
     { char dev[32];
-	sprintf(dev,"%.*s\\",sizeof(dev)-2,file);
+	sprintf(dev,"%.*s\\",(int)(sizeof(dev)-2),file);
 	if (GetDriveType(dev)!=DRIVE_CDROM)
 	    return errno=EINVAL,0;
-	sprintf(dev,"\\\\.\\%.*s",sizeof(dev)-5,file);
+	sprintf(dev,"\\\\.\\%.*s",(int)(sizeof(dev)-5),file);
 	fd=CreateFile (dev,GENERIC_WRITE|GENERIC_READ,
 			   FILE_SHARE_READ|FILE_SHARE_WRITE,
 			   NULL,OPEN_EXISTING,0,NULL);
@@ -1795,6 +1812,10 @@ public:
     }
     unsigned char &operator()(size_t i)	{ return p.sense[i]; }
     unsigned char *sense()		{ return p.sense;    }
+    const unsigned char *sense_bytes() const { return p.sense; }
+    unsigned int sense_len() const	{ return last_sense_valid_ ? (unsigned int)p.spt.SenseInfoLength : 0U; }
+    const unsigned char *cdb_bytes() const { return p.spt.Cdb; }
+    unsigned int cdb_len() const	{ return (unsigned int)p.spt.CdbLength; }
     void timeout(int i)			{ p.spt.TimeOutValue=i; }
     int current_timeout() const		{ return (int)p.spt.TimeOutValue; }
     int last_io_ok() const		{ return last_io_ok_; }
@@ -1950,6 +1971,77 @@ public:
     int is_reload_needed (int not_used)
     {   return 0;   }
 };
+
+static inline void win32_bytes_to_hex(const unsigned char *src, size_t len, size_t max_bytes, char *dst, size_t dst_cap)
+{
+    if (dst_cap == 0) return;
+    if (src == NULL || len == 0)
+    {	snprintf(dst, dst_cap, "NONE");
+	return;
+    }
+    size_t n = (len < max_bytes) ? len : max_bytes;
+    size_t pos = 0;
+    for (size_t i = 0; i < n && (pos + 2) < dst_cap; i++)
+    {	snprintf(dst + pos, dst_cap - pos, "%02X", (unsigned int)src[i]);
+	pos += 2;
+    }
+    dst[pos] = '\0';
+}
+
+static inline void win32_log_setup_cmd(
+    const char *tag,
+    const Scsi_Command &cmd,
+    const unsigned char *payload,
+    size_t payload_len,
+    int errcode,
+    LARGE_INTEGER qpc_t0,
+    LARGE_INTEGER qpc_t1)
+{
+    if (win32_trace_mode() <= 0)
+	return;
+    DWORD saved_gle = GetLastError();
+    int saved_c_errno = *_errno();
+    LARGE_INTEGER qpc_l, qpc_r;
+    uint64_t end_utc = 0;
+    win32_qpc_utc_bracket(&qpc_l, &end_utc, &qpc_r);
+    int64_t since_ms = win32_qpc_since_epoch_ms(qpc_t1);
+    int64_t elapsed_ms = win32_qpc_delta_ms(qpc_t0, qpc_t1);
+    char cdb_hex[40];
+    char payload_hex[200];
+    char sense_hex[48];
+    char scsi_buf[16];
+
+    win32_bytes_to_hex(cmd.cdb_bytes(), (size_t)cmd.cdb_len(), 16, cdb_hex, sizeof(cdb_hex));
+    win32_bytes_to_hex(payload, payload_len, 96, payload_hex, sizeof(payload_hex));
+    if (cmd.last_sense_valid())
+	win32_bytes_to_hex(cmd.sense_bytes(), (size_t)cmd.sense_len(), 18, sense_hex, sizeof(sense_hex));
+    else
+	snprintf(sense_hex, sizeof(sense_hex), "NONE");
+
+    if (cmd.last_io_ok())
+	snprintf(scsi_buf, sizeof(scsi_buf), "0x%02x", (unsigned int)cmd.last_scsi_status());
+    else
+	snprintf(scsi_buf, sizeof(scsi_buf), "NA");
+
+    fprintf(stderr,
+	    "[SETUP] +%" PRId64 "ms %s cdb_hex=%s payload_len=%zu payload_hex=%s elapsed=%" PRId64 "ms err=0x%x scsi=%s win32=%lu sense=%s qpcL=%" PRId64 " utc100ns=%" PRIu64 " qpcR=%" PRId64 "\n",
+	    since_ms,
+	    tag,
+	    cdb_hex,
+	    payload_len,
+	    payload_hex,
+	    elapsed_ms,
+	    (unsigned int)errcode,
+	    scsi_buf,
+	    (unsigned long)cmd.last_win32_error(),
+	    sense_hex,
+	    (int64_t)qpc_l.QuadPart,
+	    end_utc,
+	    (int64_t)qpc_r.QuadPart);
+    fflush(stderr);
+    *_errno() = saved_c_errno;
+    SetLastError(saved_gle);
+}
 
 #elif defined(__APPLE__) && defined(__MACH__)
 //
@@ -2529,6 +2621,62 @@ static void page05_setup (Scsi_Command &cmd, unsigned short profile=0,
 	sperror ("READ TRACK INFORMATION",err), exit(FATAL_START(errno));
 
     // WRITE PAGE SETUP //
+    // Best-effort default Write Page (PC=10b, 0x85) reset before applying DAO/Incremental
+    // fields so stale Link/Packet/WriteType state from prior sessions is cleared cleanly
+    // (matches ImgBurn 5A 85 -> 55 reset; ignored if unit rejects PC=10b).
+    { unsigned char def_hdr[12];
+	cmd[0] = 0x5A;		// MODE SENSE(10)
+	cmd[1] = 0x08;		// "Disable Block Descriptors"
+	cmd[2] = 0x85;		// PC=10b (Default), "Write Page" (0x05)
+	cmd[8] = sizeof(def_hdr);
+	cmd[9] = 0;
+	if (cmd.transport(READ,def_hdr,sizeof(def_hdr)) == 0)
+	{   unsigned int def_len   = (def_hdr[0]<<8|def_hdr[1])+2;
+	    unsigned int def_bdlen = def_hdr[6]<<8|def_hdr[7];
+	    if (def_bdlen == 0 && def_len < (8+2+(unsigned int)def_hdr[9]))
+		def_len = 8+2+def_hdr[9];
+	    if (def_len >= (8+def_bdlen+14) && def_len <= 512)
+	    {	class autofree def05;
+		def05 = (unsigned char *)malloc(def_len);
+		if (def05 != NULL)
+		{   cmd[0] = 0x5A;
+		    cmd[1] = 0x08;
+		    cmd[2] = 0x85;
+		    cmd[7] = def_len>>8;
+		    cmd[8] = def_len;
+		    cmd[9] = 0;
+		    if (cmd.transport(READ,def05,def_len) == 0)
+		    {	def_len -= 2;
+			if (def_len < ((unsigned int)def05[0]<<8|def05[1]))
+			    def05[0] = def_len>>8, def05[1] = def_len;
+			def_len   = (def05[0]<<8|def05[1])+2;
+			def_bdlen = def05[6]<<8|def05[7];
+			if (def_len >= (8+def_bdlen+14))
+			{   unsigned int sel_len = def_len - def_bdlen;
+			    unsigned char *dp = def05 + 8 + def_bdlen;
+			    memset (dp-8,0,8);
+			    dp[0] &= 0x7F;
+			    cmd[0] = 0x55;	// MODE SELECT(10)
+			    cmd[1] = 0x10;	// conformant
+			    cmd[7] = sel_len>>8;
+			    cmd[8] = sel_len;
+			    cmd[9] = 0;
+#ifdef _WIN32
+			    LARGE_INTEGER r_t0, r_t1;
+			    win32_qpc_now(&r_t0);
+			    int r_err = cmd.transport(WRITE,dp-8,sel_len);
+			    win32_qpc_now(&r_t1);
+			    win32_log_setup_cmd("MODE_SELECT_05_RESET",cmd,dp-8,sel_len,r_err,r_t0,r_t1);
+#else
+			    (void)cmd.transport(WRITE,dp-8,sel_len);
+#endif
+			}
+		    }
+		}
+	    }
+	}
+    }
+
     cmd[0] = 0x5A;		// MODE SENSE
     cmd[1] = 0x08;		// "Disable Block Descriptors"
     cmd[2] = 0x05;		// "Write Page"
@@ -2654,7 +2802,17 @@ static void page05_setup (Scsi_Command &cmd, unsigned short profile=0,
     cmd[7] = len>>8;
     cmd[8] = len;
     cmd[9] = 0;
+#ifdef _WIN32
+    { LARGE_INTEGER m_t0, m_t1;
+      win32_qpc_now(&m_t0);
+      err = cmd.transport(WRITE,p-8,len);
+      win32_qpc_now(&m_t1);
+      win32_log_setup_cmd("MODE_SELECT_05",cmd,p-8,len,err,m_t0,m_t1);
+    }
+    if (err)
+#else
     if ((err=cmd.transport(WRITE,p-8,len)))
+#endif
 	sperror ("MODE SELECT",err), exit(FATAL_START(errno));
     // END OF WRITE PAGE SETUP //
 }

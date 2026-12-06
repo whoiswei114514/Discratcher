@@ -69,12 +69,12 @@ try {
     }
 
     $cObj = Join-Path $TempBuildDir "growisofs.o"
-    & $Gcc -O2 -D_WIN32 -D_WIN32_WINNT=0x0600 "-I$SrcDir" -c (Join-Path $SrcDir "growisofs.c") -o $cObj
+    & $Gcc -O2 -Wformat=2 -Werror=format-security -D_WIN32 -D_WIN32_WINNT=0x0600 "-I$SrcDir" -c (Join-Path $SrcDir "growisofs.c") -o $cObj
     if ($LASTEXITCODE -ne 0) { throw "gcc failed compiling growisofs.c ($LASTEXITCODE)" }
     $objs += $cObj
 
     $cppObj = Join-Path $TempBuildDir "growisofs_mmc.o"
-    & $Gxx -O2 -fno-exceptions -fpermissive -D_WIN32 -D_WIN32_WINNT=0x0600 "-I$SrcDir" -c (Join-Path $SrcDir "growisofs_mmc.cpp") -o $cppObj
+    & $Gxx -O2 -fno-exceptions -fpermissive -Wformat=2 -Werror=format-security -D_WIN32 -D_WIN32_WINNT=0x0600 "-I$SrcDir" -c (Join-Path $SrcDir "growisofs_mmc.cpp") -o $cppObj
     if ($LASTEXITCODE -ne 0) { throw "g++ failed compiling growisofs_mmc.cpp ($LASTEXITCODE)" }
     $objs += $cppObj
 

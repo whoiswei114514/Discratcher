@@ -8,6 +8,11 @@
  * - Emit QPC millisecond diagnostics on slow (>=500ms) or failed WRITE(10).
  * - Coordinate Win32 3-handle burn lock acquisition and ordered teardown across
  *   all finalize/_exit paths.
+ * - Match ImgBurn DVD-R DAO setup sequence: configure speed via SET STREAMING
+ *   (0xB6, unconditional with Tolerance=10b 0xAC 0x14 and exact WSD End LBA)
+ *   before Mode Page 0x05 setup and OPC.
+ * - Replace 40 Hz 0x20408 WRITE+0x5C+0x4A storm with quiet 250ms 6-byte
+ *   TEST UNIT READY polling and emit [SETUP] hex traces + test_write max_sectors.
  */
 #ifndef _LARGEFILE_SOURCE
 #define _LARGEFILE_SOURCE
@@ -99,7 +104,32 @@ static inline void win32_finalize_release_locks(void)
     ioctl_handle = (void *)-1;
     win32_release_burn_locks();
 }
+
+static inline int win32_env_flag(const char *name)
+{
+    const char *v = getenv(name);
+    return (v != NULL && v[0] != '\0' && strcmp(v, "0") != 0) ? 1 : 0;
+}
 #endif
+
+static unsigned int parse_test_max_sectors(void)
+{
+    if (!test_write)
+	return 0;
+    const char *m_env = getenv("DISCRATCHER_GROWISOFS_MAX_SECTORS");
+    if (m_env == NULL || m_env[0] == '\0')
+	return 0;
+    char *endp = NULL;
+    unsigned long long v = strtoull(m_env, &endp, 10);
+    if (endp == m_env || *endp != '\0' || v == 0ULL)
+	return 0;
+    if (v < 16ULL)
+	v = 16ULL;
+    v = (v + 15ULL) & ~15ULL;
+    if (v > 0x7FFFFF00ULL)
+	v = 0x7FFFFF00ULL;
+    return (unsigned int)v;
+}
 
 extern "C"
 int media_reload (char *name=NULL,struct stat *sb=NULL,unsigned int cap2k=0)
@@ -118,7 +148,26 @@ int media_reload (char *name=NULL,struct stat *sb=NULL,unsigned int cap2k=0)
 	{   cmd[0] = 0x1E;	// ALLOW MEDIA REMOVAL
 	    cmd[5] = 0;
 	    cmd.transport ();
-
+#ifdef _WIN32
+	    // MMC-5 §4.3.4.3 requires medium reload after DVD-R Test Write so the
+	    // drive clears simulated track state in RAM. When caller did NOT pass
+	    // "notray" (no_reload <= 0), cycle Eject -> Load cleanly on Windows too.
+	    if (test_write && no_reload <= 0)
+	    {	cmd[0] = 0x1B;	// START/STOP UNIT
+		cmd[4] = 0x2;	// "Eject"
+		cmd[5] = 0;
+		cmd.timeout(60);
+		if (cmd.transport() == 0 && no_reload == 0)
+		{   poll (NULL,0,1500);
+		    cmd[0] = 0x1B;	// START/STOP UNIT
+		    cmd[4] = 0x3;	// "Load"
+		    cmd[5] = 0;
+		    cmd.timeout(60);
+		    if (cmd.transport() == 0)
+			wait_for_unit (cmd);
+		}
+	    }
+#endif
 	    return (errno=0);
 	}
 #if !RELOAD_NEVER_NEEDED
@@ -497,10 +546,15 @@ float get_buffer_stats (void *fd)
 
 ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 { Scsi_Command		cmd(ioctl_handle);	/* screw first argument */
-  unsigned char		bcap[12];
   const unsigned char  *buff=(const unsigned char *)_buff;
-  unsigned int		lba,nbl,bsize,bfree;
+  unsigned int		lba,nbl;
   int			retries=0,errcode;
+  int			busy_active=0,busy_tur_polls=0;
+#ifdef _WIN32
+  LARGE_INTEGER		busy_qpc_t0 = { { 0, 0 } };
+#else
+  long			busy_start_ms=0;
+#endif
   static int		leadin_drain=-1;
 
     if (foff&0x7FFF || size&0x7FFF)	// 32K block size
@@ -597,19 +651,11 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 	// Sending them down as milliseconds is just safer...
 	//
 #ifdef _WIN32
-	{ static int trace_mode = -1;
-	    if (trace_mode < 0)
-	    {	const char *tenv = getenv("DISCRATCHER_GROWISOFS_TRACE");
-		if (tenv == NULL || tenv[0] == '\0' || strcmp(tenv, "0") == 0)
-		    trace_mode = 0;
-		else if (strcmp(tenv, "all") == 0 || strcmp(tenv, "2") == 0)
-		    trace_mode = 2;
-		else
-		    trace_mode = 1;
-	    }
+	{ int trace_mode = win32_trace_mode();
 	    int log_window = (trace_mode == 2) ||
 		(trace_mode == 1 &&
-		 (lba <= 512U || (lba >= 64000U && lba <= 70000U) ||
+		 (lba <= 672U || (lba >= 64000U && lba <= 70000U) ||
+		  (lba >= 83500U && lba <= 84200U) ||
 		  (lba >= 100700U && lba <= 100900U)));
 	    unsigned int wr_op = wrvfy ? 0x2EU : 0x2AU;
 	    const char *wr_name = wrvfy ? "WRITE_VERIFY(10)" : "WRITE(10)";
@@ -682,10 +728,33 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 	    SetLastError(saved_gle);
 	}
 	if (!errcode)
+	{   if (busy_active)
+	    {	DWORD saved_gle = GetLastError();
+		int saved_c_errno = *_errno();
+		LARGE_INTEGER busy_qpc_t1;
+		win32_qpc_now(&busy_qpc_t1);
+		int64_t since_ms = win32_qpc_since_epoch_ms(busy_qpc_t1);
+		int64_t busy_ms = win32_qpc_delta_ms(busy_qpc_t0, busy_qpc_t1);
+		fprintf (stderr,
+			 "[QPC +%" PRId64 "ms] BUSY_0x20408 LBA=%u(0x%x) waited=%" PRId64 "ms tur_polls=%d write_retries=%d\n",
+			 since_ms, lba, lba, busy_ms, busy_tur_polls, retries);
+		fflush (stderr);
+		*_errno() = saved_c_errno;
+		SetLastError(saved_gle);
+	    }
 	    break;
+	}
 #else
 	if (!(errcode=cmd.transport (WRITE,(void *)buff,size)))
+	{   if (busy_active)
+	    {	long busy_ms = (long)(getmsecs() - busy_start_ms);
+		fprintf (stderr,
+			 "[QPC] BUSY_0x20408 LBA=%u(0x%x) waited=%ldms tur_polls=%d write_retries=%d\n",
+			 lba, lba, busy_ms, busy_tur_polls, retries);
+		fflush (stderr);
+	    }
 	    break;
+	}
 #endif
 
 	//--- WRITE failed ---//
@@ -724,86 +793,62 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 #endif
 
 	if (errcode==0x20408)		// "LONG WRITE IN PROGRESS"
-	{   // Apparently only Pioneer units do this...
-	    if (velocity == 0)
-	    {	if (handle_events(cmd) & (1<<6))
-		    continue;
-		goto sync_cache;
-	    }
-
-	    cmd[0] = 0x5C;		// READ BUFFER CAPACITY
-	    cmd[8] = sizeof(bcap);
-	    cmd[9] = 0;
-	    { int bcap_err = cmd.transport (READ,bcap,sizeof(bcap));
-		if (bcap_err)
-		{
+	{   // Discratcher patch (2026-12-06): instead of re-sending 32 KB
+	    // WRITE(10) + 0x5C + 0x4A at ~40 Hz during Lead-In / WOPC busy
+	    // states, poll lightweight 6-byte TEST UNIT READY (0x00) every
+	    // 250ms and retry WRITE(10) only once TUR clears 0x20408/0x20407.
+	    if (!busy_active)
+	    {	busy_active = 1;
 #ifdef _WIN32
-		    if (!cmd.last_io_ok() || (bcap_err > 0 && (bcap_err & 0xF0000) == 0x60000))
-		    {	DWORD bcap_gle = GetLastError();
-			sperror ("READ BUFFER CAPACITY", bcap_err);
-			SetLastError (bcap_gle);
-			media_written = 0;
-			return -1;
-		    }
+		win32_qpc_now(&busy_qpc_t0);
 #else
-		    if (bcap_err > 0 && (bcap_err & 0xF0000) == 0x60000)
-		    {	sperror ("READ BUFFER CAPACITY", bcap_err);
-			media_written = 0;
-			return -1;
-		    }
+		busy_start_ms = (long)getmsecs();
 #endif
-		    bfree=0, bsize=buf_size;
+	    }
+	    if (leadin_drain > 0)
+		leadin_drain = -1;
+
+	    while (1)
+	    {	poll (NULL, 0, 250);
+		cmd[0] = 0;	// TEST UNIT READY (6-byte CDB)
+		cmd[5] = 0;	// Ensure CdbLength == 6!
+		cmd.timeout(60);
+		int tur_err = cmd.transport ();
+		busy_tur_polls++;
+#ifdef _WIN32
+		if (!cmd.last_io_ok() || (tur_err > 0 && (tur_err & 0xF0000) == 0x60000))
+		{   DWORD tur_gle = GetLastError();
+		    int tur_errno = *_errno();
+		    sperror ("TEST UNIT READY", tur_err);
+		    *_errno() = tur_errno;
+		    SetLastError (tur_gle);
+		    media_written = 0;
+		    return -1;
 		}
-		else
-		{   bsize = bcap[4]<<24|bcap[5]<<16|bcap[6]<<8|bcap[7];
-		    bfree = bcap[8]<<24|bcap[9]<<16|bcap[10]<<8|bcap[11];
-		    bsize /= 1024, bfree /= 1024;	// xlate to KB
+#else
+		if (tur_err > 0 && (tur_err & 0xF0000) == 0x60000)
+		{   sperror ("TEST UNIT READY", tur_err);
+		    media_written = 0;
+		    return -1;
 		}
-	    }
-	    // check for sanity and drain 1/2 of the buffer
-	    if (bsize < buf_size/2)	bsize = buf_size/2;
-	    else			bsize /= 2;
-	    if (bfree > bsize)		bfree = bsize;
-
-	    int msecs=0;
-
-	    if ((msecs=(bsize-bfree)*1000) > velocity)
-	    {	msecs /= velocity;
-		retries++;
-		if (leadin_drain) leadin_drain=-1;
-	    }
-	    else	// lots of free buffer reported?
-	    {	if (leadin_drain)
-		{   leadin_drain=-1;
-		    if ((handle_events(cmd) & (1<<6)))
-			continue;
-		    msecs = bsize*1000;
-		    msecs /= velocity;
+#endif
+		if (tur_err == 0x20408 || tur_err == 0x20407 || tur_err == 0x20401)
+		{   if (busy_tur_polls >= 2400) // 600s safety bound
+		    {	errcode = tur_err;
+			goto write_failed;
+		    }
+		    continue;
 		}
-		else if (!retries++)	continue;
-		// Pioneer units seem to return bogus values at high
-		// velocities now and then... I reserve for 4 ECC
-		// blocks, which is ~6 ms at 16x. But note that some
-		// OSes, Linux 2.4 among then, will nap for 10 or 20.
-		msecs = (4*32*1000)/velocity;
+		if (tur_err != 0)
+		{   errcode = tur_err;
+		    goto write_failed;
+		}
+		break;
 	    }
 
-	    // Retry values were increased because high-speed units
-	    // start recordings at only portion of velocity and it
-	    // takes more retries to write lead-in... Another common
-	    // reason for stucks are recalibrations at zone edges...
-	    if (retries > (is_dao?768:192))
-		fprintf (stderr,":-? the LUN appears to be stuck "
-				"writing LBA=%xh, keep retrying in %dms\n",
-				lba,msecs),
-		retries=1;
-
-	    if (msecs>=0)
-	    {	poll (NULL,0,msecs);
-		continue;
-	    }
-
-	    lba |= 0x80000000;		// signal insane bfree...
+	    if (++retries > 2400)
+		goto write_failed;
+	    continue;
 	}
 	else if (lba==0 && errcode==0x20401)	// "IN PROCESS OF BECOMING READY"
 	{   if ((handle_events(cmd) & (1<<6)))
@@ -845,6 +890,23 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 	    }
 	    lba |= 0x40000000;	// signal "can't SYNC CACHE"
 	}
+    write_failed:
+#ifdef _WIN32
+	if (busy_active)
+	{   DWORD saved_gle = GetLastError();
+	    int saved_c_errno = *_errno();
+	    LARGE_INTEGER busy_qpc_t1;
+	    win32_qpc_now(&busy_qpc_t1);
+	    int64_t since_ms = win32_qpc_since_epoch_ms(busy_qpc_t1);
+	    int64_t busy_ms = win32_qpc_delta_ms(busy_qpc_t0, busy_qpc_t1);
+	    fprintf (stderr,
+		     "[QPC +%" PRId64 "ms] BUSY_0x20408_FAIL LBA=%u(0x%x) waited=%" PRId64 "ms tur_polls=%d write_retries=%d err=0x%x\n",
+		     since_ms, lba, lba, busy_ms, busy_tur_polls, retries, (unsigned int)errcode);
+	    fflush (stderr);
+	    *_errno() = saved_c_errno;
+	    SetLastError(saved_gle);
+	}
+#endif
 	{ char cmdname[64];
 	    sprintf (cmdname,"WRITE@LBA=%xh",lba),
 	    sperror (cmdname,errcode);
@@ -1236,14 +1298,13 @@ static int pull_velocity (Scsi_Command &cmd,unsigned char *d)
 	    exit(FATAL_START(ENOMEM));
 
 	cmd[0]=0xAC;	// GET PERFORMANCE
-	cmd[1]=4;	// ask for "Overall Write Performance"
+	cmd[1]=0x14;	// Tolerance=10b + Write=1 ("Overall Write Performance")
 	cmd[8]=n>>8;
 	cmd[9]=n;	// real number of descriptors
 	cmd[10]=0;	// ask for descriptor in effect
 	cmd[11]=0;
 	if ((err=cmd.transport(READ,perf,len)))
-	    sperror ("GET CURRENT PERFORMANCE",err),
-	    exit (FATAL_START(errno));
+	    return -1;
 
 	// Pick the highest speed...
 	for (p=perf+8,len-=8;len;p+=16,len-=16)
@@ -1305,7 +1366,7 @@ static int set_speed_B6h (Scsi_Command &cmd,unsigned int dvdplus,
     do {
 	memset (d,0,sizeof(d));
 	cmd[0]=0xAC;		// GET PERFORMANCE
-	cmd[1]=4;		// ask for "Overall Write performance"
+	cmd[1]=0x14;		// Tolerance=10b + Write=1 ("Overall Write performance")
 	cmd[9]=1;
 	cmd[10]=0;		// ask for descriptor in effect
 	cmd[11]=0;
@@ -1368,24 +1429,32 @@ static int set_speed_B6h (Scsi_Command &cmd,unsigned int dvdplus,
 	    targetv=closestv;
 	    speed_factor=0.0;
 
-	    if (velocity==targetv)
-		break;	// already in shape, nothing to do...
-
+	    // Always send SET STREAMING (0xB6) unconditionally when -speed was
+	    // requested, even if Page 2A / 0xAC already reports targetv: drives
+	    // such as ASUS DRW-24D1ST (MT1882N) require an explicit 0xB6 with
+	    // exact WSD End LBA to arm CAV/OPC tables prior to Page 05 & 0x54.
 	    unsigned char pd[28];
 
 	    memset (pd,0,sizeof(pd));	// setup "Performance Descriptor"
 
 	    pd[0]=*(wsdp+closesti);	// copy "WRC" and other flags
-#if 0
-	    memset(pd+8,0xFF,4);
-#else	    // I might have to copy the value from current descriptor...
-	    unsigned int cap=get_2k_capacity(cmd)-1;
-
-	    pd[8]=cap>>24;
-	    pd[9]=cap>>16;
-	    pd[10]=cap>>8;
-	    pd[11]=cap;
-#endif
+	    { unsigned int wsd_end_lba =
+		  ((unsigned int)wsdp[closesti+4]<<24) |
+		  ((unsigned int)wsdp[closesti+5]<<16) |
+		  ((unsigned int)wsdp[closesti+6]<<8)  |
+		  ((unsigned int)wsdp[closesti+7]);
+	      if (wsd_end_lba != 0)
+	      {	  memcpy(pd+8,wsdp+closesti+4,4);
+	      }
+	      else
+	      {	  unsigned int cap=get_2k_capacity(cmd);
+		  if (cap > 0) cap -= 1;
+		  pd[8]=(cap>>24)&0xFF;
+		  pd[9]=(cap>>16)&0xFF;
+		  pd[10]=(cap>>8)&0xFF;
+		  pd[11]=cap&0xFF;
+	      }
+	    }
 	    memcpy(pd+12,wsdp+closesti+8,4);	// copy "Read Speed"
 	    memcpy(pd+20,wsdp+closesti+12,4);	// copy "Write Speed"
 	    pd[18]=pd[26]=1000>>8;		// set both "Read Time" and
@@ -1394,7 +1463,17 @@ static int set_speed_B6h (Scsi_Command &cmd,unsigned int dvdplus,
 	    cmd[0]=0xB6;		// SET STREAMING
 	    cmd[10]=sizeof(pd);
 	    cmd[11]=0;
+#ifdef _WIN32
+	    { LARGE_INTEGER b6_t0, b6_t1;
+	      win32_qpc_now(&b6_t0);
+	      err=cmd.transport (WRITE,pd,sizeof(pd));
+	      win32_qpc_now(&b6_t1);
+	      win32_log_setup_cmd("SET_STREAMING",cmd,pd,sizeof(pd),err,b6_t0,b6_t1);
+	    }
+	    if (err)
+#else
 	    if ((err=cmd.transport (WRITE,pd,sizeof(pd))))
+#endif
 		sperror ("SET STREAMING",err),
 		exit (FATAL_START(errno));
 
@@ -1591,8 +1670,8 @@ static int plusminus_pages_setup (Scsi_Command &cmd,int profile)
 	    break;
     }
 
-    if (dvddash || p32)	page05_setup (cmd,profile,p32);
-
+    // Discratcher patch (2026-12-06): lock write speed via SET STREAMING (0xB6)
+    // BEFORE Mode Page 0x05 setup and SEND OPC (0x54), matching ImgBurn & NativeScsi.
     page2A = pull_page2A (cmd);
 
     plen = (page2A[0]<<8|page2A[1]) + 2;
@@ -1610,7 +1689,7 @@ static int plusminus_pages_setup (Scsi_Command &cmd,int profile)
     // GET PERFORMANCE/SET STREAMING are listed as mandatory, so that
     // this is actually the most likely path...
     if (set_speed_B6h (cmd,dvdplus,page2A) >= 0)
-	goto opc;
+	goto after_speed;
 
     if (plen<(hlen+30) || p[1]<(30-2))	// no "Current Write Speed" present
     {	if (dvddash)
@@ -1655,9 +1734,32 @@ static int plusminus_pages_setup (Scsi_Command &cmd,int profile)
 	(velocity==0 || set_speed_BBh (cmd,page2A)<0) )
 	fprintf (stderr,":-( can't control writing velocity, "
 			"-speed option is ignored\n");
-opc:
+after_speed:
+    if (dvddash || p32)	page05_setup (cmd,profile,p32);
 
-    if (!dvddash || test_write || no_opc) return 0;
+    { int force_opc_test = 0;
+#ifdef _WIN32
+      if (test_write && win32_env_flag("DISCRATCHER_GROWISOFS_FORCE_OPC"))
+	  force_opc_test = 1;
+#endif
+      if (!dvddash || (test_write && !force_opc_test) || no_opc)
+      {
+#ifdef _WIN32
+	  if (dvddash && win32_trace_mode() > 0)
+	  {   DWORD saved_gle = GetLastError();
+	      int saved_c_errno = *_errno();
+	      LARGE_INTEGER qt;
+	      win32_qpc_now(&qt);
+	      fprintf (stderr, "[SETUP] +%" PRId64 "ms SEND_OPC_SKIPPED test_write=%d no_opc=%d\n",
+		       win32_qpc_since_epoch_ms(qt), test_write, no_opc);
+	      fflush (stderr);
+	      *_errno() = saved_c_errno;
+	      SetLastError(saved_gle);
+	  }
+#endif
+	  return 0;
+      }
+    }
 
     // See if OPC is required...
     cmd[0] = 0x51;	// READ DISC INFORMATION
@@ -1675,7 +1777,17 @@ opc:
 	cmd[1] = 1;	// "Perform OPC"
 	cmd[9] = 0;
 	cmd.timeout(120);	// NEC units can be slooo...w
+#ifdef _WIN32
+	{ LARGE_INTEGER opc_t0, opc_t1;
+	  win32_qpc_now(&opc_t0);
+	  err = cmd.transport();
+	  win32_qpc_now(&opc_t1);
+	  win32_log_setup_cmd("SEND_OPC",cmd,NULL,0,err,opc_t0,opc_t1);
+	}
+	if (err) do
+#else
 	if ((err=cmd.transport())) do
+#endif
 	{   if (err==0x20407 || err==0x20408)
 	    {	wait_for_unit (cmd);
 		break;
@@ -1765,14 +1877,17 @@ static int minus_rw_quickgrow (Scsi_Command &cmd,off64_t size)
 
 static int minus_r_reserve_track (Scsi_Command &cmd,off64_t size)
 { int          err;
-  unsigned int blocks;
+  unsigned int blocks, max_sec;
 
     blocks = (unsigned int)(size/2048);
+    max_sec = parse_test_max_sectors();
+    if (max_sec > 0 && blocks > max_sec)
+	blocks = max_sec;
     if (is_dao)	dao_blocks = blocks;
     else	blocks += 15, blocks &= ~15;
 
     fprintf (stderr,"%s: reserving %u blocks",ioctl_device,blocks);
-    if (is_dao && blocks<380000)
+    if (is_dao && !test_write && blocks<380000)
 	fprintf (stderr,"\b, warning for short DAO recording"),
 	poll (NULL,0,5000);
     fprintf (stderr,"\n");
@@ -1784,7 +1899,17 @@ static int minus_r_reserve_track (Scsi_Command &cmd,off64_t size)
     cmd[7] = blocks>>8;
     cmd[8] = blocks;
     cmd[9] = 0;
+#ifdef _WIN32
+    { LARGE_INTEGER res_t0, res_t1;
+      win32_qpc_now(&res_t0);
+      err = cmd.transport ();
+      win32_qpc_now(&res_t1);
+      win32_log_setup_cmd("RESERVE_TRACK",cmd,NULL,0,err,res_t0,res_t1);
+    }
+    if (err)
+#else
     if ((err=cmd.transport ()))
+#endif
     {	sperror ("RESERVE TRACK",err);
 	return 1;
     }

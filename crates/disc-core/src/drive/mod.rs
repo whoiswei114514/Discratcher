@@ -86,6 +86,20 @@ impl WindowsBurnEngine {
     }
 }
 
+/// Temporary debug and zero-coaster simulation (`Test Write`) options for optical burning.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BurnDebugOptions {
+    #[serde(default)]
+    pub test_write: bool,
+    #[serde(default)]
+    pub max_sectors: Option<u32>,
+    #[serde(default)]
+    pub full_cdb_trace: bool,
+    #[serde(default)]
+    pub force_opc_in_test_write: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpticalDriveInfo {
@@ -549,6 +563,12 @@ pub mod mmc {
         [0x1B, 0, 0, 0, u8::from(start), 0]
     }
 
+    /// `START STOP UNIT` (`0x1B`) with `LoEj = 1`: `eject = true` (`0x02`) opens the tray,
+    /// `eject = false` (`0x03`) closes/loads the tray to clear simulated `Test Write` RAM state.
+    pub fn start_stop_unit_tray(eject: bool) -> [u8; 6] {
+        [0x1B, 0, 0, 0, if eject { 0x02 } else { 0x03 }, 0]
+    }
+
     pub fn get_performance_write_speeds(max_descriptors: u16) -> [u8; 12] {
         let m = max_descriptors.to_be_bytes();
         [0xAC, 0, 0, 0, 0, 0, 0, 0, m[0], m[1], 0x03, 0]
@@ -656,11 +676,40 @@ pub mod mmc {
     /// Rebuilds Mode Page 0x05 (Write Parameters) from a MODE SENSE(10) reply for
     /// single-session Mode-1 DVD-R Disc-at-Once (WriteType=2, BUFE=1).
     pub fn build_mode_page_05_dao(mode_sense_reply: &[u8], with_link_size: bool) -> Option<Vec<u8>> {
+        build_mode_page_05_dao_with_test(mode_sense_reply, with_link_size, false)
+    }
+
+    /// Rebuilds Mode Page 0x05 (Write Parameters) from a MODE SENSE(10) reply for
+    /// single-session Mode-1 DVD-R Disc-at-Once (`WriteType=2`, `BUFE=1`), optionally
+    /// enabling MMC-5 `Test Write` (`byte[p + 2] |= 0x10`, i.e. `0x62 -> 0x72` or `0x42 -> 0x52`).
+    pub fn build_mode_page_05_dao_with_test(
+        mode_sense_reply: &[u8],
+        with_link_size: bool,
+        test_write: bool,
+    ) -> Option<Vec<u8>> {
+        let test_bit = if test_write { 0x10 } else { 0x00 };
         if with_link_size {
-            build_mode_page_05_incremental(mode_sense_reply, 0x62, 0x25, 0x10, 16)
+            build_mode_page_05_incremental(mode_sense_reply, 0x62 | test_bit, 0x25, 0x10, 16)
         } else {
-            build_mode_page_05_incremental(mode_sense_reply, 0x42, 0x04, 0x00, 0)
+            build_mode_page_05_incremental(mode_sense_reply, 0x42 | test_bit, 0x04, 0x00, 0)
         }
+    }
+
+    /// Checks whether a `MODE SENSE(10)` reply for Mode Page `0x2A` (Capabilities and
+    /// Mechanical Status) advertises `Test Write` capability (`page[3] & 0x04 != 0`).
+    pub fn mode_page_2a_supports_test_write(mode_sense_reply: &[u8]) -> bool {
+        if mode_sense_reply.len() < 8 {
+            return false;
+        }
+        let bdl = u16::from_be_bytes([mode_sense_reply[6], mode_sense_reply[7]]) as usize;
+        let Some(p) = 8usize.checked_add(bdl) else {
+            return false;
+        };
+        if p + 4 > mode_sense_reply.len() || (mode_sense_reply[p] & 0x3F) != 0x2A {
+            return false;
+        }
+        let page_len = mode_sense_reply[p + 1] as usize;
+        page_len >= 2 && p + 2 + page_len <= mode_sense_reply.len() && (mode_sense_reply[p + 3] & 0x04) != 0
     }
 
     /// Rebuilds Mode Page 0x05 (Write Parameters) from a MODE SENSE(10) reply for Mode-1
@@ -1106,6 +1155,42 @@ pub mod mmc {
             assert_eq!(rebuilt.len(), 60);
             assert_eq!((rebuilt[10], rebuilt[11], rebuilt[13]), (0x62, 0x25, 0x10));
             assert_eq!(&rebuilt[18..22], &16u32.to_be_bytes());
+
+            let test_ls = build_mode_page_05_dao_with_test(&reply, true, true).unwrap();
+            assert_eq!((test_ls[8], test_ls[9], test_ls[10], test_ls[11], test_ls[12], test_ls[13]), (0x05, 0x32, 0x72, 0x25, 0x08, 0x10));
+            assert_eq!(&test_ls[18..22], &16u32.to_be_bytes());
+
+            let test_min = build_mode_page_05_dao_with_test(&reply, false, true).unwrap();
+            assert_eq!((test_min[8], test_min[10], test_min[11], test_min[12], test_min[13]), (0x05, 0x52, 0x04, 0x08, 0x00));
+        }
+
+        #[test]
+        fn parses_mode_page_2a_test_write_capability_and_tray_cdbs() {
+            assert_eq!(start_stop_unit_tray(true), [0x1B, 0, 0, 0, 0x02, 0]);
+            assert_eq!(start_stop_unit_tray(false), [0x1B, 0, 0, 0, 0x03, 0]);
+
+            // ASUS DRW-24D1ST a 1.01 real Mode Page 0x2A header + page start (`2A 42 3F 37 ...`).
+            let mut asus_2a = vec![0u8; 8 + 68];
+            asus_2a[1] = 74;
+            asus_2a[8] = 0x2A;
+            asus_2a[9] = 0x42;
+            asus_2a[10] = 0x3F;
+            asus_2a[11] = 0x37;
+            assert!(mode_page_2a_supports_test_write(&asus_2a));
+
+            let mut no_test = asus_2a.clone();
+            no_test[11] = 0x33; // clear bit 2 (0x04)
+            assert!(!mode_page_2a_supports_test_write(&no_test));
+
+            let mut with_bd = vec![0u8; 16 + 68];
+            with_bd[7] = 8;
+            with_bd[16] = 0xAA; // PS=1, page=0x2A
+            with_bd[17] = 0x42;
+            with_bd[18] = 0x3F;
+            with_bd[19] = 0x04;
+            assert!(mode_page_2a_supports_test_write(&with_bd));
+
+            assert!(!mode_page_2a_supports_test_write(&[0u8; 10]));
         }
 
         #[test]
@@ -1241,6 +1326,25 @@ mod tests {
         assert_eq!(WindowsBurnEngine::Growisofs.as_str(), "growisofs");
         assert_eq!(WindowsBurnEngine::NativeScsi.as_str(), "native");
         assert_eq!(WindowsBurnEngine::Imapi2.as_str(), "imapi");
+    }
+
+    #[test]
+    fn burn_debug_options_serde_defaults_and_camel_case_roundtrip() {
+        let def: BurnDebugOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(def, BurnDebugOptions::default());
+        assert!(!def.test_write);
+        assert_eq!(def.max_sectors, None);
+        assert!(!def.full_cdb_trace);
+        assert!(!def.force_opc_in_test_write);
+
+        let opts: BurnDebugOptions = serde_json::from_str(
+            r#"{"testWrite":true,"maxSectors":100000,"fullCdbTrace":true,"forceOpcInTestWrite":false}"#,
+        )
+        .unwrap();
+        assert!(opts.test_write);
+        assert_eq!(opts.max_sectors, Some(100_000));
+        assert!(opts.full_cdb_trace);
+        assert!(!opts.force_opc_in_test_write);
     }
 
     #[test]

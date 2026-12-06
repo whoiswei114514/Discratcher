@@ -328,6 +328,84 @@ pub(crate) fn iso_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 /// Where a full-disc image lives between composing and burning.
+pub(crate) fn burn_logs_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let dir = PathBuf::from(local).join("dev.popcornboom.discratcher").join("burn");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        return Ok(dir);
+    }
+    iso_cache_dir(app)
+}
+
+pub(crate) fn read_burn_debug_logs_json(
+    app: &AppHandle,
+    tail_lines: usize,
+    filter: &str,
+) -> Result<serde_json::Value, String> {
+    let dir = burn_logs_dir(app)?;
+    let limit = tail_lines.clamp(1, 5000);
+    let wanted = filter.trim().to_ascii_lowercase();
+    let specs = [
+        ("cdb", "last-burn-cdb-trace.jsonl"),
+        ("scsi", "last-burn-scsi.log"),
+        ("growisofs", "last-burn-growisofs.log"),
+    ];
+    let mut files = serde_json::Map::new();
+    for (key, filename) in specs {
+        if !wanted.is_empty() && wanted != "all" && wanted != key {
+            continue;
+        }
+        let path = dir.join(filename);
+        let path_str = path.to_string_lossy().into_owned();
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let all_lines: Vec<&str> = text.lines().collect();
+                let total = all_lines.len();
+                let start = total.saturating_sub(limit);
+                let tail: Vec<String> = all_lines[start..].iter().map(|s| (*s).to_string()).collect();
+                files.insert(
+                    key.to_string(),
+                    serde_json::json!({
+                        "path": path_str,
+                        "exists": true,
+                        "sizeBytes": bytes.len(),
+                        "totalLines": total,
+                        "tailLines": tail,
+                    }),
+                );
+            }
+            Err(_) => {
+                files.insert(
+                    key.to_string(),
+                    serde_json::json!({
+                        "path": path_str,
+                        "exists": false,
+                        "sizeBytes": 0,
+                        "totalLines": 0,
+                        "tailLines": Vec::<String>::new(),
+                    }),
+                );
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "dir": dir.to_string_lossy().into_owned(),
+        "tailLimit": limit,
+        "files": files,
+    }))
+}
+
+#[tauri::command]
+fn read_burn_debug_log(
+    app: AppHandle,
+    tail_lines: Option<usize>,
+    file: Option<String>,
+) -> Result<serde_json::Value, String> {
+    read_burn_debug_logs_json(&app, tail_lines.unwrap_or(200), file.as_deref().unwrap_or("all"))
+}
+
 #[tauri::command]
 fn cache_iso_path(app: AppHandle, name: String) -> Result<String, String> {
     let file = Path::new(&name).file_name().ok_or("镜像文件名无效")?;
@@ -968,6 +1046,7 @@ async fn design_template_open(app: AppHandle, name: String) -> Result<OpenedDesi
     blocking(move || Ok(OpenedDesign { scene: disc_core::holo::project::open_template(&root, &name)?, dir: None })).await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn burn_iso_to_drive(
     app: AppHandle,
@@ -979,10 +1058,25 @@ async fn burn_iso_to_drive(
     perform_opc: Option<bool>,
     write_mode: Option<String>,
     burn_engine: Option<String>,
+    test_write: Option<bool>,
+    max_sectors: Option<u32>,
+    full_cdb_trace: Option<bool>,
+    force_opc_in_test_write: Option<bool>,
 ) -> Result<(), String> {
     let perform_opc = perform_opc.unwrap_or(true);
-    let write_mode = disc_core::drive::DvdrWriteMode::from_str_opt(write_mode.as_deref());
+    let debug = disc_core::drive::BurnDebugOptions {
+        test_write: test_write.unwrap_or(false),
+        max_sectors,
+        full_cdb_trace: full_cdb_trace.unwrap_or(false),
+        force_opc_in_test_write: force_opc_in_test_write.unwrap_or(false),
+    };
+    let write_mode = if debug.test_write {
+        disc_core::drive::DvdrWriteMode::Dao
+    } else {
+        disc_core::drive::DvdrWriteMode::from_str_opt(write_mode.as_deref())
+    };
     let burn_engine = disc_core::drive::WindowsBurnEngine::from_str_opt(burn_engine.as_deref());
+    let effective_verify = if debug.test_write { false } else { verify };
     let cancel = fresh_cancel(&state);
     // Quitting mid-burn stops the burner and waits for it, rather than leave it writing alone.
     let held = Holding::new(&state);
@@ -992,31 +1086,47 @@ async fn burn_iso_to_drive(
         // A written rewritable disc is erased first, here and nowhere else: the page
         // warned about it before the user pressed the burn button. It is a step of its
         // own, so its progress is never taken for the write's.
-        // Asked for now: a disc a failed burn left written has to be erased first.
-        let erasable = disc_core::drive::list_drives_fresh()
-            .into_iter()
-            .any(|d| d.id == drive_id && d.disc == disc_core::drive::DiscUse::Erasable);
-        if erasable {
-            disc_core::drive::erase(&drive_id, &cancel, &mut |p| {
-                let _ = app.emit("burn://progress", p);
-            })?;
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err("已取消".into());
+        // Never erase a disc in Test Write simulation mode.
+        if !debug.test_write {
+            let erasable = disc_core::drive::list_drives_fresh()
+                .into_iter()
+                .any(|d| d.id == drive_id && d.disc == disc_core::drive::DiscUse::Erasable);
+            if erasable {
+                disc_core::drive::erase(&drive_id, &cancel, &mut |p| {
+                    let _ = app.emit("burn://progress", p);
+                })?;
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("已取消".into());
+                }
             }
         }
         // Windows burns with growisofs (by default) / native SCSI / IMAPI2 depending on settings and medium.
         #[cfg(target_os = "windows")]
         {
             let reporter = app.clone();
-            return disc_core::drive::windows::burn(&drive_id, &iso_path, speed, verify, perform_opc, write_mode, burn_engine, cancel, move |percent, phase| {
-                let p = burner::BurnProgress { percent: Some(percent), message: phase.to_string(), ..Default::default() };
-                let _ = reporter.emit("burn://progress", p);
-            });
+            return disc_core::drive::windows::burn_with_debug(
+                &drive_id,
+                &iso_path,
+                speed,
+                effective_verify,
+                perform_opc,
+                write_mode,
+                burn_engine,
+                debug,
+                cancel,
+                move |percent, phase| {
+                    let p = burner::BurnProgress { percent: Some(percent), message: phase.to_string(), ..Default::default() };
+                    let _ = reporter.emit("burn://progress", p);
+                },
+            );
         }
         #[cfg(not(target_os = "windows"))]
         {
             let _ = (perform_opc, write_mode, burn_engine);
-            let argv = burner::burn_command(&drive_id, &iso_path, speed, verify)?;
+            if debug.test_write {
+                return Err("当前平台暂不支持 Test Write 模拟刻录（仅 Windows Native SCSI 或 growisofs 支持）".into());
+            }
+            let argv = burner::burn_command(&drive_id, &iso_path, speed, effective_verify)?;
             let mut emit = |p: burner::BurnProgress| {
                 let _ = app.emit("burn://progress", p);
             };
@@ -1239,6 +1349,7 @@ pub fn run() {
             open_composition,
             build_carved_iso,
             burn_iso_to_drive,
+            read_burn_debug_log,
             holo_load_mesh,
             holo_scene_weights,
             holo_prepare,

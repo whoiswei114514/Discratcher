@@ -52,6 +52,8 @@ pub struct McpBurnStatus {
     pub write_mode: String,
     pub burn_engine: String,
     pub auto_clean_iso: bool,
+    pub test_write: bool,
+    pub max_sectors: Option<u32>,
 }
 
 #[derive(Default)]
@@ -2734,6 +2736,36 @@ fn mcp_tools_list() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "discratcher_debug_simulate_burn",
+            "description": "Temporary non-destructive DVD-R Test Write (dummy simulation) diagnostic tool. Hardcodes testWrite=true (laser below dye threshold, skips OPC/verify by default, auto-reloads tray afterward to clear simulated RAM track state) and captures wire-level SCSI CDB traces without consuming the blank disc.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "driveId": { "type": "string", "description": "Optional optical drive ID; defaults to the first drive holding a blank DVD-R." },
+                    "isoPath": { "type": "string", "description": "Optional ISO image path; defaults to existing %LOCALAPPDATA%\\dev.popcornboom.discratcher\\burn\\holo.iso." },
+                    "burnEngine": { "type": "string", "enum": ["native", "growisofs"], "description": "Simulation backend: native (default, built-in 64KB SCSI SPTD) or growisofs (32KB dvd+rw-tools -dummy)." },
+                    "speed": { "type": "integer", "minimum": 1, "maximum": 24, "description": "Simulated write speed multiple (default 8)." },
+                    "writeMode": { "type": "string", "enum": ["dao"], "description": "DVD-R Test Write mode (MMC-5 §4.3.4.3 supports DAO only; default dao)." },
+                    "maxSectors": { "type": "integer", "minimum": 16, "description": "Optional sector cap (e.g. 100000 for ~1-minute simulation past LBA 66,784 & 83,808; omit to simulate full ISO)." },
+                    "fullCdbTrace": { "type": "boolean", "description": "Write full wire-level SCSI CDB trace to last-burn-cdb-trace.jsonl / [SETUP] logs (default true)." },
+                    "forceOpcInTestWrite": { "type": "boolean", "description": "Force physical SEND OPC (0x54) before Test Write (default false to preserve finite blank-disc PCA slots)." }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "discratcher_get_burn_trace",
+            "description": "Read captured burn diagnostic logs (last-burn-cdb-trace.jsonl, last-burn-scsi.log, last-burn-growisofs.log) and current burn/simulation status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tailLines": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Maximum trailing lines per log file (default 200)." },
+                    "file": { "type": "string", "enum": ["all", "cdb", "scsi", "growisofs"], "description": "Which diagnostic log to inspect (default all)." }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -2853,6 +2885,8 @@ fn execute_mcp_tool(app: &AppHandle, name: &str, args: Value) -> Result<McpToolO
         "discratcher_export_iso" => execute_export_iso(app, args).map(McpToolOutput::Json),
         "discratcher_burn_status" => execute_burn_status(app).map(McpToolOutput::Json),
         "discratcher_burn_design" => execute_burn_design(app, args).map(McpToolOutput::Json),
+        "discratcher_debug_simulate_burn" => execute_debug_simulate_burn(app, args).map(McpToolOutput::Json),
+        "discratcher_get_burn_trace" => execute_get_burn_trace(app, args).map(McpToolOutput::Json),
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
@@ -3461,6 +3495,8 @@ fn execute_burn_design(app: &AppHandle, args: Value) -> Result<Value, String> {
         write_mode: write_mode.as_str().into(),
         burn_engine: burn_engine.as_str().into(),
         auto_clean_iso,
+        test_write: false,
+        max_sectors: None,
     });
 
     let app_bg = app.clone();
@@ -3598,6 +3634,200 @@ fn execute_burn_design(app: &AppHandle, args: Value) -> Result<Value, String> {
     }))
 }
 
+fn execute_get_burn_trace(app: &AppHandle, args: Value) -> Result<Value, String> {
+    let tail_lines = args
+        .get("tailLines")
+        .and_then(Value::as_u64)
+        .map_or(200, |v| (v as usize).clamp(1, 5000));
+    let file = args.get("file").and_then(Value::as_str).unwrap_or("all");
+    let mut logs = crate::read_burn_debug_logs_json(app, tail_lines, file)?;
+    if let Some(obj) = logs.as_object_mut() {
+        obj.insert("burnJob".into(), execute_burn_status(app)?);
+    }
+    Ok(logs)
+}
+
+fn execute_debug_simulate_burn(app: &AppHandle, args: Value) -> Result<Value, String> {
+    let state = app.state::<crate::Studio>();
+    if state.is_holding() {
+        return Err("Another burn or calibration job is currently holding the optical drive.".into());
+    }
+    let bridge = state.bridge().clone();
+    if bridge.burn_job.lock().unwrap().as_ref().is_some_and(|j| j.running) {
+        return Err("Another MCP burn or simulation job is already running.".into());
+    }
+
+    let burn_dir = crate::burn_logs_dir(app)?;
+    let iso_path = match args.get("isoPath").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => custom.to_string(),
+        None => burn_dir.join("holo.iso").to_string_lossy().into_owned(),
+    };
+    let meta = std::fs::metadata(&iso_path)
+        .map_err(|e| format!("ISO file not found at '{iso_path}': {e} (export or compose holo.iso first, or pass 'isoPath')"))?;
+    if meta.len() == 0 {
+        return Err(format!("ISO file '{iso_path}' is empty."));
+    }
+
+    let engine_str = args.get("burnEngine").and_then(Value::as_str).unwrap_or("native");
+    let burn_engine = match engine_str.trim().to_ascii_lowercase().as_str() {
+        "native" | "scsi" => drive::WindowsBurnEngine::NativeScsi,
+        "growisofs" => drive::WindowsBurnEngine::Growisofs,
+        other => {
+            return Err(format!(
+                "Unsupported simulation burnEngine '{other}': Test Write only supports 'native' or 'growisofs'."
+            ));
+        }
+    };
+    if let Some(wm) = args.get("writeMode").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if !wm.eq_ignore_ascii_case("dao") {
+            return Err(format!(
+                "Unsupported simulation writeMode '{wm}': MMC-5 DVD-R Test Write only supports 'dao'."
+            ));
+        }
+    }
+    let write_mode = drive::DvdrWriteMode::Dao;
+    let speed = args
+        .get("speed")
+        .and_then(Value::as_u64)
+        .map_or(8, |v| (v as u8).clamp(1, 24));
+    let max_sectors = args
+        .get("maxSectors")
+        .and_then(Value::as_u64)
+        .map(|v| (v as u32).max(16));
+    let full_cdb_trace = args.get("fullCdbTrace").and_then(Value::as_bool).unwrap_or(true);
+    let force_opc = args.get("forceOpcInTestWrite").and_then(Value::as_bool).unwrap_or(false);
+
+    // Hardcode test_write = true so this debug tool can never write physical pits to a disc.
+    let debug = drive::BurnDebugOptions {
+        test_write: true,
+        max_sectors,
+        full_cdb_trace,
+        force_opc_in_test_write: force_opc,
+    };
+
+    let drives = drive::list_drives_fresh();
+    let drive_info = if let Some(did) = args.get("driveId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        drives
+            .into_iter()
+            .find(|d| d.id == did)
+            .ok_or_else(|| format!("Optical drive not found: {did}"))?
+    } else {
+        drives
+            .into_iter()
+            .find(|d| d.disc == drive::DiscUse::Blank && d.media_type.eq_ignore_ascii_case("DVD-R"))
+            .ok_or("No optical drive holding a blank DVD-R was found (Test Write requires a blank DVD-R).")?
+    };
+
+    if drive_info.disc != drive::DiscUse::Blank || !drive_info.media_type.eq_ignore_ascii_case("DVD-R") {
+        return Err(format!(
+            "Test Write simulation requires a blank DVD-R, but drive {} has media='{}' state={:?}.",
+            drive_info.id, drive_info.media_type, drive_info.disc
+        ));
+    }
+
+    let drive_id = drive_info.id.clone();
+    *bridge.burn_job.lock().unwrap() = Some(McpBurnStatus {
+        running: true,
+        phase: "simulate".into(),
+        percent: 0.0,
+        message: "初始化模拟刻录 (Test Write)…".into(),
+        error: None,
+        drive_id: drive_id.clone(),
+        preset_id: "debug-simulate".into(),
+        iso_path: iso_path.clone(),
+        speed,
+        verify: false,
+        perform_opc: force_opc,
+        write_mode: write_mode.as_str().into(),
+        burn_engine: burn_engine.as_str().into(),
+        auto_clean_iso: false,
+        test_write: true,
+        max_sectors,
+    });
+
+    let app_bg = app.clone();
+    let cancel = state.fresh_cancel();
+    let held = state.hold();
+    let drive_id_bg = drive_id.clone();
+    let iso_path_bg = iso_path.clone();
+    let debug_bg = debug.clone();
+    std::thread::spawn(move || {
+        let _held = held;
+        let bridge_bg = app_bg.state::<crate::Studio>().bridge().clone();
+        let run_res: Result<(), String> = (|| {
+            #[cfg(target_os = "windows")]
+            {
+                let reporter = app_bg.clone();
+                let bridge_cb = bridge_bg.clone();
+                drive::windows::burn_with_debug(
+                    &drive_id_bg,
+                    &iso_path_bg,
+                    speed,
+                    false,
+                    force_opc,
+                    write_mode,
+                    burn_engine,
+                    debug_bg,
+                    cancel.clone(),
+                    move |percent, phase_msg| {
+                        let p = drive::burner::BurnProgress {
+                            percent: Some(percent),
+                            message: phase_msg.to_string(),
+                            ..Default::default()
+                        };
+                        let _ = reporter.emit("burn://progress", p);
+                        update_burn_job(&bridge_cb, |st| {
+                            st.phase = "simulate".into();
+                            st.percent = percent;
+                            st.message = phase_msg.to_string();
+                        });
+                    },
+                )
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (&drive_id_bg, &iso_path_bg, speed, force_opc, write_mode, burn_engine, debug_bg, &cancel);
+                Err("Test Write simulation is currently only supported on Windows.".into())
+            }
+        })();
+
+        match run_res {
+            Ok(()) => update_burn_job(&bridge_bg, |st| {
+                st.running = false;
+                st.phase = "done".into();
+                st.percent = 100.0;
+                st.message = "模拟刻录完成（激光未写盘）".into();
+            }),
+            Err(e) => update_burn_job(&bridge_bg, |st| {
+                st.running = false;
+                st.phase = "failed".into();
+                st.error = Some(e.clone());
+                st.message = e;
+            }),
+        }
+    });
+
+    Ok(json!({
+        "ok": true,
+        "started": true,
+        "testWrite": true,
+        "driveId": drive_id,
+        "isoPath": iso_path,
+        "burnEngine": burn_engine.as_str(),
+        "speed": speed,
+        "writeMode": write_mode.as_str(),
+        "maxSectors": max_sectors,
+        "fullCdbTrace": full_cdb_trace,
+        "forceOpcInTestWrite": force_opc,
+        "logPaths": {
+            "cdbTrace": burn_dir.join("last-burn-cdb-trace.jsonl").to_string_lossy(),
+            "scsiLog": burn_dir.join("last-burn-scsi.log").to_string_lossy(),
+            "growisofsLog": burn_dir.join("last-burn-growisofs.log").to_string_lossy(),
+        },
+        "scopeNote": "MMC-5 Test Write exercises real host locks, pre-write CDBs, Lead-In timing, CAV spin-up, and USB-BOT WRITE(10) streaming with laser below dye threshold (0% coaster risk; tray auto-reloads afterward). Because no dye pits are formed, closed-loop dye WOPC pauses at LBA 66,784/83,808 are not triggered in Test Write.",
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
@@ -3727,6 +3957,8 @@ mod tests {
                     "discratcher_export_iso",
                     "discratcher_burn_status",
                     "discratcher_burn_design",
+                    "discratcher_debug_simulate_burn",
+                    "discratcher_get_burn_trace",
                 ] {
                     assert!(names.contains(&expected), "missing MCP tool {expected}");
                 }

@@ -12,7 +12,11 @@
           <UiIcon :path="mdiAlertOutline" />
           <div>{{ warning }}</div>
         </div>
-        <p class="small muted">{{ t(s.drive?.rewritable ? 'burn.estimateRw' : 'burn.estimate', { n: minutes }) }}</p>
+        <div v-if="b.testWrite" class="notice warn">
+          <UiIcon :path="mdiAlertOutline" />
+          <div>{{ t('burn.testWriteBanner') }}</div>
+        </div>
+        <p v-if="!b.testWrite" class="small muted">{{ t(s.drive?.rewritable ? 'burn.estimateRw' : 'burn.estimate', { n: minutes }) }}</p>
         <div class="field">
           <div class="field-head">
             <span class="small muted">{{ t('burn.speed') }}</span>
@@ -27,12 +31,24 @@
           />
         </div>
         <UiAdvanced>
-          <UiSwitch v-model="b.performOpc">{{ t('burn.performOpc') }}</UiSwitch>
-          <UiSwitch v-model="b.dvdrIncremental" :disabled="p.writeModeLocked">{{ t(p.writeModeLocked ? 'burn.dvdrIncrementalLocked' : 'burn.dvdrIncremental') }}</UiSwitch>
-          <UiSwitch v-model="b.verify">{{ t('burn.verify') }}</UiSwitch>
+          <UiSwitch v-model="b.performOpc" :disabled="b.testWrite">{{ t('burn.performOpc') }}</UiSwitch>
+          <UiSwitch v-model="b.dvdrIncremental" :disabled="p.writeModeLocked || b.testWrite">{{ t(p.writeModeLocked || b.testWrite ? 'burn.dvdrIncrementalLocked' : 'burn.dvdrIncremental') }}</UiSwitch>
+          <UiSwitch v-model="b.verify" :disabled="b.testWrite">{{ t('burn.verify') }}</UiSwitch>
+          <UiSwitch v-model="b.testWrite">{{ t('burn.testWrite') }}</UiSwitch>
+          <template v-if="b.testWrite">
+            <div class="field">
+              <span class="small muted">{{ t('burn.testEngine') }}</span>
+              <UiSelect :model-value="b.testEngine" :label="t('burn.testEngine')" :options="testEngineOptions" @update:model-value="onTestEngineChange" />
+            </div>
+            <UiSwitch v-model="b.testQuick100k">{{ t('burn.testQuick100k') }}</UiSwitch>
+            <UiSwitch v-model="b.fullCdbTrace">{{ t('burn.fullCdbTrace') }}</UiSwitch>
+          </template>
+          <div class="actions-inline">
+            <UiButton variant="ghost" @click="openDebugLog">{{ t('burn.viewDebugLog') }}</UiButton>
+          </div>
         </UiAdvanced>
         <div class="actions">
-          <UiButton variant="solid" size="lg" :icon="mdiFire" :disabled="!usable" @click="p.start()">{{ t('burn.start') }}</UiButton>
+          <UiButton variant="solid" size="lg" :icon="mdiFire" :disabled="!usable" @click="p.start()">{{ t(b.testWrite ? 'burn.startSimulate' : 'burn.start') }}</UiButton>
           <UiButton variant="ghost" size="lg" @click="p.close()">{{ t('common.back') }}</UiButton>
         </div>
       </template>
@@ -83,6 +99,7 @@
           <template v-else-if="p.status === 'done' || p.status === 'failed'">
             <UiButton :variant="p.status === 'done' ? 'solid' : 'soft'" size="lg" @click="p.close()">{{ t(p.status === 'done' ? 'common.done' : 'common.back') }}</UiButton>
             <UiButton v-if="p.keptIsoPath" variant="ghost" size="lg" :icon="mdiFolderOpenOutline" @click="revealKeptIso">{{ t('burn.revealKeptIso') }}</UiButton>
+            <UiButton v-if="b.testWrite || p.status === 'failed'" variant="ghost" size="lg" @click="openDebugLog">{{ t('burn.viewDebugLog') }}</UiButton>
           </template>
           <UiButton v-else-if="p.stopping" variant="danger" size="lg" disabled>{{ t('burn.stopping') }}</UiButton>
           <template v-else-if="confirmStop">
@@ -101,6 +118,13 @@
       <UiButton variant="danger" size="lg" @click="p.answerAsk(true)">{{ p.pendingAsk.accept }}</UiButton>
     </template>
   </UiDialog>
+  <UiDialog v-if="debugLogOpen" wide :title="t('burn.debugLogTitle')" @close="debugLogOpen = false">
+    <pre class="debug-log mono selectable">{{ debugLogText || t('burn.debugLogEmpty') }}</pre>
+    <template #actions>
+      <UiButton variant="soft" size="lg" @click="openDebugLog">{{ t('burn.refreshLog') }}</UiButton>
+      <UiButton variant="solid" size="lg" @click="debugLogOpen = false">{{ t('common.done') }}</UiButton>
+    </template>
+  </UiDialog>
   <ContributeDialog v-if="sharing && shareable" :preset="shareable" @close="sharing = false" />
   </section>
 </template>
@@ -117,7 +141,7 @@ import UiDialog from '../components/UiDialog.vue'
 import UiIcon from '../components/UiIcon.vue'
 import UiSelect from '../components/UiSelect.vue'
 import UiSwitch from '../components/UiSwitch.vue'
-import { openInBrowser, revealPath } from '../api'
+import { call, openInBrowser, revealPath } from '../api'
 import { ratingUrl } from '../catalog'
 import { canBurn } from '../disc'
 import { notifyError } from '../notices'
@@ -139,6 +163,39 @@ const scores = computed(() => [1, 2, 3, 4, 5].map((n) => t(`burn.score${n}`)))
 const rating = computed(() => (p.status === 'done' && p.burned ? r.value?.rateIssue : undefined))
 const shareable = computed(() => (p.status === 'done' && p.burned ? r.value?.shareable : undefined))
 const sharing = ref(false)
+const debugLogOpen = ref(false)
+const debugLogText = ref('')
+const testEngineOptions = computed(() => [
+  { value: 'native', label: t('burn.testEngineNative') },
+  { value: 'growisofs', label: t('burn.testEngineGrowisofs') },
+])
+
+function onTestEngineChange(val: string) {
+  b.testEngine = val === 'growisofs' ? 'growisofs' : 'native'
+}
+
+interface DebugLogEntry {
+  path: string
+  exists: boolean
+  sizeBytes: number
+  totalLines: number
+  tailLines: string[]
+}
+
+async function openDebugLog() {
+  try {
+    const res = await call<{ dir: string; files: Record<string, DebugLogEntry> }>('read_burn_debug_log', { tailLines: 120, file: 'all' })
+    const parts: string[] = []
+    for (const [key, entry] of Object.entries(res.files ?? {})) {
+      if (!entry.exists || entry.totalLines === 0) continue
+      parts.push(`=== [${key}] ${entry.path} (${entry.totalLines} lines, ${entry.sizeBytes} B) ===\n${entry.tailLines.join('\n')}`)
+    }
+    debugLogText.value = parts.join('\n\n')
+    debugLogOpen.value = true
+  } catch (e) {
+    notifyError(String(e))
+  }
+}
 
 async function rate(score: number) {
   try {
@@ -261,4 +318,5 @@ function stepIcon(i: number) {
 .star.on { color: var(--oc-fg-accent); }
 .field { display: flex; flex-direction: column; gap: var(--oc-space-2xs); }
 .field-head { display: flex; justify-content: space-between; align-items: baseline; }
+.debug-log { max-height: 52vh; max-width: 72vw; overflow: auto; margin: 0; padding: var(--oc-space-sm); border-radius: var(--oc-radius-control); background: var(--oc-bg-subtle, rgba(0, 0, 0, 0.25)); font-size: 11px; line-height: 1.45; white-space: pre-wrap; word-break: break-all; }
 </style>

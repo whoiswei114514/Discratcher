@@ -427,17 +427,20 @@ export async function call(cmd: string, a: Record<string, any>): Promise<unknown
     case 'clear_cached_isos': return { files: 0, bytes: 0 }
     case 'burn_iso_to_drive':
       stop = false
-      if (a.performOpc !== false) {
+      if (!a.testWrite && a.performOpc !== false) {
         emit('burn://progress', { phase: 'write', percent: 0, message: '校准激光功率 (OPC)…' })
         await wait(300)
       }
       for (let p = 0; p <= 100; p += 4) {
         if (stop) { stop = false; throw '已取消' }
-        emit('burn://progress', { phase: 'write', percent: p, message: `写入数据 · ${a.speed ?? 4}.0x (${((a.speed ?? 4) * 1.385).toFixed(1)} MB/s)` })
+        const prefix = a.testWrite ? '模拟写入 (Test Write)' : '写入数据'
+        emit('burn://progress', { phase: 'write', percent: p, message: `${prefix} · ${a.speed ?? 4}.0x (${((a.speed ?? 4) * 1.385).toFixed(1)} MB/s)` })
         await wait(250)
       }
-      globalThis.__mockDisc = 'written'
+      if (!a.testWrite) globalThis.__mockDisc = 'written'
       return null
+    case 'read_burn_debug_log':
+      return { dir: '/cache', tailLimit: 200, files: {} }
     default: return null
   }
 }

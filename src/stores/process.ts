@@ -144,7 +144,16 @@ export const useProcess = defineStore('process', () => {
   const burned = ref(false)
   /** Share of the disc written so far, 0 to 1; never goes back, like the dye. */
   const written = ref(0)
-  const burnSettings = reactive({ speed: 4, verify: false, performOpc: s.config.performOpc, dvdrIncremental: s.config.dvdrIncremental })
+  const burnSettings = reactive({
+    speed: 4,
+    verify: false,
+    performOpc: s.config.performOpc,
+    dvdrIncremental: s.config.dvdrIncremental,
+    testWrite: false,
+    testEngine: 'native' as 'native' | 'growisofs',
+    testQuick100k: true,
+    fullCdbTrace: true,
+  })
   const writeModeLocked = ref(false)
   const keptIsoPath = ref<string | null>(null)
   /** A question a running step cannot answer itself; the page renders it as a dialog. */
@@ -251,6 +260,8 @@ export const useProcess = defineStore('process', () => {
   function openBurn(plan: BurnPlan) {
     let path = ''
     burnSettings.performOpc = s.config.performOpc
+    burnSettings.testWrite = false
+    burnSettings.testEngine = 'native'
     writeModeLocked.value = !!plan.forceWriteMode
     burnSettings.dvdrIncremental = plan.forceWriteMode ? plan.forceWriteMode === 'incremental' : s.config.dvdrIncremental
     // One backend call does both: it erases a written rewritable disc, then writes. The
@@ -262,14 +273,19 @@ export const useProcess = defineStore('process', () => {
       if (!burning) {
         // Again at the write: the disc may have been changed while the image was made.
         checkFamily(plan)
+        const isSim = burnSettings.testWrite
         const p = call('burn_iso_to_drive', {
           driveId: s.drive!.id,
           isoPath: path,
           speed: burnSettings.speed,
-          verify: burnSettings.verify,
-          performOpc: burnSettings.performOpc,
-          writeMode: burnSettings.dvdrIncremental ? 'incremental' : 'dao',
-          burnEngine: s.config.burnEngine,
+          verify: isSim ? false : burnSettings.verify,
+          performOpc: isSim ? false : burnSettings.performOpc,
+          writeMode: isSim ? 'dao' : burnSettings.dvdrIncremental ? 'incremental' : 'dao',
+          burnEngine: isSim ? burnSettings.testEngine : s.config.burnEngine,
+          testWrite: isSim,
+          maxSectors: isSim && burnSettings.testQuick100k ? 100000 : undefined,
+          fullCdbTrace: isSim ? burnSettings.fullCdbTrace : false,
+          forceOpcInTestWrite: false,
         })
         burning = p.catch((e) => {
           burning = null
@@ -290,11 +306,15 @@ export const useProcess = defineStore('process', () => {
         }).finally(() => (eraseDone = null)),
     }
     const writeStep: ProcessStep = {
-      label: () => t('process.writeDisc'),
-      estimate: () => burnSeconds(burnSettings.speed, burnSettings.verify, isCd(s.drive) ? 'cd' : 'dvd'),
+      label: () => t(burnSettings.testWrite ? 'process.simulateDisc' : 'process.writeDisc'),
+      estimate: () =>
+        burnSettings.testWrite && burnSettings.testQuick100k
+          ? Math.max(45, Math.round(450 / Math.max(1, burnSettings.speed)))
+          : burnSeconds(burnSettings.speed, burnSettings.testWrite ? false : burnSettings.verify, isCd(s.drive) ? 'cd' : 'dvd'),
       // A burn's length depends on the drive, the disc and the speed asked for, and verifying doubles it.
-      timing: () => ({ key: 'burn', scope: burnScope() }),
-      dangerous: () => true,
+      // Simulated Test Write runs never record into real burn ETA history.
+      timing: () => (burnSettings.testWrite ? undefined : { key: 'burn', scope: burnScope() }),
+      dangerous: () => !burnSettings.testWrite,
       run: burn,
     }
     const prepareStep: ProcessStep = {
@@ -308,7 +328,12 @@ export const useProcess = defineStore('process', () => {
         await plan.prepare(path, ctx)
       },
     }
-    const stepsFor = () => [prepareStep, ...(s.drive?.disc === 'erasable' ? [eraseStep] : []), writeStep, ...(plan.after ?? [])]
+    const stepsFor = () => [
+      prepareStep,
+      ...(!burnSettings.testWrite && s.drive?.disc === 'erasable' ? [eraseStep] : []),
+      writeStep,
+      ...(burnSettings.testWrite ? [] : plan.after ?? []),
+    ]
     const steps = stepsFor()
     // A rewritable disc that stopped partway is worth another write rather than a new disc:
     // the erase and write steps run again, and the image is still on disk for them.
@@ -337,7 +362,7 @@ export const useProcess = defineStore('process', () => {
       title: plan.title,
       note: plan.note,
       writes: true,
-      doneMessage: plan.doneMessage ?? (() => t('process.burnDone')),
+      doneMessage: () => (burnSettings.testWrite ? t('process.simulateDone') : say(plan.doneMessage ?? (() => t('process.burnDone')))),
       onDone: plan.onDone,
       rateIssue: plan.rateIssue,
       shareable: plan.shareable,
@@ -359,6 +384,7 @@ export const useProcess = defineStore('process', () => {
     failureText.value = ''
     if (from === 0 && request.value?.restep) request.value = { ...request.value, ...(await request.value.restep()) }
     const req = request.value!
+    const wasSim = burnSettings.testWrite && req.writeStep != null
     let wrote = false
     let failed = false
     const ok = await s.run(say(req.title), async () => {
@@ -384,8 +410,10 @@ export const useProcess = defineStore('process', () => {
         failed = true
         throw e
       } finally {
-        // Respect autoCleanIso on completion; on failure keep the ISO when redo is possible or autoCleanIso is off.
-        if (!failed) {
+        // Respect autoCleanIso on completion; in Test Write simulation keep the ISO so follow-up runs can reuse it.
+        if (wasSim) {
+          keptIsoPath.value = req.isoPath?.() || null
+        } else if (!failed) {
           if (s.config.autoCleanIso) await req.cleanup?.().catch(() => {})
           else keptIsoPath.value = req.isoPath?.() || null
         } else if (!keepImage.value && s.config.autoCleanIso) {
@@ -405,10 +433,11 @@ export const useProcess = defineStore('process', () => {
       if (req.writeStep != null) written.value = 1
       messageText.value = req.doneMessage ?? (() => t('process.finished'))
       // A job that ended while the user was elsewhere waits in the rail for them to look.
-      burned.value = wrote
+      // A Test Write simulation never counts as a real burned disc.
+      burned.value = wrote && !wasSim
       if (burned.value) req.onBurned?.()
-      req.onDone?.()
-    } else if (stopping.value && !req.steps[stepIndex.value]?.dangerous?.()) {
+      if (!wasSim) req.onDone?.()
+    } else if (stopping.value && !req.steps[stepIndex.value]?.dangerous?.() && !(wasSim && stepIndex.value === req.writeStep)) {
       // Stopped while nothing was being written: a cancel, whatever ran before it.
       close()
     } else {
@@ -416,7 +445,11 @@ export const useProcess = defineStore('process', () => {
       // A tool may report 100% on its way out of a failed write: the figure would claim a finished step.
       percent.value = null
       // The drive is asked now, not when shown: this is the disc the job stopped on.
-      const terminated = s.drive?.rewritable ? 'process.terminatedRw' : 'process.terminatedBad'
+      const terminated = wasSim
+        ? 'process.terminatedSim'
+        : s.drive?.rewritable
+          ? 'process.terminatedRw'
+          : 'process.terminatedBad'
       failureText.value = stopping.value ? () => t(terminated) : s.error
       status.value = 'failed'
     }

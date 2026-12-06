@@ -401,6 +401,8 @@
  * - Allow -version to exit 0 cleanly when mkisofs.exe is not bundled.
  * - Acquire 3-handle coexistence burn locks (volume lock+dismount, MCN disable,
  *   and CDROM interface exclusive access) via win32_lock_and_isolate().
+ * - Suppress periodic 0x5C READ BUFFER CAPACITY during Lead-In (LBA < 672) and
+ *   honor DISCRATCHER_GROWISOFS_MAX_SECTORS strictly when test_write != 0.
  */
 #define PRINT_VERSION(cmd)	do {			\
     char *s=strrchr((cmd),'/');				\
@@ -505,6 +507,7 @@ static int open_directio (const char *name,int flag)
 #elif defined(_WIN32)
 
 #include "win32err.h"
+# include <inttypes.h>
 # include <io.h>
 # include <process.h>
 # ifndef F_OK
@@ -516,7 +519,7 @@ static int open_directio (const char *name,int flag)
 static ssize_t pread64(int,void *,size_t,off64_t);
 static ssize_t pwrite64(int,const void *,size_t,off64_t);
 # define poll(a,b,t)	Sleep(t)
-# define LLD		"I64d"
+# define LLD		PRId64
 
 #endif
 
@@ -1857,12 +1860,12 @@ char *setup_fds (char *device)
       return device;
     }
 
-    sprintf(dev,"%.*s\\",sizeof(dev)-2,device);
+    sprintf(dev,"%.*s\\",(int)(sizeof(dev)-2),device);
     if (GetDriveType(dev)!=DRIVE_CDROM)
 	fprintf (stderr,":-( %s is not a CDROM device\n",dev),
 	exit (FATAL_START(EINVAL));
 
-    sprintf(dev,"\\\\.\\%.*s",sizeof(dev)-5,device);
+    sprintf(dev,"\\\\.\\%.*s",(int)(sizeof(dev)-5),device);
     h = CreateFile (dev,GENERIC_WRITE|GENERIC_READ,
 			FILE_SHARE_READ|FILE_SHARE_WRITE,
 			NULL,OPEN_EXISTING,0,NULL);
@@ -2407,13 +2410,34 @@ THR_TYPE reader (void *arg)
   return (reader_exit = (unsigned int)-1);
 }
 
+static unsigned int parse_test_max_sectors_c (void)
+{
+    if (!test_write)
+	return 0;
+    { const char *m_env = getenv ("DISCRATCHER_GROWISOFS_MAX_SECTORS");
+      char *endp = NULL;
+      unsigned long long v;
+	if (m_env == NULL || m_env[0] == '\0')
+	    return 0;
+	v = strtoull (m_env, &endp, 10);
+	if (endp == m_env || *endp != '\0' || v == 0ULL)
+	    return 0;
+	if (v < 16ULL)
+	    v = 16ULL;
+	v = (v + 15ULL) & ~15ULL;
+	if (v > 0x7FFFFF00ULL)
+	    v = 0x7FFFFF00ULL;
+	return (unsigned int)v;
+    }
+}
+
 /*
  * This is executed in main thread context
  */
 int builtin_dd (int infd,int outfd,off64_t outoff)
 { char		*block;
   int		 n;
-  unsigned int	 off,mask;
+  unsigned int	 off,mask,max_ecc_blocks=0;
   struct stat64  sb;
   off64_t	 capacity=0,tracksize=0,startoff=outoff;
 
@@ -2514,6 +2538,25 @@ int builtin_dd (int infd,int outfd,off64_t outoff)
 	}
     }
     if (n<=0) goto out;
+
+    if (test_write)
+    { unsigned int max_sec = parse_test_max_sectors_c ();
+	if (max_sec > 0)
+	{   off64_t max_bytes = (off64_t)max_sec * CD_BLOCK;
+	    if (tracksize == 0 || tracksize > max_bytes)
+		tracksize = max_bytes;
+	    progress.final = outoff + tracksize;
+	    max_ecc_blocks = (unsigned int)((tracksize + DVD_BLOCK - 1) / DVD_BLOCK);
+	    { const char *tenv = getenv ("DISCRATCHER_GROWISOFS_TRACE");
+		if (tenv != NULL && tenv[0] != '\0' && strcmp (tenv, "0") != 0)
+		{   fprintf (stderr,
+			     "[SETUP] TEST_WRITE_CAP max_sectors=%u tracksize_bytes=%" LLD " max_ecc_blocks=%u\n",
+			     max_sec, tracksize, max_ecc_blocks);
+		    fflush (stderr);
+		}
+	    }
+	}
+    }
 
     if (dry_run)  close(infd), close(outfd), exit(0);
 
@@ -2707,9 +2750,12 @@ int builtin_dd (int infd,int outfd,off64_t outoff)
     off  = 0;	/* off is now used as written ECC block counter!!! */
     mask = (the_buffer_size/DVD_BLOCK)-1;
     while (1)
-    {	/* "yielding" spin-lock */
+    {	if (max_ecc_blocks > 0 && off >= max_ecc_blocks)
+	    break;
+
+	/* "yielding" spin-lock */
 	while (!reader_exit && (off == highest_ecc_block))
-	{   if (poor_man && butlz>1.0) butlz = get_buffer_stats(ioctl_handle);
+	{   if (poor_man && off>=42 && butlz>1.0) butlz = get_buffer_stats(ioctl_handle);
 	    __thread_yield();
 	}
 
@@ -2724,8 +2770,8 @@ int builtin_dd (int infd,int outfd,off64_t outoff)
 	}
 	if (the_ring_semaphore) __semaphore_post(the_ring_semaphore);
 
-	/* collect statistics every 64th block or every second MB */
-	if (poor_man && (off&63)==0)
+	/* collect statistics every 64th block or every second MB (after Lead-In LBA 672 = 42*16) */
+	if (poor_man && off>=42 && (off&63)==0)
 	{ float u = get_buffer_stats(ioctl_handle);
 	    /* but show only the minimal value; might appear a bit
 	     * alarming, but it's really more informative... */
@@ -2736,7 +2782,10 @@ int builtin_dd (int infd,int outfd,off64_t outoff)
 	outoff += DVD_BLOCK;
 	progress.current=outoff;
     }
-    n = (reader_exit==(unsigned int)-1)?0:(set_errno(reader_exit),-1);
+    if (max_ecc_blocks > 0 && off >= max_ecc_blocks)
+	n = (reader_exit==0 || reader_exit==(unsigned int)-1)?0:(set_errno(reader_exit),-1);
+    else
+	n = (reader_exit==(unsigned int)-1)?0:(set_errno(reader_exit),-1);
 
     printf ("builtin_dd: %"LLD"*2KB out @ average %.1fx%dKBps\n",
 	    (outoff-startoff)/2048,
@@ -2888,7 +2937,7 @@ void pipe_mkisofs_up (char *mkisofs_argv[],int infd,int outfd,off64_t outoff)
     { DWORD ret;
 
 	if (GetExitCodeProcess (pi.hProcess,&ret) && ret)
-	    fprintf (stderr,":-( mkisofs has failed: %d\n",ret),
+	    fprintf (stderr,":-( mkisofs has failed: %lu\n",(unsigned long)ret),
 	    exit (1);
 	else
 	    perror (":-( GetExitCodeProcess failed"), exit(errno);

@@ -48,7 +48,12 @@ pub fn parse_hdiutil_line(line: &str) -> Option<BurnProgress> {
 /// Parse one stdout or stderr line emitted by `growisofs`.
 pub fn parse_growisofs_line(line: &str) -> Option<BurnProgress> {
     let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with("[QPC ") || trimmed.starts_with("[LOCK]") {
+    if trimmed.is_empty()
+        || trimmed.starts_with("[QPC ")
+        || trimmed.starts_with("[LOCK]")
+        || trimmed.starts_with("[SETUP]")
+        || trimmed.starts_with("[SETUP ")
+    {
         return None;
     }
     if let (Some(open), Some(close_rel)) = (trimmed.find('('), trimmed.find("%)")) {
@@ -146,7 +151,14 @@ pub fn format_growisofs_error(stderr: &str, code: i32) -> String {
             .lines()
             .rev()
             .map(str::trim)
-            .find(|l| !l.is_empty())
+            .find(|l| {
+                !l.is_empty()
+                    && !l.starts_with("[QPC ")
+                    && !l.starts_with("[LOCK]")
+                    && !l.starts_with("[SETUP]")
+                    && !l.starts_with("[SETUP ")
+            })
+            .or_else(|| stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()))
             .unwrap_or("")
             .to_string()
     };
@@ -564,6 +576,18 @@ mod tests {
         assert!(
             parse_growisofs_line(
                 "[QPC +637120ms] WRITE(10) LBA=66784(0x104e0) nbl=16 timeout=600s elapsed=600001ms err=0x5 scsi=0x00 win32=121"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_growisofs_line(
+                "[SETUP] SET STREAMING (0xB6) 28B: 08 00 00 00 00 00 00 00 00 23 10 1F -> GOOD (2ms)"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_growisofs_line(
+                "[SETUP +14ms] MODE SELECT (0x55) Page 05 60B: 05 32 72 25 08 10 -> GOOD"
             )
             .is_none()
         );
