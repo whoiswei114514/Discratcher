@@ -31,7 +31,7 @@ export interface ProcessStep {
    * A step that names it is timed, and its estimate and progress curve learn from earlier
    * steps of the same kind (`timings.ts`).
    */
-  timing?: () => { key: string; scope: string }
+  timing?: () => { key: string; scope: string } | undefined
   /** Stopping here costs the user a disc, so stopping has to be confirmed. */
   dangerous?: () => boolean
   run: (ctx: StepContext) => Promise<unknown>
