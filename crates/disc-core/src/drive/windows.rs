@@ -9,8 +9,8 @@
 use super::{mmc, DvdrWriteMode, OpticalDriveInfo, TimedDrive, TimedRead};
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::ffi::c_void;
-use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::{Deref, DerefMut};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +56,7 @@ const ERROR_SEM_TIMEOUT: i32 = 121;
 const SCSI_STATUS_BUSY: u8 = 0x08;
 /// Sense key 6: a freshly opened drive answers once with UNIT ATTENTION.
 const UNIT_ATTENTION: u8 = 6;
+const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 const CDROM_EXCLUSIVE_CALLER: &[u8] = b"Discratcher";
 
 /// Guards `list()` against probing `\\.\CdRomN` handles while a burn or erase is active.
@@ -106,6 +107,42 @@ extern "system" {
         buffer_len: u32,
         flags: u32,
     ) -> u32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentThread() -> HANDLE;
+    fn GetThreadPriority(thread: HANDLE) -> i32;
+    fn SetThreadPriority(thread: HANDLE, priority: i32) -> i32;
+}
+
+struct BurnThreadPriority {
+    prev: Option<i32>,
+}
+
+impl BurnThreadPriority {
+    fn enter() -> Self {
+        let prev = unsafe {
+            let cur = GetCurrentThread();
+            let old = GetThreadPriority(cur);
+            if old != i32::MAX && SetThreadPriority(cur, THREAD_PRIORITY_ABOVE_NORMAL) != 0 {
+                Some(old)
+            } else {
+                None
+            }
+        };
+        Self { prev }
+    }
+}
+
+impl Drop for BurnThreadPriority {
+    fn drop(&mut self) {
+        if let Some(old) = self.prev {
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), old);
+            }
+        }
+    }
 }
 
 #[repr(C)]
@@ -895,6 +932,7 @@ fn unlock_cdrom_exclusive(h: HANDLE) {
 struct BurnHandle {
     drive: WinDrive,
     exclusive_locked: bool,
+    lock_mode: &'static str,
 }
 
 impl Deref for BurnHandle {
@@ -958,12 +996,15 @@ fn open_locked_for_burn(drive_id: &str) -> Result<BurnHandle, String> {
     if let Some(letter) = drive_letter(drive_id) {
         if let Ok(vol) = open_handle(&format!(r"\\.\{letter}"), DEVICE_ACCESS) {
             lock_and_dismount_volume(&vol);
+            if lock_cdrom_exclusive(vol.h) {
+                return Ok(BurnHandle { drive: vol, exclusive_locked: true, lock_mode: "volume+exclusive" });
+            }
         }
     }
     if let Some(iface) = cdrom_device_interface_path(drive_id) {
         if let Ok(drive) = open_handle(&iface, DEVICE_ACCESS) {
             if lock_cdrom_exclusive(drive.h) {
-                return Ok(BurnHandle { drive, exclusive_locked: true });
+                return Ok(BurnHandle { drive, exclusive_locked: true, lock_mode: "interface+exclusive" });
             }
         }
     }
@@ -971,30 +1012,43 @@ fn open_locked_for_burn(drive_id: &str) -> Result<BurnHandle, String> {
         if let Ok(vol) = open_handle(&format!(r"\\.\{letter}"), DEVICE_ACCESS) {
             lock_and_dismount_volume(&vol);
             let exclusive_locked = lock_cdrom_exclusive(vol.h);
-            return Ok(BurnHandle { drive: vol, exclusive_locked });
+            return Ok(BurnHandle {
+                drive: vol,
+                exclusive_locked,
+                lock_mode: if exclusive_locked { "volume+exclusive" } else { "volume" },
+            });
         }
     }
     let drive = open_rw(drive_id)?;
     let exclusive_locked = lock_cdrom_exclusive(drive.h);
-    Ok(BurnHandle { drive, exclusive_locked })
+    Ok(BurnHandle {
+        drive,
+        exclusive_locked,
+        lock_mode: if exclusive_locked { "rw+exclusive" } else { "rw" },
+    })
 }
 
-fn pick_dao_speed(d: &mut WinDrive, speed: u8, nominal_end_lba: u32) -> (u8, u32, u32, u32) {
-    let mut buf = vec![0u8; 8 + 16 * 16];
-    let listed = if d.exec(&mmc::get_performance_write_speeds(16), Some(&mut buf)).is_ok() {
-        mmc::parse_write_speed_descriptors(&buf)
+fn pick_dao_speed(
+    d: &mut WinDrive,
+    speed: u8,
+    nominal_end_lba: u32,
+) -> (u8, u32, u32, u32, Vec<mmc::WriteSpeedDescriptor>) {
+    let mut buf = AlignedBuffer::new_zeroed(8 + 50 * 16);
+    let listed = if d.exec(&mmc::get_performance_write_speeds(50), Some(buf.as_mut_slice())).is_ok() {
+        mmc::parse_write_speed_descriptors(buf.as_slice())
     } else {
         Vec::new()
     };
     if listed.is_empty() {
-        return (0, nominal_end_lba, 22_160, speed as u32 * 1385);
+        return (0, nominal_end_lba, 22_160, speed as u32 * 1385, listed);
     }
     let speeds_kbps: Vec<i64> = listed.iter().map(|x| x.write_kbps as i64).collect();
     let chosen_kbps = super::burner::pick_speed(speed as i64 * 1385, &speeds_kbps) as u32;
-    listed
+    let chosen = listed
         .iter()
         .find(|x| x.write_kbps == chosen_kbps)
-        .map_or((0, nominal_end_lba, 22_160, chosen_kbps), |x| (x.wrc, x.end_lba, x.read_kbps, x.write_kbps))
+        .map_or((0, nominal_end_lba, 22_160, chosen_kbps), |x| (x.wrc, x.end_lba, x.read_kbps, x.write_kbps));
+    (chosen.0, chosen.1, chosen.2, chosen.3, listed)
 }
 
 fn verify_written_spots(
@@ -1055,7 +1109,12 @@ impl AlignedBuffer {
         Self { ptr, len, layout }
     }
 
-    #[cfg(test)]
+    fn from_slice(src: &[u8]) -> Self {
+        let mut buf = Self::new_zeroed(src.len());
+        buf.as_mut_slice().copy_from_slice(src);
+        buf
+    }
+
     fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
@@ -1232,6 +1291,82 @@ fn build_burn_diag_for_failure(
     diag
 }
 
+fn should_retry_opc_after_reserve(outcome: &OpcOutcome) -> bool {
+    match outcome {
+        OpcOutcome::Deferred => true,
+        OpcOutcome::Done { elapsed_ms } => *elapsed_ms < 1000,
+        OpcOutcome::Unsupported | OpcOutcome::Disabled => false,
+    }
+}
+
+fn prewrite_pace_delay_ms(poll_index: u32) -> u64 {
+    match poll_index {
+        0 => 10,
+        1 => 15,
+        2 => 20,
+        3 => 40,
+        _ => 100,
+    }
+}
+
+fn hex_preview(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().min(32) * 3);
+    for (idx, b) in bytes.iter().take(32).enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!("{b:02X}"));
+    }
+    if bytes.len() > 32 {
+        out.push_str(" ...");
+    }
+    out
+}
+
+/// Lightweight burn trace writer (`%LOCALAPPDATA%\dev.popcornboom.discratcher\burn\last-burn-scsi.log`).
+struct BurnTrace {
+    file: Option<BufWriter<File>>,
+    started: Instant,
+}
+
+impl BurnTrace {
+    fn open() -> Self {
+        let file = std::env::var_os("LOCALAPPDATA").and_then(|local| {
+            let mut path = std::path::PathBuf::from(local);
+            path.push("dev.popcornboom.discratcher");
+            path.push("burn");
+            if std::fs::create_dir_all(&path).is_err() {
+                return None;
+            }
+            path.push("last-burn-scsi.log");
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .ok()
+                .map(BufWriter::new)
+        });
+        Self { file, started: Instant::now() }
+    }
+
+    fn log(&mut self, msg: &str) {
+        if let Some(ref mut w) = self.file {
+            let secs = self.started.elapsed().as_secs_f64();
+            let _ = writeln!(w, "[+{secs:.3}s] {msg}");
+            let _ = w.flush();
+        }
+    }
+}
+
+impl Drop for BurnTrace {
+    fn drop(&mut self) {
+        if let Some(ref mut w) = self.file {
+            let _ = w.flush();
+        }
+    }
+}
+
 fn dao_link_size_order(feature_0021_reply: Option<&[u8]>) -> [bool; 2] {
     if feature_0021_reply.is_some_and(mmc::feature_0021_has_link_size_16) {
         [true, false]
@@ -1289,7 +1424,9 @@ fn wait_after_write_busy(
     pause_retries: u32,
     retry_deadline: Instant,
     last_busy_ui: &mut Instant,
+    cap_buf: &mut AlignedBuffer,
     buf_cap_supported: &mut bool,
+    buf_cap_seen_nonzero_free: &mut bool,
     cancel: &AtomicBool,
     on_progress: &(dyn Fn(f64, &str) + Send + Sync),
 ) -> Result<bool, DaoBurnError> {
@@ -1321,7 +1458,6 @@ fn wait_after_write_busy(
                     return Ok(true);
                 }
                 let tur_ready_since = Instant::now();
-                let mut cap_buf = [0u8; 12];
                 loop {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(DaoBurnError::Failed("已取消".into()));
@@ -1329,9 +1465,12 @@ fn wait_after_write_busy(
                     if Instant::now() >= retry_deadline {
                         return Ok(false);
                     }
-                    match d.exec_with_timeout(&mmc::read_buffer_capacity(), Some(&mut cap_buf[..]), 5) {
+                    match d.exec_with_timeout(&mmc::read_buffer_capacity(), Some(cap_buf.as_mut_slice()), 5) {
                         Ok(()) => {
-                            if let Some((total, free)) = mmc::parse_buffer_capacity(&cap_buf) {
+                            if let Some((total, free)) = mmc::parse_buffer_capacity(cap_buf.as_slice()) {
+                                if total > 0 && free > 0 {
+                                    *buf_cap_seen_nonzero_free = true;
+                                }
                                 if total == 0 || free >= bytes as u32 || tur_ready_since.elapsed() >= Duration::from_secs(1) {
                                     return Ok(true);
                                 }
@@ -1361,6 +1500,7 @@ fn wait_after_write_busy(
 fn run_opc(
     d: &mut WinDrive,
     cancel: &AtomicBool,
+    trace: &mut BurnTrace,
     on_progress: &(dyn Fn(f64, &str) + Send + Sync),
 ) -> Result<OpcOutcome, DaoBurnError> {
     let started = Instant::now();
@@ -1379,26 +1519,31 @@ fn run_opc(
             Ok(()) => {
                 wait_opc(d).map_err(DaoBurnError::Failed)?;
                 let elapsed_ms = started.elapsed().as_millis() as u64;
+                trace.log(&format!("SEND OPC attempt={attempt} -> Ok waited elapsed_ms={elapsed_ms}"));
                 on_progress(0.0, &format!("激光功率校准完成 ({:.1}s)", elapsed_ms as f64 / 1000.0));
                 return Ok(OpcOutcome::Done { elapsed_ms });
             }
-            Err(f) => match classify_opc_error(&f) {
-                OpcAction::WaitReady => {
-                    wait_opc(d).map_err(DaoBurnError::Failed)?;
-                    let elapsed_ms = started.elapsed().as_millis() as u64;
-                    on_progress(0.0, &format!("激光功率校准完成 ({:.1}s)", elapsed_ms as f64 / 1000.0));
-                    return Ok(OpcOutcome::Done { elapsed_ms });
+            Err(f) => {
+                trace.log(&format!("SEND OPC attempt={attempt} -> Err {}", f.text(0x54)));
+                match classify_opc_error(&f) {
+                    OpcAction::WaitReady => {
+                        wait_opc(d).map_err(DaoBurnError::Failed)?;
+                        let elapsed_ms = started.elapsed().as_millis() as u64;
+                        trace.log(&format!("SEND OPC in_progress -> done elapsed_ms={elapsed_ms}"));
+                        on_progress(0.0, &format!("激光功率校准完成 ({:.1}s)", elapsed_ms as f64 / 1000.0));
+                        return Ok(OpcOutcome::Done { elapsed_ms });
+                    }
+                    OpcAction::RetryOnceAfterReady if attempt == 0 => {
+                        wait_opc(d).map_err(DaoBurnError::Failed)?;
+                    }
+                    OpcAction::RetryOnceAfterReady => {
+                        return Err(DaoBurnError::Failed(format!("激光功率校准 (OPC) 持续忙（{}）", f.text(0x54))));
+                    }
+                    OpcAction::DeferAfterReserve => return Ok(OpcOutcome::Deferred),
+                    OpcAction::UnsupportedSkip => return Ok(OpcOutcome::Unsupported),
+                    OpcAction::Fatal(msg) => return Err(DaoBurnError::Failed(msg)),
                 }
-                OpcAction::RetryOnceAfterReady if attempt == 0 => {
-                    wait_opc(d).map_err(DaoBurnError::Failed)?;
-                }
-                OpcAction::RetryOnceAfterReady => {
-                    return Err(DaoBurnError::Failed(format!("激光功率校准 (OPC) 持续忙（{}）", f.text(0x54))));
-                }
-                OpcAction::DeferAfterReserve => return Ok(OpcOutcome::Deferred),
-                OpcAction::UnsupportedSkip => return Ok(OpcOutcome::Unsupported),
-                OpcAction::Fatal(msg) => return Err(DaoBurnError::Failed(msg)),
-            },
+            }
         }
     }
     Ok(OpcOutcome::Unsupported)
@@ -1439,7 +1584,14 @@ fn burn_dvdr_direct(
     on_progress: &(dyn Fn(f64, &str) + Send + Sync),
 ) -> Result<(), DaoBurnError> {
     const WRITE_TIMEOUT_S: u32 = 180;
-    const BUFFER_POOL_COUNT: usize = 256;
+    const BUFFER_POOL_COUNT: usize = 512;
+
+    let _prio = BurnThreadPriority::enter();
+    let mut trace = BurnTrace::open();
+    trace.log(&format!(
+        "START drive={drive_id} speed={speed}x verify={verify} opc={perform_opc} mode={} iso={iso}",
+        write_mode.label()
+    ));
 
     {
         let mut probe = open_rw(drive_id).map_err(DaoBurnError::Failed)?;
@@ -1449,11 +1601,15 @@ fn burn_dvdr_direct(
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        if probe.current_profile() != Some(mmc::PROFILE_DVDR_SEQ) || probe.disc_status() != Some(0) {
+        let prof = probe.current_profile();
+        let st = probe.disc_status();
+        trace.log(&format!("PROBE profile={prof:?} disc_status={st:?}"));
+        if prof != Some(mmc::PROFILE_DVDR_SEQ) || st != Some(0) {
             return Err(DaoBurnError::Unsupported);
         }
     }
     let mut d = open_locked_for_burn(drive_id).map_err(DaoBurnError::Failed)?;
+    trace.log(&format!("LOCKED lock_mode={} exclusive={}", d.lock_mode, d.exclusive_locked));
 
     let file = File::open(iso).map_err(|e| DaoBurnError::Failed(format!("无法打开镜像：{e}")))?;
     let file_len = file.metadata().map_err(|e| DaoBurnError::Failed(format!("读取镜像信息失败：{e}")))?.len();
@@ -1464,9 +1620,11 @@ fn burn_dvdr_direct(
         .map_err(|_| DaoBurnError::Failed("镜像大小超出 32 位扇区范围".into()))?;
     let reserve_sectors = file_sectors.div_ceil(16) * 16;
 
-    let mut track_buf = [0u8; 40];
-    if d.exec(&mmc::read_track_info(1, track_buf.len() as u16), Some(&mut track_buf[..])).is_ok() {
-        if let Some(free) = mmc::parse_track_free_blocks(&track_buf) {
+    let mut track_buf = AlignedBuffer::new_zeroed(40);
+    if d.exec(&mmc::read_track_info(1, track_buf.as_slice().len() as u16), Some(track_buf.as_mut_slice())).is_ok() {
+        let free_opt = mmc::parse_track_free_blocks(track_buf.as_slice());
+        trace.log(&format!("READ TRACK INFO(1): free={free_opt:?} reserve_sectors={reserve_sectors}"));
+        if let Some(free) = free_opt {
             if reserve_sectors > free {
                 return Err(DaoBurnError::Failed(format!("镜像有 {reserve_sectors} 个扇区，光盘只剩 {free} 个")));
             }
@@ -1477,56 +1635,102 @@ fn burn_dvdr_direct(
     let _ = lock.0.exec(&mmc::prevent_medium_removal(true), None);
     let _ = lock.0.exec(&mmc::sync_cache(false), None);
 
-    let (wrc, end_lba, read_kbps, write_kbps) = pick_dao_speed(lock.0, speed, reserve_sectors.saturating_sub(1));
-    let mut stream_desc = mmc::set_streaming_descriptor(wrc, end_lba, read_kbps, write_kbps);
-    if lock.0.exec_out(&mmc::set_streaming_cdb(stream_desc.len() as u16), &mut stream_desc, TIMEOUT_S).is_err() {
-        let _ = lock.0.exec(&mmc::set_write_speed(0xFFFF, write_kbps.min(u16::MAX as u32) as u16), None);
+    let (wrc, end_lba, read_kbps, write_kbps, listed_speeds) =
+        pick_dao_speed(lock.0, speed, reserve_sectors.saturating_sub(1));
+    trace.log(&format!(
+        "SPEED listed={listed_speeds:?} -> chosen=(wrc={wrc}, end_lba={end_lba}, read_kbps={read_kbps}, write_kbps={write_kbps})"
+    ));
+    let stream_raw = mmc::set_streaming_descriptor(wrc, end_lba, read_kbps, write_kbps);
+    let mut stream_desc = AlignedBuffer::from_slice(&stream_raw);
+    match lock.0.exec_out(&mmc::set_streaming_cdb(stream_desc.as_slice().len() as u16), stream_desc.as_mut_slice(), TIMEOUT_S) {
+        Ok(()) => trace.log(&format!("SET STREAMING Ok: {}", hex_preview(stream_desc.as_slice()))),
+        Err(f) => {
+            trace.log(&format!("SET STREAMING Err {} -> fallback SET CD SPEED", f.text(0xB6)));
+            let _ = lock.0.exec(&mmc::set_write_speed(0xFFFF, write_kbps.min(u16::MAX as u32) as u16), None);
+        }
     }
     on_progress(0.0, &format!("写入速度 {}x ({})", (write_kbps as f64 / 138.5).round() / 10.0, write_mode.label()));
 
-    let mut mp_def = vec![0u8; 64];
-    if lock.0.exec(&mmc::mode_sense_10_defaults(0x05, mp_def.len() as u16), Some(&mut mp_def[..])).is_ok() {
-        if let Some(mut reset_page) = mmc::build_mode_page_05_reset(&mp_def) {
-            if let Ok(len) = u16::try_from(reset_page.len()) {
-                let _ = lock.0.exec_out(&mmc::mode_select_10(len), &mut reset_page, TIMEOUT_S);
+    let mut mp_2a = AlignedBuffer::new_zeroed(0xFC);
+    match lock.0.exec(&mmc::mode_sense_10(0x2A, mp_2a.as_slice().len() as u16), Some(mp_2a.as_mut_slice())) {
+        Ok(()) => trace.log(&format!("MODE SENSE 2A Ok: {}", hex_preview(mp_2a.as_slice()))),
+        Err(f) => trace.log(&format!("MODE SENSE 2A Err: {}", f.text(0x5A))),
+    }
+    let mut gp_nom = AlignedBuffer::new_zeroed(24);
+    match lock.0.exec(&mmc::get_performance_nominal_write(1), Some(gp_nom.as_mut_slice())) {
+        Ok(()) => trace.log(&format!("GET PERF 0x14 Ok: {}", hex_preview(gp_nom.as_slice()))),
+        Err(f) => trace.log(&format!("GET PERF 0x14 Err: {}", f.text(0xAC))),
+    }
+
+    let mut mp_cur = AlignedBuffer::new_zeroed(0xFC);
+    match lock.0.exec(&mmc::mode_sense_10(0x05, mp_cur.as_slice().len() as u16), Some(mp_cur.as_mut_slice())) {
+        Ok(()) => trace.log(&format!("MODE SENSE 05 initial Ok: {}", hex_preview(mp_cur.as_slice()))),
+        Err(f) => trace.log(&format!("MODE SENSE 05 initial Err: {}", f.text(0x5A))),
+    }
+
+    let mut mp_def = AlignedBuffer::new_zeroed(0xFC);
+    if lock.0.exec(&mmc::mode_sense_10_defaults(0x05, mp_def.as_slice().len() as u16), Some(mp_def.as_mut_slice())).is_ok() {
+        trace.log(&format!("MODE SENSE 85 defaults: {}", hex_preview(mp_def.as_slice())));
+        if let Some(reset_vec) = mmc::build_mode_page_05_reset(mp_def.as_slice()) {
+            let mut reset_page = AlignedBuffer::from_slice(&reset_vec);
+            if let Ok(len) = u16::try_from(reset_page.as_slice().len()) {
+                let r = lock.0.exec_out(&mmc::mode_select_10(len), reset_page.as_mut_slice(), TIMEOUT_S);
+                trace.log(&format!("MODE SELECT reset ({len}B): {:?}", r.as_ref().err().map(|f| f.text(0x55))));
             }
         }
     }
 
-    let mut feat_0021 = [0u8; 32];
-    let feat_opt = lock.0
-        .exec(&mmc::get_config_feature(0x0021, feat_0021.len() as u16), Some(&mut feat_0021[..]))
-        .ok()
-        .map(|()| &feat_0021[..]);
+    let mut feat_0021 = AlignedBuffer::new_zeroed(0xFC);
+    let feat_ok = lock.0
+        .exec(&mmc::get_config_feature(0x0021, feat_0021.as_slice().len() as u16), Some(feat_0021.as_mut_slice()))
+        .is_ok();
+    let feat_opt = feat_ok.then_some(feat_0021.as_slice());
+    trace.log(&format!(
+        "GET CONFIG 0x0021 ok={feat_ok} has_link_16={} raw={}",
+        feat_opt.is_some_and(mmc::feature_0021_has_link_size_16),
+        hex_preview(feat_0021.as_slice())
+    ));
 
-    let mut mp_buf = vec![0u8; 64];
+    let mut mp_buf = AlignedBuffer::new_zeroed(0xFC);
     lock.0
-        .exec(&mmc::mode_sense_10(0x05, mp_buf.len() as u16), Some(&mut mp_buf[..]))
+        .exec(&mmc::mode_sense_10(0x05, mp_buf.as_slice().len() as u16), Some(mp_buf.as_mut_slice()))
         .map_err(|_| DaoBurnError::Unsupported)?;
     let mut mode_applied = false;
     match write_mode {
         DvdrWriteMode::Dao => {
             for with_link_size in dao_link_size_order(feat_opt) {
-                let Some(mut page) = mmc::build_mode_page_05_dao(&mp_buf, with_link_size) else {
+                let Some(page_vec) = mmc::build_mode_page_05_dao(mp_buf.as_slice(), with_link_size) else {
                     return Err(DaoBurnError::Unsupported);
                 };
-                let page_len = u16::try_from(page.len()).map_err(|_| DaoBurnError::Unsupported)?;
-                if lock.0.exec_out(&mmc::mode_select_10(page_len), &mut page, TIMEOUT_S).is_ok() {
-                    mode_applied = true;
-                    break;
+                let mut page = AlignedBuffer::from_slice(&page_vec);
+                let page_len = u16::try_from(page.as_slice().len()).map_err(|_| DaoBurnError::Unsupported)?;
+                let preview = hex_preview(&page.as_slice()[8..]);
+                match lock.0.exec_out(&mmc::mode_select_10(page_len), page.as_mut_slice(), TIMEOUT_S) {
+                    Ok(()) => {
+                        trace.log(&format!("MODE SELECT DAO (with_link={with_link_size}) Ok: {preview}"));
+                        mode_applied = true;
+                        break;
+                    }
+                    Err(f) => trace.log(&format!("MODE SELECT DAO (with_link={with_link_size}) Err {}: {preview}", f.text(0x55))),
                 }
             }
         }
         DvdrWriteMode::Incremental => {
             let has_link_16 = feat_opt.is_some_and(mmc::feature_0021_has_link_size_16);
             for &(b10, b11, ls, pkt) in incremental_mode_page_candidates(has_link_16) {
-                let Some(mut page) = mmc::build_mode_page_05_incremental(&mp_buf, b10, b11, ls, pkt) else {
+                let Some(page_vec) = mmc::build_mode_page_05_incremental(mp_buf.as_slice(), b10, b11, ls, pkt) else {
                     return Err(DaoBurnError::Unsupported);
                 };
-                let page_len = u16::try_from(page.len()).map_err(|_| DaoBurnError::Unsupported)?;
-                if lock.0.exec_out(&mmc::mode_select_10(page_len), &mut page, TIMEOUT_S).is_ok() {
-                    mode_applied = true;
-                    break;
+                let mut page = AlignedBuffer::from_slice(&page_vec);
+                let page_len = u16::try_from(page.as_slice().len()).map_err(|_| DaoBurnError::Unsupported)?;
+                let preview = hex_preview(&page.as_slice()[8..]);
+                match lock.0.exec_out(&mmc::mode_select_10(page_len), page.as_mut_slice(), TIMEOUT_S) {
+                    Ok(()) => {
+                        trace.log(&format!("MODE SELECT INC ({b10:02X} {b11:02X}) Ok: {preview}"));
+                        mode_applied = true;
+                        break;
+                    }
+                    Err(f) => trace.log(&format!("MODE SELECT INC ({b10:02X} {b11:02X}) Err {}: {preview}", f.text(0x55))),
                 }
             }
         }
@@ -1535,44 +1739,71 @@ fn burn_dvdr_direct(
         return Err(DaoBurnError::Unsupported);
     }
 
-    let mut check_buf = vec![0u8; 64];
+    let mut check_buf = AlignedBuffer::new_zeroed(0xFC);
     lock.0
-        .exec(&mmc::mode_sense_10(0x05, check_buf.len() as u16), Some(&mut check_buf[..]))
+        .exec(&mmc::mode_sense_10(0x05, check_buf.as_slice().len() as u16), Some(check_buf.as_mut_slice()))
         .map_err(|_| DaoBurnError::Unsupported)?;
-    let bdl = u16::from_be_bytes([check_buf[6], check_buf[7]]) as usize;
+    trace.log(&format!("MODE SENSE 05 verify: {}", hex_preview(check_buf.as_slice())));
+    let check_slice = check_buf.as_slice();
+    let bdl = u16::from_be_bytes([check_slice[6], check_slice[7]]) as usize;
     let p = 8 + bdl;
     let expected_write_type = match write_mode {
         DvdrWriteMode::Incremental => 0,
         DvdrWriteMode::Dao => 2,
     };
-    let mode_ok = check_buf
+    let mode_ok = check_slice
         .get(p + 2)
         .is_some_and(|v| (v & 0x10) == 0 && (v & 0x0F) == expected_write_type);
     if !mode_ok {
+        trace.log(&format!("MODE SENSE 05 mismatch: p={p} b2={:?}", check_slice.get(p + 2)));
         return Err(DaoBurnError::Unsupported);
     }
 
     let mut opc_outcome = if perform_opc {
-        run_opc(lock.0, cancel, on_progress)?
+        run_opc(lock.0, cancel, &mut trace, on_progress)?
     } else {
         OpcOutcome::Disabled
     };
 
     if write_mode == DvdrWriteMode::Dao {
         match lock.0.exec_with_timeout(&mmc::reserve_track(reserve_sectors), None, 30) {
-            Ok(()) => {}
+            Ok(()) => trace.log(&format!("RESERVE TRACK({reserve_sectors}) Ok")),
             Err(f) if f.is_invalid_command() => return Err(DaoBurnError::Unsupported),
-            Err(f) => return Err(DaoBurnError::Failed(f.text(0x53))),
+            Err(f) => {
+                trace.log(&format!("RESERVE TRACK({reserve_sectors}) Err {}", f.text(0x53)));
+                return Err(DaoBurnError::Failed(f.text(0x53)));
+            }
         }
 
-        if perform_opc && opc_outcome == OpcOutcome::Deferred {
-            opc_outcome = run_opc(lock.0, cancel, on_progress)?;
+        if perform_opc && should_retry_opc_after_reserve(&opc_outcome) {
+            let retry_outcome = run_opc(lock.0, cancel, &mut trace, on_progress)?;
+            trace.log(&format!("SEND OPC post-reserve retry: {retry_outcome:?}"));
+            opc_outcome = match (&opc_outcome, &retry_outcome) {
+                (OpcOutcome::Done { elapsed_ms: prev }, OpcOutcome::Done { elapsed_ms: next }) if prev >= next => opc_outcome,
+                _ => retry_outcome,
+            };
         }
     }
     lock.0.wait_ready(cancel, true, Duration::from_secs(30)).map_err(DaoBurnError::Failed)?;
 
+    let mut init_cap = AlignedBuffer::new_zeroed(12);
+    let mut buf_cap_seen_nonzero_free = false;
+    match lock.0.exec_with_timeout(&mmc::read_buffer_capacity(), Some(init_cap.as_mut_slice()), 5) {
+        Ok(()) => {
+            let parsed = mmc::parse_buffer_capacity(init_cap.as_slice());
+            if let Some((total, free)) = parsed {
+                if total > 0 && free > 0 {
+                    buf_cap_seen_nonzero_free = true;
+                }
+            }
+            trace.log(&format!("INIT 0x5C: parsed={parsed:?} raw={}", hex_preview(init_cap.as_slice())));
+        }
+        Err(f) => trace.log(&format!("INIT 0x5C failed: {}", f.text(0x5C))),
+    }
+
     let chunk_sectors = query_max_transfer_sectors(lock.0);
     let chunk_capacity = chunk_sectors as usize * 2048;
+    trace.log(&format!("TRANSFER chunk_sectors={chunk_sectors} chunk_bytes={chunk_capacity} pool={BUFFER_POOL_COUNT}"));
 
     on_progress(0.0, &format!("写入数据 ({})", write_mode.label()));
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, usize, AlignedBuffer), String>>(BUFFER_POOL_COUNT);
@@ -1635,9 +1866,9 @@ fn burn_dvdr_direct(
     };
 
     let total_chunks = reserve_sectors.div_ceil(chunk_sectors) as usize;
-    let prefill_target = total_chunks.min(64);
+    let prefill_target = total_chunks.min(256);
     {
-        let prefill_deadline = Instant::now() + Duration::from_secs(2);
+        let prefill_deadline = Instant::now() + Duration::from_secs(3);
         if let Ok(mut guard) = prefill.0.lock() {
             while guard.0 < prefill_target && !guard.1 && !cancel.load(Ordering::Relaxed) {
                 let now = Instant::now();
@@ -1651,13 +1882,15 @@ fn burn_dvdr_direct(
         }
     }
 
+    let mut pause_stats = WritePauseStats::default();
     let write_res: Result<(), DaoBurnError> = (|| {
         let mut last_report = Instant::now();
         let mut last_report_lba = 0u32;
         let mut smoothed_mb_s = 0.0f64;
         let mut lba = 0u32;
         let mut buf_cap_supported = true;
-        let mut pause_stats = WritePauseStats::default();
+        let mut pace_buffer = false;
+        let mut cap_buf = init_cap;
 
         while lba < reserve_sectors {
             if cancel.load(Ordering::Relaxed) {
@@ -1670,6 +1903,79 @@ fn burn_dvdr_direct(
                 Err(_) => return Err(DaoBurnError::Failed("镜像读取线程意外结束".into())),
             };
 
+            if lba >= 512 && !buf_cap_seen_nonzero_free && buf_cap_supported && (lba % 1024 == 0) {
+                match lock.0.exec_with_timeout(&mmc::read_buffer_capacity(), Some(cap_buf.as_mut_slice()), 5) {
+                    Ok(()) => {
+                        if let Some((total, free)) = mmc::parse_buffer_capacity(cap_buf.as_slice()) {
+                            if total > 0 && free > 0 {
+                                buf_cap_seen_nonzero_free = true;
+                                trace.log(&format!("0x5C armed at LBA {lba}: total={total} free={free}"));
+                            }
+                        }
+                    }
+                    Err(cf) if cf.is_invalid_command() => {
+                        buf_cap_supported = false;
+                        trace.log(&format!("0x5C unsupported at LBA {lba}"));
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            if pace_buffer && buf_cap_supported && buf_cap_seen_nonzero_free {
+                let pace_began = Instant::now();
+                let pace_deadline = pace_began + Duration::from_secs(20);
+                let mut last_pace_ui = pace_began;
+                let mut poll_idx = 0u32;
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
+                        return Err(DaoBurnError::Failed("已取消".into()));
+                    }
+                    if Instant::now() >= pace_deadline {
+                        break;
+                    }
+                    match lock.0.exec_with_timeout(&mmc::read_buffer_capacity(), Some(cap_buf.as_mut_slice()), 5) {
+                        Ok(()) => {
+                            if let Some((total, free)) = mmc::parse_buffer_capacity(cap_buf.as_slice()) {
+                                if total == 0 || free >= bytes as u32 {
+                                    break;
+                                }
+                                if pace_began.elapsed() >= Duration::from_secs(1) && last_pace_ui.elapsed() >= Duration::from_secs(1) {
+                                    last_pace_ui = Instant::now();
+                                    let pct = (lba as f64 * 99.0 / reserve_sectors as f64).clamp(0.0, 99.0);
+                                    let secs = pace_began.elapsed().as_secs();
+                                    let msg = if smoothed_mb_s > 0.05 {
+                                        let x = smoothed_mb_s / 1.385;
+                                        format!("写入数据 · 等待光驱校准/缓存 ({secs}s, {x:.1}x)")
+                                    } else {
+                                        format!("写入数据 · 等待光驱校准/缓存 ({secs}s)")
+                                    };
+                                    on_progress(pct, &msg);
+                                }
+                                sleep_cancellable(cancel, Duration::from_millis(prewrite_pace_delay_ms(poll_idx)))?;
+                                poll_idx = poll_idx.saturating_add(1);
+                            } else {
+                                break;
+                            }
+                        }
+                        Err(cf) if cf.is_invalid_command() => {
+                            buf_cap_supported = false;
+                            break;
+                        }
+                        Err(cf) if cf.write_busy() || cf.retryable() => {
+                            sleep_cancellable(cancel, Duration::from_millis(250))?;
+                            let _ = lock.0.exec_once(&TEST_UNIT_READY, None, 15);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let waited_ms = pace_began.elapsed().as_millis() as u64;
+                if waited_ms >= 250 {
+                    pause_stats.record(lba, waited_ms, poll_idx, (0x00, 0x00, 0x00));
+                    trace.log(&format!("prewrite 0x5C pause at LBA {lba}: {waited_ms}ms polls={poll_idx}"));
+                }
+            }
+
             let cdb = mmc::write10(lba, blocks as u16);
             let retry_deadline = Instant::now() + Duration::from_secs(WRITE_TIMEOUT_S as u64);
             let mut last_busy_ui = Instant::now();
@@ -1681,16 +1987,28 @@ fn burn_dvdr_direct(
                     let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
                     return Err(DaoBurnError::Failed("已取消".into()));
                 }
+                let write_t0 = Instant::now();
                 // Sent once, never repeated on UNIT ATTENTION: after a bus reset or a disc
                 // change the drive may have dropped the track it was writing.
                 match lock.0.exec_dir_once(&cdb, SCSI_IOCTL_DATA_OUT, Some(&mut chunk.as_mut_slice()[..bytes]), WRITE_TIMEOUT_S) {
                     Ok(()) => {
+                        if write_t0.elapsed() >= Duration::from_millis(25) {
+                            pace_buffer = true;
+                        }
                         if let Some(t0) = pause_started {
-                            pause_stats.record(lba, t0.elapsed().as_millis() as u64, pause_retries, pause_sense);
+                            let ms = t0.elapsed().as_millis() as u64;
+                            pause_stats.record(lba, ms, pause_retries, pause_sense);
+                            if ms >= 250 {
+                                trace.log(&format!(
+                                    "write_busy pause cleared at LBA {lba}: {ms}ms retries={pause_retries} sense={:02X}/{:02X}/{:02X}",
+                                    pause_sense.0, pause_sense.1, pause_sense.2
+                                ));
+                            }
                         }
                         break;
                     }
                     Err(f) if f.write_busy() => {
+                        pace_buffer = true;
                         pause_started.get_or_insert_with(Instant::now);
                         pause_retries += 1;
                         pause_sense = (f.sense_key, f.asc, f.ascq);
@@ -1703,7 +2021,9 @@ fn burn_dvdr_direct(
                             pause_retries,
                             retry_deadline,
                             &mut last_busy_ui,
+                            &mut cap_buf,
                             &mut buf_cap_supported,
+                            &mut buf_cap_seen_nonzero_free,
                             cancel,
                             on_progress,
                         ) {
@@ -1713,6 +2033,7 @@ fn burn_dvdr_direct(
                                     pause_stats.record(lba, t0.elapsed().as_millis() as u64, pause_retries, pause_sense);
                                 }
                                 let diag = build_burn_diag_for_failure(write_mode, &opc_outcome, &pause_stats, lba, &f);
+                                trace.log(&format!("WRITE(10) timeout at LBA {lba}: {} [{diag}]", f.text(0x2A)));
                                 return Err(DaoBurnError::Failed(format_write_failure_with_diag(&f, lba, Some(&diag))));
                             }
                             Err(e) => {
@@ -1728,6 +2049,7 @@ fn burn_dvdr_direct(
                             pause_stats.record(lba, t0.elapsed().as_millis() as u64, pause_retries, pause_sense);
                         }
                         let diag = build_burn_diag_for_failure(write_mode, &opc_outcome, &pause_stats, lba, &f);
+                        trace.log(&format!("WRITE(10) Err at LBA {lba}: {} [{diag}]", f.text(0x2A)));
                         return Err(DaoBurnError::Failed(format_write_failure_with_diag(&f, lba, Some(&diag))));
                     }
                 }
@@ -1802,6 +2124,10 @@ fn burn_dvdr_direct(
     }
 
     on_progress(100.0, "刻录完成");
+    trace.log(&format!(
+        "DONE ok ({})",
+        pause_stats.summary().unwrap_or_else(|| "no pauses".to_string())
+    ));
     Ok(())
 }
 
@@ -2047,5 +2373,34 @@ mod tests {
 
         let dao_timeout = build_burn_diag_for_failure(DvdrWriteMode::Dao, &opc, &stats, 50_000, &timeout_err);
         assert!(!dao_timeout.contains("不兼容增量模式"), "got: {dao_timeout}");
+    }
+
+    #[test]
+    fn aligned_buffer_from_slice_preserves_bytes_and_alignment() {
+        let payload: Vec<u8> = (0..60).map(|i| (i * 3 + 7) as u8).collect();
+        let buf = AlignedBuffer::from_slice(&payload);
+        assert_eq!((buf.as_slice().as_ptr() as usize) % 4096, 0);
+        assert_eq!(buf.as_slice(), payload.as_slice());
+    }
+
+    #[test]
+    fn prewrite_pace_delay_ramps_smoothly() {
+        assert_eq!(prewrite_pace_delay_ms(0), 10);
+        assert_eq!(prewrite_pace_delay_ms(1), 15);
+        assert_eq!(prewrite_pace_delay_ms(2), 20);
+        assert_eq!(prewrite_pace_delay_ms(3), 40);
+        assert_eq!(prewrite_pace_delay_ms(4), 100);
+        assert_eq!(prewrite_pace_delay_ms(20), 100);
+    }
+
+    #[test]
+    fn should_retry_opc_after_reserve_retries_fast_or_deferred_opc() {
+        assert!(should_retry_opc_after_reserve(&OpcOutcome::Deferred));
+        assert!(should_retry_opc_after_reserve(&OpcOutcome::Done { elapsed_ms: 0 }));
+        assert!(should_retry_opc_after_reserve(&OpcOutcome::Done { elapsed_ms: 999 }));
+        assert!(!should_retry_opc_after_reserve(&OpcOutcome::Done { elapsed_ms: 1000 }));
+        assert!(!should_retry_opc_after_reserve(&OpcOutcome::Done { elapsed_ms: 13_000 }));
+        assert!(!should_retry_opc_after_reserve(&OpcOutcome::Unsupported));
+        assert!(!should_retry_opc_after_reserve(&OpcOutcome::Disabled));
     }
 }

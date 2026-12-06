@@ -519,6 +519,11 @@ pub mod mmc {
         [0xAC, 0, 0, 0, 0, 0, 0, 0, m[0], m[1], 0x03, 0]
     }
 
+    pub fn get_performance_nominal_write(max_descriptors: u16) -> [u8; 12] {
+        let m = max_descriptors.to_be_bytes();
+        [0xAC, 0x14, 0, 0, 0, 0, 0, 0, m[0], m[1], 0x00, 0]
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct WriteSpeedDescriptor {
         pub wrc: u8,
@@ -1094,6 +1099,7 @@ pub mod mmc {
             assert_eq!(parse_buffer_capacity(&[0u8; 8]), None);
             assert_eq!(mode_sense_10_defaults(0x05, 64), [0x5A, 0, 0x85, 0, 0, 0, 0, 0, 64, 0]);
             assert_eq!(get_config_feature(0x0021, 32), [0x46, 0x02, 0x00, 0x21, 0, 0, 0, 0, 32, 0]);
+            assert_eq!(get_performance_nominal_write(1), [0xAC, 0x14, 0, 0, 0, 0, 0, 0, 0x00, 0x01, 0x00, 0]);
         }
 
         #[test]
