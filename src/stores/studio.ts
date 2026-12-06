@@ -76,7 +76,7 @@ const BURN_SAFETY_KEY = 'discratcher.burnSafety'
 const DESIGN_LOCATION_KEY = 'discratcher.holo.designLocation'
 
 function loadBurnSafety() {
-  const defaults = { servoSafeDither: true, maxDarkDutyCycle: 0.65, performOpc: true, dvdrIncremental: true, autoCleanIso: true }
+  const defaults = { servoSafeDither: true, maxDarkDutyCycle: 0.65, performOpc: true, dvdrIncremental: false, dvdrModeVersion: 2, autoCleanIso: true }
   try {
     const raw = localStorage.getItem(BURN_SAFETY_KEY)
     if (!raw) return defaults
@@ -88,7 +88,11 @@ function loadBurnSafety() {
       servoSafeDither: typeof parsed.servoSafeDither === 'boolean' ? parsed.servoSafeDither : defaults.servoSafeDither,
       maxDarkDutyCycle: duty,
       performOpc: typeof parsed.performOpc === 'boolean' ? parsed.performOpc : defaults.performOpc,
-      dvdrIncremental: typeof parsed.dvdrIncremental === 'boolean' ? parsed.dvdrIncremental : defaults.dvdrIncremental,
+      dvdrIncremental:
+        parsed.dvdrModeVersion === 2 && typeof parsed.dvdrIncremental === 'boolean'
+          ? parsed.dvdrIncremental
+          : defaults.dvdrIncremental,
+      dvdrModeVersion: 2,
       autoCleanIso: typeof parsed.autoCleanIso === 'boolean' ? parsed.autoCleanIso : defaults.autoCleanIso,
     }
   } catch {

@@ -2721,7 +2721,7 @@ fn mcp_tools_list() -> Vec<Value> {
                     "speed": { "type": "integer", "minimum": 1, "maximum": 24, "description": "Write speed multiple (default 4)." },
                     "verify": { "type": "boolean", "description": "Verify written sectors after burning (default false)." },
                     "performOpc": { "type": "boolean", "description": "Run Optimum Power Calibration (OPC) before writing (default true)." },
-                    "writeMode": { "type": "string", "enum": ["incremental", "dao"], "description": "DVD-R write mode on Windows: incremental (default, defers Lead-In until finalization) or dao (Disc-at-Once)." },
+                    "writeMode": { "type": "string", "enum": ["incremental", "dao"], "description": "DVD-R write mode on Windows: dao (default, Disc-at-Once, recommended) or incremental (experimental, defers Lead-In until finalization; some USB drives stall at 0%)." },
                     "autoCleanIso": { "type": "boolean", "description": "Delete temporary ISO file when finished or failed (default true)." },
                     "chromaWeight": { "type": "number" },
                     "exposure": { "type": "number" },

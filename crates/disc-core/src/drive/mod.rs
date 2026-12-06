@@ -19,20 +19,20 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::AtomicBool;
 
 /// DVD-R sequential recording mode on Windows direct SCSI burns.
-/// `Incremental` (default) writes data before Lead-In so mid-burn failures do not brick the
-/// disc's Lead-In; `Dao` writes Disc-at-Once in a single continuous track (used for calibration).
+/// `Dao` (default) writes Disc-at-Once in a single continuous track for broad USB/DVD-R
+/// compatibility; `Incremental` is opt-in experimental (defers Lead-In until finalization).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DvdrWriteMode {
-    #[default]
     Incremental,
+    #[default]
     Dao,
 }
 
 impl DvdrWriteMode {
     pub fn from_str_opt(s: Option<&str>) -> Self {
         match s.map(str::trim) {
-            Some(v) if v.eq_ignore_ascii_case("dao") => Self::Dao,
-            _ => Self::Incremental,
+            Some(v) if v.eq_ignore_ascii_case("incremental") => Self::Incremental,
+            _ => Self::Dao,
         }
     }
 
@@ -1177,13 +1177,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dvdr_write_mode_parses_and_defaults_to_incremental() {
-        assert_eq!(DvdrWriteMode::default(), DvdrWriteMode::Incremental);
-        assert_eq!(DvdrWriteMode::from_str_opt(None), DvdrWriteMode::Incremental);
-        assert_eq!(DvdrWriteMode::from_str_opt(Some("incremental")), DvdrWriteMode::Incremental);
-        assert_eq!(DvdrWriteMode::from_str_opt(Some("unknown")), DvdrWriteMode::Incremental);
+    fn dvdr_write_mode_parses_and_defaults_to_dao() {
+        assert_eq!(DvdrWriteMode::default(), DvdrWriteMode::Dao);
+        assert_eq!(DvdrWriteMode::from_str_opt(None), DvdrWriteMode::Dao);
         assert_eq!(DvdrWriteMode::from_str_opt(Some("dao")), DvdrWriteMode::Dao);
-        assert_eq!(DvdrWriteMode::from_str_opt(Some(" DAO ")), DvdrWriteMode::Dao);
+        assert_eq!(DvdrWriteMode::from_str_opt(Some("unknown")), DvdrWriteMode::Dao);
+        assert_eq!(DvdrWriteMode::from_str_opt(Some("incremental")), DvdrWriteMode::Incremental);
+        assert_eq!(DvdrWriteMode::from_str_opt(Some(" INCREMENTAL ")), DvdrWriteMode::Incremental);
         assert_eq!(DvdrWriteMode::Incremental.as_str(), "incremental");
         assert_eq!(DvdrWriteMode::Dao.as_str(), "dao");
     }

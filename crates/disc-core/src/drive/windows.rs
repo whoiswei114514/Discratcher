@@ -1218,6 +1218,20 @@ fn build_burn_diag(write_mode: DvdrWriteMode, opc: &OpcOutcome, pauses: &WritePa
     format!("模式 {}；{}{pause_part}", write_mode.label(), opc.summary())
 }
 
+fn build_burn_diag_for_failure(
+    write_mode: DvdrWriteMode,
+    opc: &OpcOutcome,
+    pauses: &WritePauseStats,
+    lba: u32,
+    f: &Failure,
+) -> String {
+    let mut diag = build_burn_diag(write_mode, opc, pauses);
+    if write_mode == DvdrWriteMode::Incremental && (lba <= 1024 || f.win32 == Some(ERROR_SEM_TIMEOUT)) {
+        diag.push_str("；该光驱可能不兼容增量模式，请在设置中关闭「DVD-R 增量写入模式」改用 DAO");
+    }
+    diag
+}
+
 fn dao_link_size_order(feature_0021_reply: Option<&[u8]>) -> [bool; 2] {
     if feature_0021_reply.is_some_and(mmc::feature_0021_has_link_size_16) {
         [true, false]
@@ -1248,21 +1262,41 @@ fn sleep_cancellable(cancel: &AtomicBool, dur: Duration) -> Result<(), DaoBurnEr
     }
 }
 
-/// Quietly backs off after `WRITE(10)` receives `write_busy()`, polling 0-byte `TEST UNIT READY`
-/// every 250 ms and optional `READ BUFFER CAPACITY (0x5C)` once ready (with a 1 s escape hatch if a
-/// ready drive reports `free = 0`), preventing 15 ms `WRITE(10)` storms during WOPC pauses.
+/// Progressive backoff (ms) for consecutive `write_busy()` responses on a chunk:
+/// short delays for normal full-buffer flow control (avoiding draining a 1.28 MB drive
+/// buffer at 8x–16x), escalating to 250 ms quiet polling for multi-second WOPC pauses.
+fn busy_backoff_ms(attempt_index: u32) -> u64 {
+    match attempt_index {
+        0 => 15,
+        1 => 25,
+        2 => 50,
+        _ => 250,
+    }
+}
+
+/// Backs off after `WRITE(10)` receives `write_busy()`: uses fast progressive delays on the
+/// first three retries for normal full-buffer flow control, then switches to quiet 250 ms
+/// 0-byte `TEST UNIT READY` polling and optional `READ BUFFER CAPACITY (0x5C)` checks (with a
+/// 1 s escape hatch if a ready drive reports `free = 0`) to prevent 15 ms `WRITE(10)` storms
+/// during sustained WOPC pauses.
+#[allow(clippy::too_many_arguments)]
 fn wait_after_write_busy(
     d: &mut WinDrive,
     bytes: usize,
     lba: u32,
     reserve_sectors: u32,
     smoothed_mb_s: f64,
+    pause_retries: u32,
     retry_deadline: Instant,
     last_busy_ui: &mut Instant,
     buf_cap_supported: &mut bool,
     cancel: &AtomicBool,
     on_progress: &(dyn Fn(f64, &str) + Send + Sync),
 ) -> Result<bool, DaoBurnError> {
+    if pause_retries <= 3 {
+        sleep_cancellable(cancel, Duration::from_millis(busy_backoff_ms(pause_retries.saturating_sub(1))))?;
+        return Ok(true);
+    }
     let pause_began = Instant::now();
     sleep_cancellable(cancel, Duration::from_millis(250))?;
     while Instant::now() < retry_deadline {
@@ -1404,7 +1438,7 @@ fn burn_dvdr_direct(
     cancel: &AtomicBool,
     on_progress: &(dyn Fn(f64, &str) + Send + Sync),
 ) -> Result<(), DaoBurnError> {
-    const WRITE_TIMEOUT_S: u32 = 600;
+    const WRITE_TIMEOUT_S: u32 = 180;
     const BUFFER_POOL_COUNT: usize = 256;
 
     {
@@ -1540,7 +1574,7 @@ fn burn_dvdr_direct(
     let chunk_sectors = query_max_transfer_sectors(lock.0);
     let chunk_capacity = chunk_sectors as usize * 2048;
 
-    on_progress(0.0, "写入数据");
+    on_progress(0.0, &format!("写入数据 ({})", write_mode.label()));
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, usize, AlignedBuffer), String>>(BUFFER_POOL_COUNT);
     let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<AlignedBuffer>(BUFFER_POOL_COUNT);
     for _ in 0..BUFFER_POOL_COUNT {
@@ -1666,6 +1700,7 @@ fn burn_dvdr_direct(
                             lba,
                             reserve_sectors,
                             smoothed_mb_s,
+                            pause_retries,
                             retry_deadline,
                             &mut last_busy_ui,
                             &mut buf_cap_supported,
@@ -1677,7 +1712,7 @@ fn burn_dvdr_direct(
                                 if let Some(t0) = pause_started {
                                     pause_stats.record(lba, t0.elapsed().as_millis() as u64, pause_retries, pause_sense);
                                 }
-                                let diag = build_burn_diag(write_mode, &opc_outcome, &pause_stats);
+                                let diag = build_burn_diag_for_failure(write_mode, &opc_outcome, &pause_stats, lba, &f);
                                 return Err(DaoBurnError::Failed(format_write_failure_with_diag(&f, lba, Some(&diag))));
                             }
                             Err(e) => {
@@ -1692,7 +1727,7 @@ fn burn_dvdr_direct(
                         if let Some(t0) = pause_started {
                             pause_stats.record(lba, t0.elapsed().as_millis() as u64, pause_retries, pause_sense);
                         }
-                        let diag = build_burn_diag(write_mode, &opc_outcome, &pause_stats);
+                        let diag = build_burn_diag_for_failure(write_mode, &opc_outcome, &pause_stats, lba, &f);
                         return Err(DaoBurnError::Failed(format_write_failure_with_diag(&f, lba, Some(&diag))));
                     }
                 }
@@ -1983,5 +2018,34 @@ mod tests {
         );
         assert!(msg.contains("LBA 117808"), "got: {msg}");
         assert!(msg.contains("模式 Incremental；OPC 13.2s"), "got: {msg}");
+    }
+
+    #[test]
+    fn busy_backoff_stays_fast_before_escalating_to_quiet_polling() {
+        assert_eq!(busy_backoff_ms(0), 15);
+        assert_eq!(busy_backoff_ms(1), 25);
+        assert_eq!(busy_backoff_ms(2), 50);
+        assert_eq!(busy_backoff_ms(3), 250);
+        assert_eq!(busy_backoff_ms(10), 250);
+    }
+
+    #[test]
+    fn incremental_early_stall_adds_dao_fallback_hint() {
+        let stats = WritePauseStats::default();
+        let opc = OpcOutcome::Done { elapsed_ms: 12_500 };
+        let normal_err = Failure { scsi_status: 0x02, sense_key: 0x03, asc: 0x0C, ascq: 0x00, ..Default::default() };
+        let timeout_err = Failure { win32: Some(ERROR_SEM_TIMEOUT), ..Default::default() };
+
+        let inc_early = build_burn_diag_for_failure(DvdrWriteMode::Incremental, &opc, &stats, 608, &normal_err);
+        assert!(inc_early.contains("不兼容增量模式"), "got: {inc_early}");
+
+        let inc_timeout = build_burn_diag_for_failure(DvdrWriteMode::Incremental, &opc, &stats, 50_000, &timeout_err);
+        assert!(inc_timeout.contains("不兼容增量模式"), "got: {inc_timeout}");
+
+        let dao_early = build_burn_diag_for_failure(DvdrWriteMode::Dao, &opc, &stats, 608, &normal_err);
+        assert!(!dao_early.contains("不兼容增量模式"), "got: {dao_early}");
+
+        let dao_timeout = build_burn_diag_for_failure(DvdrWriteMode::Dao, &opc, &stats, 50_000, &timeout_err);
+        assert!(!dao_timeout.contains("不兼容增量模式"), "got: {dao_timeout}");
     }
 }
