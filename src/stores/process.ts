@@ -76,6 +76,8 @@ export interface ProcessRequest {
   /** Asked when 开始刻录 is pressed: the steps for the disc as it is then, not when the page opened. */
   restep?: () => Promise<Pick<ProcessRequest, 'steps' | 'writeStep'>>
   steps: ProcessStep[]
+  /** Lock DVD-R write mode to DAO (calibration) or Incremental, overriding global default. */
+  forceWriteMode?: 'incremental' | 'dao'
   doneMessage?: Text
   /** The downloaded calibration this job used; once done, the user is asked how accurate it was. */
   rateIssue?: string
@@ -120,6 +122,8 @@ export interface BurnPlan {
    * selected calibration's; a calibration image is made for whatever disc is in the drive.
    */
   family?: () => DiscFamily | null
+  /** Lock DVD-R write mode to DAO (calibration) or Incremental, overriding global default. */
+  forceWriteMode?: 'incremental' | 'dao'
   doneMessage?: Text
 }
 
@@ -140,7 +144,8 @@ export const useProcess = defineStore('process', () => {
   const burned = ref(false)
   /** Share of the disc written so far, 0 to 1; never goes back, like the dye. */
   const written = ref(0)
-  const burnSettings = reactive({ speed: 4, verify: false, performOpc: s.config.performOpc })
+  const burnSettings = reactive({ speed: 4, verify: false, performOpc: s.config.performOpc, dvdrIncremental: s.config.dvdrIncremental })
+  const writeModeLocked = ref(false)
   const keptIsoPath = ref<string | null>(null)
   /** A question a running step cannot answer itself; the page renders it as a dialog. */
   const pendingAsk = ref<{ question: string; accept: string } | null>(null)
@@ -246,6 +251,8 @@ export const useProcess = defineStore('process', () => {
   function openBurn(plan: BurnPlan) {
     let path = ''
     burnSettings.performOpc = s.config.performOpc
+    writeModeLocked.value = !!plan.forceWriteMode
+    burnSettings.dvdrIncremental = plan.forceWriteMode ? plan.forceWriteMode === 'incremental' : s.config.dvdrIncremental
     // One backend call does both: it erases a written rewritable disc, then writes. The
     // page shows them as two steps, and the call's own phase says which one is running.
     let burning: Promise<unknown> | null = null
@@ -255,7 +262,14 @@ export const useProcess = defineStore('process', () => {
       if (!burning) {
         // Again at the write: the disc may have been changed while the image was made.
         checkFamily(plan)
-        const p = call('burn_iso_to_drive', { driveId: s.drive!.id, isoPath: path, speed: burnSettings.speed, verify: burnSettings.verify, performOpc: burnSettings.performOpc })
+        const p = call('burn_iso_to_drive', {
+          driveId: s.drive!.id,
+          isoPath: path,
+          speed: burnSettings.speed,
+          verify: burnSettings.verify,
+          performOpc: burnSettings.performOpc,
+          writeMode: burnSettings.dvdrIncremental ? 'incremental' : 'dao',
+        })
         burning = p.catch((e) => {
           burning = null
           throw e
@@ -448,5 +462,5 @@ export const useProcess = defineStore('process', () => {
     })
   }
 
-  return { request, burned, written, status, stepIndex, percent, message, failure, stopping, burnSettings, keptIsoPath, dangerous, totalSeconds, stepSeconds, laterSeconds, stepCurve, burnAheadSeconds, open, openBurn, start, redo, stop, close, listen, pendingAsk, answerAsk }
+  return { request, burned, written, status, stepIndex, percent, message, failure, stopping, burnSettings, writeModeLocked, keptIsoPath, dangerous, totalSeconds, stepSeconds, laterSeconds, stepCurve, burnAheadSeconds, open, openBurn, start, redo, stop, close, listen, pendingAsk, answerAsk }
 })

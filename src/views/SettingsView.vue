@@ -146,6 +146,16 @@
 
             <div class="setting-row">
               <div class="setting-label">
+                <span>{{ t('settings.dvdrIncremental') }}</span>
+                <span class="small muted">{{ t('settings.dvdrIncrementalHint') }}</span>
+              </div>
+              <div class="setting-control">
+                <UiSwitch v-model="c.dvdrIncremental" :aria-label="t('settings.dvdrIncremental')" />
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-label">
                 <span>{{ t('settings.autoCleanIso') }}</span>
                 <span class="small muted">{{ t('settings.autoCleanIsoHint') }}</span>
               </div>

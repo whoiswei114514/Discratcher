@@ -18,6 +18,39 @@ use crate::media::Media;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::AtomicBool;
 
+/// DVD-R sequential recording mode on Windows direct SCSI burns.
+/// `Incremental` (default) writes data before Lead-In so mid-burn failures do not brick the
+/// disc's Lead-In; `Dao` writes Disc-at-Once in a single continuous track (used for calibration).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DvdrWriteMode {
+    #[default]
+    Incremental,
+    Dao,
+}
+
+impl DvdrWriteMode {
+    pub fn from_str_opt(s: Option<&str>) -> Self {
+        match s.map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("dao") => Self::Dao,
+            _ => Self::Incremental,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Incremental => "incremental",
+            Self::Dao => "dao",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Incremental => "Incremental",
+            Self::Dao => "DAO",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpticalDriveInfo {
@@ -583,21 +616,33 @@ pub mod mmc {
     /// Rebuilds Mode Page 0x05 (Write Parameters) from a MODE SENSE(10) reply for
     /// single-session Mode-1 DVD-R Disc-at-Once (WriteType=2, BUFE=1).
     pub fn build_mode_page_05_dao(mode_sense_reply: &[u8], with_link_size: bool) -> Option<Vec<u8>> {
-        let (mut out, page_len) = copy_mode_page_05(mode_sense_reply)?;
         if with_link_size {
-            out[10] = 0x62;
-            out[11] = 0x25;
-            out[12] = 0x08;
-            out[13] = 0x10;
-            if page_len >= 14 {
-                out[18..22].copy_from_slice(&16u32.to_be_bytes());
-            }
+            build_mode_page_05_incremental(mode_sense_reply, 0x62, 0x25, 0x10, 16)
         } else {
-            out[10] = 0x42;
-            out[11] = 0x04;
-            out[12] = 0x08;
-            out[13] = 0x00;
-            if page_len >= 14 {
+            build_mode_page_05_incremental(mode_sense_reply, 0x42, 0x04, 0x00, 0)
+        }
+    }
+
+    /// Rebuilds Mode Page 0x05 (Write Parameters) from a MODE SENSE(10) reply for Mode-1
+    /// DVD-R recording (`byte10` WriteType/BUFE/LS_V, `byte11` TrackMode/FP/MultiSession,
+    /// `link_size`, and optional fixed `packet_size`).
+    pub fn build_mode_page_05_incremental(
+        mode_sense_reply: &[u8],
+        byte10: u8,
+        byte11: u8,
+        link_size: u8,
+        packet_size: u32,
+    ) -> Option<Vec<u8>> {
+        let (mut out, page_len) = copy_mode_page_05(mode_sense_reply)?;
+        out[10] = byte10;
+        out[11] = byte11;
+        out[12] = 0x08;
+        out[13] = link_size;
+        if page_len >= 14 {
+            if packet_size > 0 {
+                out[14..18].fill(0);
+                out[18..22].copy_from_slice(&packet_size.to_be_bytes());
+            } else {
                 out[14..22].fill(0);
             }
         }
@@ -646,8 +691,17 @@ pub mod mmc {
         [0x35, if immed { 0x02 } else { 0x00 }, 0, 0, 0, 0, 0, 0, 0, 0]
     }
 
+    pub fn close_track(immed: bool, track: u16) -> [u8; 10] {
+        let t = track.to_be_bytes();
+        [0x5B, u8::from(immed), 0x01, 0, t[0], t[1], 0, 0, 0, 0]
+    }
+
     pub fn close_session(immed: bool) -> [u8; 10] {
         [0x5B, u8::from(immed), 0x02, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    pub fn finalize_disc(immed: bool) -> [u8; 10] {
+        [0x5B, u8::from(immed), 0x05, 0, 0, 0, 0, 0, 0, 0]
     }
 
     pub fn read_track_info(track: u32, len: u16) -> [u8; 10] {
@@ -1026,7 +1080,9 @@ pub mod mmc {
             assert_eq!(write10(608, 16), [0x2A, 0, 0x00, 0x00, 0x02, 0x60, 0, 0x00, 0x10, 0]);
             assert_eq!(sync_cache(true), [0x35, 0x02, 0, 0, 0, 0, 0, 0, 0, 0]);
             assert_eq!(sync_cache(false), [0x35, 0x00, 0, 0, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(close_track(true, 1), [0x5B, 0x01, 0x01, 0, 0, 1, 0, 0, 0, 0]);
             assert_eq!(close_session(true), [0x5B, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(finalize_disc(true), [0x5B, 0x01, 0x05, 0, 0, 0, 0, 0, 0, 0]);
             let sd = set_streaming_descriptor(1, 2_297_887, 22_160, 11_080);
             assert_eq!(sd[0], 0x08);
             assert_eq!(&sd[8..12], &2_297_887u32.to_be_bytes());
@@ -1088,12 +1144,49 @@ pub mod mmc {
 
             assert!(!feature_0021_has_link_size_16(&real_feat[..12]));
         }
+
+        #[test]
+        fn builds_mode_page_05_incremental_variants_and_strips_block_descriptor() {
+            let mut reply = vec![0u8; 60];
+            reply[1] = 0x3A;
+            reply[8] = 0x85;
+            reply[9] = 0x32;
+            let inc_ls = build_mode_page_05_incremental(&reply, 0x60, 0x05, 0x10, 0).unwrap();
+            assert_eq!(inc_ls.len(), 60);
+            assert_eq!((inc_ls[8], inc_ls[10], inc_ls[11], inc_ls[12], inc_ls[13]), (0x05, 0x60, 0x05, 0x08, 0x10));
+            assert_eq!(&inc_ls[14..22], &[0u8; 8]);
+
+            let inc_pkt = build_mode_page_05_incremental(&reply, 0x60, 0x25, 0x10, 16).unwrap();
+            assert_eq!((inc_pkt[10], inc_pkt[11], inc_pkt[12], inc_pkt[13]), (0x60, 0x25, 0x08, 0x10));
+            assert_eq!(&inc_pkt[18..22], &16u32.to_be_bytes());
+
+            let mut with_bd = vec![0u8; 68];
+            with_bd[7] = 8;
+            with_bd[16] = 0x85;
+            with_bd[17] = 0x32;
+            let inc_def = build_mode_page_05_incremental(&with_bd, 0x40, 0xC4, 0x00, 0).unwrap();
+            assert_eq!(inc_def.len(), 60);
+            assert_eq!((inc_def[8], inc_def[10], inc_def[11], inc_def[12], inc_def[13]), (0x05, 0x40, 0xC4, 0x08, 0x00));
+            assert_eq!(&inc_def[14..22], &[0u8; 8]);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dvdr_write_mode_parses_and_defaults_to_incremental() {
+        assert_eq!(DvdrWriteMode::default(), DvdrWriteMode::Incremental);
+        assert_eq!(DvdrWriteMode::from_str_opt(None), DvdrWriteMode::Incremental);
+        assert_eq!(DvdrWriteMode::from_str_opt(Some("incremental")), DvdrWriteMode::Incremental);
+        assert_eq!(DvdrWriteMode::from_str_opt(Some("unknown")), DvdrWriteMode::Incremental);
+        assert_eq!(DvdrWriteMode::from_str_opt(Some("dao")), DvdrWriteMode::Dao);
+        assert_eq!(DvdrWriteMode::from_str_opt(Some(" DAO ")), DvdrWriteMode::Dao);
+        assert_eq!(DvdrWriteMode::Incremental.as_str(), "incremental");
+        assert_eq!(DvdrWriteMode::Dao.as_str(), "dao");
+    }
 
     #[test]
     fn an_image_must_fill_the_disc_it_is_burned_to() {

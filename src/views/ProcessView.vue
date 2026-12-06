@@ -28,6 +28,7 @@
         </div>
         <UiAdvanced>
           <UiSwitch v-model="b.performOpc">{{ t('burn.performOpc') }}</UiSwitch>
+          <UiSwitch v-model="b.dvdrIncremental" :disabled="p.writeModeLocked">{{ t(p.writeModeLocked ? 'burn.dvdrIncrementalLocked' : 'burn.dvdrIncremental') }}</UiSwitch>
           <UiSwitch v-model="b.verify">{{ t('burn.verify') }}</UiSwitch>
         </UiAdvanced>
         <div class="actions">

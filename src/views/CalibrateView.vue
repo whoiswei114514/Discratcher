@@ -261,6 +261,7 @@ function burnCalibration() {
       return call('generate_calibration_iso', { outputPath, totalSectors: imageSectors.value })
     },
     family: () => madeFor,
+    forceWriteMode: 'dao',
     doneMessage: () => t('cal.measureDone'),
     after: [{ label: () => t('cal.waitStep'), estimate: () => WAIT_SECONDS, timing: waitTiming, run: waitForDisc }, checkStep, measureStep],
   })
