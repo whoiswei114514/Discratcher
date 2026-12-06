@@ -3,6 +3,11 @@
  * - Include <stdint.h> and use intptr_t for ioctl_fd and fumount(intptr_t).
  * - Emit explicit OPC status line and wait_for_unit() if SEND OPC returns
  *   OP IN PROGRESS (0x20407) or LONG WRITE IN PROGRESS (0x20408).
+ * - Prevent DAO WRITE(10) timeout from decaying to 60s (use fixed 600s in DAO,
+ *   180s non-DAO) and decouple lead-in 0x20408 drain state from WRITE timeout.
+ * - Emit QPC millisecond diagnostics on slow (>=500ms) or failed WRITE(10).
+ * - Coordinate Win32 3-handle burn lock acquisition and ordered teardown across
+ *   all finalize/_exit paths.
  */
 #ifndef _LARGEFILE_SOURCE
 #define _LARGEFILE_SOURCE
@@ -75,6 +80,26 @@ int fumount (intptr_t fd) /* Discratcher Win64 patch 2026-12-06 */
 { Scsi_Command cmd;
   return cmd.umount(fd);
 }
+
+#ifdef _WIN32
+extern "C"
+int win32_lock_and_isolate (void **p_ioctl_handle, int vol_crt_fd, int engage_exclusive)
+{ HANDLE active_h = INVALID_HANDLE_VALUE;
+    if (p_ioctl_handle == NULL || *p_ioctl_handle == (void *)-1)
+	return (errno = EINVAL, -1);
+    if (win32_acquire_burn_locks((HANDLE)(*p_ioctl_handle), vol_crt_fd, engage_exclusive, &active_h) != 0)
+	return -1;
+    *p_ioctl_handle = (void *)active_h;
+    ioctl_handle = (void *)active_h;
+    return 0;
+}
+
+static inline void win32_finalize_release_locks(void)
+{
+    ioctl_handle = (void *)-1;
+    win32_release_burn_locks();
+}
+#endif
 
 extern "C"
 int media_reload (char *name=NULL,struct stat *sb=NULL,unsigned int cap2k=0)
@@ -476,7 +501,7 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
   const unsigned char  *buff=(const unsigned char *)_buff;
   unsigned int		lba,nbl,bsize,bfree;
   int			retries=0,errcode;
-  static int		dao_toggle=-1;
+  static int		leadin_drain=-1;
 
     if (foff&0x7FFF || size&0x7FFF)	// 32K block size
 	return (errno=EINVAL,-1);
@@ -497,7 +522,7 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
     else    next_wr_addr = lba;
 #endif
 
-    if (dao_toggle<0) dao_toggle=is_dao;
+    if (leadin_drain<0) leadin_drain=is_dao;
 
     { static unsigned int first_wr_addr=0;
 
@@ -531,12 +556,36 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 	cmd[11] = 0;
 #endif
 	//
-	// First writes can be long, especially in DAO mode...
-	// I wish I could complement this with "if (lba==0),"
-	// but some units might choose to fill the buffer before
-	// they take the first nap...
+	// Discratcher patch (2026-12-06): keep DAO WRITE(10) timeout at 600s
+	// across the entire burn without decaying to 60s after lead-in, so
+	// firmware walking-OPC / zone-recalibration pauses >60s never trigger
+	// host-initiated USBSTOR port resets. Non-DAO retains 180s.
+	// Optional DISCRATCHER_GROWISOFS_TIMEOUT_S ("legacy" or 1..108000)
+	// supports single-variable timeout A/B forensics on the same binary.
 	//
-	cmd.timeout(dao_toggle?180:60);
+	{ static int timeout_cfg_mode = -2;
+	    if (timeout_cfg_mode == -2)
+	    {	const char *tcfg = getenv("DISCRATCHER_GROWISOFS_TIMEOUT_S");
+		if (tcfg == NULL || tcfg[0] == '\0')
+		    timeout_cfg_mode = 0;
+		else if (strcmp(tcfg, "legacy") == 0 || strcmp(tcfg, "LEGACY") == 0)
+		    timeout_cfg_mode = -1;
+		else
+		{   char *endp = NULL;
+		    long v = strtol(tcfg, &endp, 10);
+		    if (endp != tcfg && *endp == '\0' && v >= 1L && v <= 108000L)
+			timeout_cfg_mode = (int)v;
+		    else
+			timeout_cfg_mode = 0;
+		}
+	    }
+	    if (timeout_cfg_mode == -1)
+		cmd.timeout(leadin_drain ? 180 : 60);
+	    else if (timeout_cfg_mode > 0)
+		cmd.timeout(is_dao ? timeout_cfg_mode : (timeout_cfg_mode > 180 ? timeout_cfg_mode : 180));
+	    else
+		cmd.timeout(is_dao ? 600 : 180);
+	}
 	//
 	// It should also be noted that under Linux these values
 	// (if actually respected by kernel!) can turn out bogus.
@@ -547,8 +596,97 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 	// own higher HZ value and disrespects the user-land one.
 	// Sending them down as milliseconds is just safer...
 	//
+#ifdef _WIN32
+	{ static int trace_mode = -1;
+	    if (trace_mode < 0)
+	    {	const char *tenv = getenv("DISCRATCHER_GROWISOFS_TRACE");
+		if (tenv == NULL || tenv[0] == '\0' || strcmp(tenv, "0") == 0)
+		    trace_mode = 0;
+		else if (strcmp(tenv, "all") == 0 || strcmp(tenv, "2") == 0)
+		    trace_mode = 2;
+		else
+		    trace_mode = 1;
+	    }
+	    int log_window = (trace_mode == 2) ||
+		(trace_mode == 1 &&
+		 (lba <= 512U || (lba >= 64000U && lba <= 70000U) ||
+		  (lba >= 100700U && lba <= 100900U)));
+	    unsigned int wr_op = wrvfy ? 0x2EU : 0x2AU;
+	    const char *wr_name = wrvfy ? "WRITE_VERIFY(10)" : "WRITE(10)";
+	    LARGE_INTEGER qpc_t0, qpc_t1;
+	    if (log_window)
+	    {	LARGE_INTEGER qpc_bl, qpc_br;
+		uint64_t begin_utc = 0;
+		win32_qpc_utc_bracket(&qpc_bl, &begin_utc, &qpc_br);
+		int64_t begin_ms = win32_qpc_since_epoch_ms(qpc_br);
+		fprintf (stderr,
+			 "[QPC +%" PRId64 "ms] BEGIN %s cdb=0x%02X cdb_hex=%02X00%08X00%04X00 LBA=%u(0x%x) nbl=%u req=%zu timeout=%ds pid=%lu tid=%lu qpc_freq=%" PRId64 " qpcL=%" PRId64 " utc100ns=%" PRIu64 " qpcR=%" PRId64 "\n",
+			 begin_ms,
+			 wr_name,
+			 wr_op,
+			 wr_op, lba, (unsigned int)(nbl & 0xFFFFU),
+			 lba, lba, nbl,
+			 size,
+			 cmd.current_timeout(),
+			 (unsigned long)GetCurrentProcessId(),
+			 (unsigned long)GetCurrentThreadId(),
+			 win32_qpc_freq_hz(),
+			 (int64_t)qpc_bl.QuadPart,
+			 begin_utc,
+			 (int64_t)qpc_br.QuadPart);
+		fflush (stderr);
+	    }
+	    /* Sample actual WRITE start AFTER fflush(stderr) so pipe I/O is excluded */
+	    win32_qpc_now(&qpc_t0);
+	    errcode = cmd.transport (WRITE,(void *)buff,size);
+	    DWORD saved_gle = GetLastError();
+	    int saved_c_errno = *_errno();
+	    win32_qpc_now(&qpc_t1);
+	    int64_t elapsed_ms = win32_qpc_delta_ms(qpc_t0, qpc_t1);
+	    if (elapsed_ms >= 500 || errcode != 0 || log_window)
+	    {	LARGE_INTEGER qpc_el, qpc_er;
+		uint64_t end_utc = 0;
+		win32_qpc_utc_bracket(&qpc_el, &end_utc, &qpc_er);
+		int64_t since_ms = win32_qpc_since_epoch_ms(qpc_t1);
+		char scsi_buf[16];
+		if (cmd.last_io_ok())
+		    snprintf(scsi_buf, sizeof(scsi_buf), "0x%02x", (unsigned int)cmd.last_scsi_status());
+		else
+		    strcpy(scsi_buf, "NA");
+		fprintf (stderr,
+			 "[QPC +%" PRId64 "ms] %s cdb=0x%02X cdb_hex=%02X00%08X00%04X00 LBA=%u(0x%x) nbl=%u req=%zu timeout=%ds elapsed=%" PRId64 "ms err=0x%x scsi=%s win32=%lu sense_valid=%d xfer=%lu/%zu residue=%zu qpc_t0=%" PRId64 " qpc_t1=%" PRId64 " qpc_freq=%" PRId64 " qpcL=%" PRId64 " utc100ns=%" PRIu64 " qpcR=%" PRId64 "\n",
+			 since_ms,
+			 wr_name,
+			 wr_op,
+			 wr_op, lba, (unsigned int)(nbl & 0xFFFFU),
+			 lba, lba, nbl,
+			 size,
+			 cmd.current_timeout(),
+			 elapsed_ms,
+			 (unsigned int)errcode,
+			 scsi_buf,
+			 (unsigned long)cmd.last_win32_error(),
+			 cmd.last_sense_valid(),
+			 (unsigned long)cmd.last_transferred(),
+			 (size_t)cmd.last_requested(),
+			 cmd.residue(),
+			 (int64_t)qpc_t0.QuadPart,
+			 (int64_t)qpc_t1.QuadPart,
+			 win32_qpc_freq_hz(),
+			 (int64_t)qpc_el.QuadPart,
+			 end_utc,
+			 (int64_t)qpc_er.QuadPart);
+		fflush (stderr);
+	    }
+	    *_errno() = saved_c_errno;
+	    SetLastError(saved_gle);
+	}
+	if (!errcode)
+	    break;
+#else
 	if (!(errcode=cmd.transport (WRITE,(void *)buff,size)))
 	    break;
+#endif
 
 	//--- WRITE failed ---//
 #if defined(__sun) || defined(sun)
@@ -596,12 +734,31 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 	    cmd[0] = 0x5C;		// READ BUFFER CAPACITY
 	    cmd[8] = sizeof(bcap);
 	    cmd[9] = 0;
-	    if (cmd.transport (READ,bcap,sizeof(bcap)))
-		bfree=0, bsize=buf_size;
-	    else
-	    {	bsize = bcap[4]<<24|bcap[5]<<16|bcap[6]<<8|bcap[7];
-		bfree = bcap[8]<<24|bcap[9]<<16|bcap[10]<<8|bcap[11];
-		bsize /= 1024, bfree /= 1024;	// xlate to KB
+	    { int bcap_err = cmd.transport (READ,bcap,sizeof(bcap));
+		if (bcap_err)
+		{
+#ifdef _WIN32
+		    if (!cmd.last_io_ok() || (bcap_err > 0 && (bcap_err & 0xF0000) == 0x60000))
+		    {	DWORD bcap_gle = GetLastError();
+			sperror ("READ BUFFER CAPACITY", bcap_err);
+			SetLastError (bcap_gle);
+			media_written = 0;
+			return -1;
+		    }
+#else
+		    if (bcap_err > 0 && (bcap_err & 0xF0000) == 0x60000)
+		    {	sperror ("READ BUFFER CAPACITY", bcap_err);
+			media_written = 0;
+			return -1;
+		    }
+#endif
+		    bfree=0, bsize=buf_size;
+		}
+		else
+		{   bsize = bcap[4]<<24|bcap[5]<<16|bcap[6]<<8|bcap[7];
+		    bfree = bcap[8]<<24|bcap[9]<<16|bcap[10]<<8|bcap[11];
+		    bsize /= 1024, bfree /= 1024;	// xlate to KB
+		}
 	    }
 	    // check for sanity and drain 1/2 of the buffer
 	    if (bsize < buf_size/2)	bsize = buf_size/2;
@@ -613,11 +770,11 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 	    if ((msecs=(bsize-bfree)*1000) > velocity)
 	    {	msecs /= velocity;
 		retries++;
-		if (dao_toggle) dao_toggle=-1;
+		if (leadin_drain) leadin_drain=-1;
 	    }
 	    else	// lots of free buffer reported?
-	    {	if (dao_toggle)
-		{   dao_toggle=-1;
+	    {	if (leadin_drain)
+		{   leadin_drain=-1;
 		    if ((handle_events(cmd) & (1<<6)))
 			continue;
 		    msecs = bsize*1000;
@@ -635,7 +792,7 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 	    // start recordings at only portion of velocity and it
 	    // takes more retries to write lead-in... Another common
 	    // reason for stucks are recalibrations at zone edges...
-	    if (retries > (dao_toggle?768:192))
+	    if (retries > (is_dao?768:192))
 		fprintf (stderr,":-? the LUN appears to be stuck "
 				"writing LBA=%xh, keep retrying in %dms\n",
 				lba,msecs),
@@ -703,13 +860,22 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 #if 1	// safety net: leave DL sessions open and resumable...
 	if ((mmc_profile&0xFFFF)==0x2B && errcode!=0x52100) media_written=0;
 #endif
+	// Never issue automatic atexit FLUSH CACHE / CLOSE after a host
+	// transport error (e.g. Win32 121), short WRITE, or SK=06 UA reset.
+#ifdef _WIN32
+	if (!cmd.last_io_ok() || cmd.last_short_write() || (errcode > 0 && (errcode & 0xF0000) == 0x60000))
+	    media_written = 0;
+#else
+	if (errcode > 0 && (errcode & 0xF0000) == 0x60000)
+	    media_written = 0;
+#endif
 	return -1;
     }
 
     next_wr_addr = lba+nbl;
     media_written = 1;
 
-    if (dao_toggle<0) dao_toggle=0;
+    if (leadin_drain<0) leadin_drain=0;
 
   return size;
 }
@@ -1725,6 +1891,9 @@ void no_r_finalize ()
 	media_written = 0;
 	errno = EINTR;
     }
+#ifdef _WIN32
+    win32_finalize_release_locks();
+#endif
     _exit (errno);
 }
 
@@ -1770,6 +1939,9 @@ void plus_rw_finalize ()
 
 	errno = saved_errno;
     }
+#ifdef _WIN32
+    win32_finalize_release_locks();
+#endif
     _exit (errno);
 }
 
@@ -1792,6 +1964,9 @@ void bd_re_finalize ()
 
 	errno = saved_errno;
     }
+#ifdef _WIN32
+    win32_finalize_release_locks();
+#endif
     _exit (errno);
 }
 
@@ -1853,6 +2028,9 @@ void plus_r_finalize ()
 
 	errno = saved_errno;
     }
+#ifdef _WIN32
+    win32_finalize_release_locks();
+#endif
     _exit (errno);
 }
 
@@ -1893,6 +2071,9 @@ void minus_rw_finalize ()
 
 	errno = saved_errno;
     }
+#ifdef _WIN32
+    win32_finalize_release_locks();
+#endif
     _exit (errno);
 }
 
@@ -1950,6 +2131,9 @@ void minus_r_finalize ()
 
 	errno = saved_errno;
     }
+#ifdef _WIN32
+    win32_finalize_release_locks();
+#endif
     _exit (errno);
 }
 
@@ -2004,6 +2188,9 @@ void bd_r_finalize ()
 
 	errno = saved_errno;
     }
+#ifdef _WIN32
+    win32_finalize_release_locks();
+#endif
     _exit (errno);
 }
 
@@ -2012,6 +2199,9 @@ void ram_reload ()
 { int saved_errno = errno;
     sigs_mask(SIGS_BLOCK);
     if (media_written && do_reload) media_reload();
+#ifdef _WIN32
+    win32_finalize_release_locks();
+#endif
     _exit (saved_errno);
 }
 

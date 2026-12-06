@@ -48,7 +48,7 @@ pub fn parse_hdiutil_line(line: &str) -> Option<BurnProgress> {
 /// Parse one stdout or stderr line emitted by `growisofs`.
 pub fn parse_growisofs_line(line: &str) -> Option<BurnProgress> {
     let trimmed = line.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.starts_with("[QPC ") || trimmed.starts_with("[LOCK]") {
         return None;
     }
     if let (Some(open), Some(close_rel)) = (trimmed.find('('), trimmed.find("%)")) {
@@ -549,6 +549,24 @@ mod tests {
         let close = parse_growisofs_line(r"\\.\G:: closing disc").unwrap();
         assert_eq!(close.percent, Some(99.3));
         assert!(close.message.contains("封盘"));
+    }
+
+    #[test]
+    fn parse_growisofs_line_ignores_qpc_slow_write_and_lock_diagnostics() {
+        assert!(parse_growisofs_line("[LOCK] vol_lock=1 dismount=1 mcn_off=1 exclusive=1 iface=1").is_none());
+        assert!(parse_growisofs_line("  [LOCK] vol_lock=1 dismount=1 mcn_off=0 exclusive=1 iface=1  ").is_none());
+        assert!(
+            parse_growisofs_line(
+                "[QPC +51234ms] WRITE(10) LBA=66784(0x104e0) nbl=16 timeout=600s elapsed=620ms err=0x0 scsi=0x00 win32=0"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_growisofs_line(
+                "[QPC +637120ms] WRITE(10) LBA=66784(0x104e0) nbl=16 timeout=600s elapsed=600001ms err=0x5 scsi=0x00 win32=121"
+            )
+            .is_none()
+        );
     }
 
     #[test]

@@ -399,6 +399,8 @@
  * - Raise burner thread priority to THREAD_PRIORITY_ABOVE_NORMAL on Win32.
  * - Update progress_print() interval from 3333 ms to 1000 ms.
  * - Allow -version to exit 0 cleanly when mkisofs.exe is not bundled.
+ * - Acquire 3-handle coexistence burn locks (volume lock+dismount, MCN disable,
+ *   and CDROM interface exclusive access) via win32_lock_and_isolate().
  */
 #define PRINT_VERSION(cmd)	do {			\
     char *s=strrchr((cmd),'/');				\
@@ -556,6 +558,9 @@ int        __1x			();
  */
 int        media_reload		(char *file,struct stat *ref, unsigned int cap2k);
 int        fumount		(intptr_t fd); /* Discratcher Win64 patch 2026-12-06 */
+#ifdef _WIN32
+int        win32_lock_and_isolate (void **p_ioctl_handle, int vol_crt_fd, int engage_exclusive);
+#endif
 off64_t    get_capacity		(void *fd);
 int        poor_man_rewritable	(void *fd,void *buf);
 float      get_buffer_stats	(void *fd);
@@ -2593,7 +2598,7 @@ int builtin_dd (int infd,int outfd,off64_t outoff)
 	    perror (""), exit (FATAL_START(errno));
 	}
 #elif defined(_WIN32)
-	if (fumount (ioctl_fd))
+	if (win32_lock_and_isolate (&ioctl_handle, outfd, poor_man > 0))
 	    fprintf (stderr,":-( unable to umount %s: ",in_device),
 	    perror (NULL), exit (FATAL_START(errno));
 #endif

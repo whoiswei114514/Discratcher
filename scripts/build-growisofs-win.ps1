@@ -78,7 +78,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "g++ failed compiling growisofs_mmc.cpp ($LASTEXITCODE)" }
     $objs += $cppObj
 
-    $linkArgs = @("-O2", "-fno-exceptions", "-static", "-static-libgcc", "-static-libstdc++", "-o", $OutPath) + $objs
+    $linkArgs = @("-O2", "-fno-exceptions", "-static", "-static-libgcc", "-static-libstdc++", "-o", $OutPath) + $objs + @("-lcfgmgr32")
     & $Gxx @linkArgs
     if ($LASTEXITCODE -ne 0) { throw "g++ failed linking $OutPath ($LASTEXITCODE)" }
 

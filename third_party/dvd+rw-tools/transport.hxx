@@ -10,6 +10,14 @@
 // - Surface SCSI BUSY (0x08) without sense data as 0x20408 and other non-zero
 //   SCSI status codes as transport failure.
 // - Use intptr_t for umount(intptr_t) and retry FSCTL_LOCK_VOLUME with blank-disc tolerance.
+// - Expose last_scsi_status(), last_win32_error(), current_timeout(), and QPC helpers
+//   for millisecond-accurate slow/error WRITE(10) diagnostics.
+// - Implement 3-handle coexistence lock isolation (volume FSCTL_LOCK_VOLUME + DISMOUNT,
+//   interface FILE_READ_ATTRIBUTES IOCTL_STORAGE_MCN_CONTROL, and interface
+//   IOCTL_CDROM_EXCLUSIVE_ACCESS) with deterministic ordered teardown
+//   (volume unlock/close -> exclusive unlock/close -> MCN restore/close).
+// - Decode both fixed (0x70/0x71) and descriptor (0x72/0x73) SCSI sense formats and
+//   reject short DATA_OUT transfers on WRITE CDBs (0x2A/0xAA/0x2E).
 //
 
 #if defined(__unix) || defined(__unix__)
@@ -42,11 +50,20 @@ inline long getmsecs()
 #define ENV_LOCALE	""
 
 #elif defined(_WIN32)
+#ifndef __STDC_FORMAT_MACROS
+#define __STDC_FORMAT_MACROS
+#endif
 #include <windows.h>
+#include <cfgmgr32.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <io.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
 #define ssize_t		LONG_PTR
 #define off64_t		__int64
 
@@ -1266,13 +1283,414 @@ public:
 #if defined(__MINGW32__)
 //include path changed, removed `ddk/`
 #include <ntddscsi.h>
+#ifndef FSCTL_LOCK_VOLUME
 #define FSCTL_LOCK_VOLUME	CTL_CODE(FILE_DEVICE_FILE_SYSTEM,6,METHOD_BUFFERED,FILE_ANY_ACCESS)
+#endif
+#ifndef FSCTL_UNLOCK_VOLUME
 #define FSCTL_UNLOCK_VOLUME	CTL_CODE(FILE_DEVICE_FILE_SYSTEM,7,METHOD_BUFFERED,FILE_ANY_ACCESS)
+#endif
+#ifndef FSCTL_DISMOUNT_VOLUME
 #define FSCTL_DISMOUNT_VOLUME	CTL_CODE(FILE_DEVICE_FILE_SYSTEM,8,METHOD_BUFFERED,FILE_ANY_ACCESS)
+#endif
 #else
 #include <winioctl.h>
 #include <ntddscsi.h>
 #endif
+
+#ifndef IOCTL_STORAGE_MCN_CONTROL
+#define IOCTL_STORAGE_MCN_CONTROL	0x002D0944U
+#endif
+#ifndef IOCTL_STORAGE_GET_DEVICE_NUMBER
+#define IOCTL_STORAGE_GET_DEVICE_NUMBER	0x002D1080U
+#endif
+#ifndef IOCTL_CDROM_EXCLUSIVE_ACCESS
+#define IOCTL_CDROM_EXCLUSIVE_ACCESS	0x0002C05CU
+#endif
+#ifndef CM_GET_DEVICE_INTERFACE_LIST_PRESENT
+#define CM_GET_DEVICE_INTERFACE_LIST_PRESENT 0x00000000UL
+#endif
+
+typedef struct _DISCRATCHER_STORAGE_DEVICE_NUMBER {
+    DWORD DeviceType;
+    DWORD DeviceNumber;
+    DWORD PartitionNumber;
+} DISCRATCHER_STORAGE_DEVICE_NUMBER;
+
+typedef struct _DISCRATCHER_CDROM_EXCLUSIVE_ACCESS {
+    ULONG RequestType; /* 0 = QueryState, 1 = LockDevice, 2 = UnlockDevice */
+    ULONG Flags;       /* 1 = CDROM_LOCK_IGNORE_VOLUME */
+} DISCRATCHER_CDROM_EXCLUSIVE_ACCESS;
+
+typedef struct _DISCRATCHER_CDROM_EXCLUSIVE_LOCK {
+    DISCRATCHER_CDROM_EXCLUSIVE_ACCESS Access;
+    UCHAR CallerName[64];
+} DISCRATCHER_CDROM_EXCLUSIVE_LOCK;
+
+static const GUID DISCRATCHER_GUID_DEVINTERFACE_CDROM = {
+    0x53f56308UL, 0xb6bfU, 0x11d0U,
+    { 0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b }
+};
+
+static LARGE_INTEGER g_discratcher_qpc_freq  = { { 0, 0 } };
+static LARGE_INTEGER g_discratcher_qpc_epoch = { { 0, 0 } };
+typedef VOID (WINAPI *discratcher_precise_ft_fn)(LPFILETIME);
+static discratcher_precise_ft_fn g_discratcher_precise_ft = NULL;
+static int g_discratcher_precise_ft_resolved = 0;
+
+static inline uint64_t win32_utc_100ns_now(void)
+{
+    FILETIME ft;
+    ULARGE_INTEGER uli;
+    if (!g_discratcher_precise_ft_resolved)
+    {	HMODULE k32 = GetModuleHandleA("kernel32.dll");
+	if (k32 != NULL)
+	    g_discratcher_precise_ft = (discratcher_precise_ft_fn)GetProcAddress(
+		k32, "GetSystemTimePreciseAsFileTime");
+	g_discratcher_precise_ft_resolved = 1;
+    }
+    if (g_discratcher_precise_ft != NULL)
+	g_discratcher_precise_ft(&ft);
+    else
+	GetSystemTimeAsFileTime(&ft);
+    uli.LowPart  = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    return (uint64_t)uli.QuadPart;
+}
+
+static inline void win32_qpc_init(void)
+{
+    if (g_discratcher_qpc_freq.QuadPart == 0)
+    {	QueryPerformanceFrequency(&g_discratcher_qpc_freq);
+	QueryPerformanceCounter(&g_discratcher_qpc_epoch);
+    }
+}
+
+static inline int64_t win32_qpc_freq_hz(void)
+{
+    win32_qpc_init();
+    return (int64_t)g_discratcher_qpc_freq.QuadPart;
+}
+
+static inline void win32_qpc_now(LARGE_INTEGER *out)
+{
+    win32_qpc_init();
+    QueryPerformanceCounter(out);
+}
+
+static inline int64_t win32_qpc_delta_ms(LARGE_INTEGER t0, LARGE_INTEGER t1)
+{
+    if (g_discratcher_qpc_freq.QuadPart <= 0 || t1.QuadPart <= t0.QuadPart)
+	return 0;
+    LONGLONG ticks = t1.QuadPart - t0.QuadPart;
+    LONGLONG freq  = g_discratcher_qpc_freq.QuadPart;
+    return (int64_t)((ticks / freq) * 1000LL + ((ticks % freq) * 1000LL) / freq);
+}
+
+static inline int64_t win32_qpc_since_epoch_ms(LARGE_INTEGER t)
+{
+    return win32_qpc_delta_ms(g_discratcher_qpc_epoch, t);
+}
+
+static inline void win32_qpc_utc_bracket(LARGE_INTEGER *out_l, uint64_t *out_utc, LARGE_INTEGER *out_r)
+{
+    win32_qpc_init();
+    QueryPerformanceCounter(out_l);
+    *out_utc = win32_utc_100ns_now();
+    QueryPerformanceCounter(out_r);
+}
+
+static WCHAR *win32_find_cdrom_interface_w(HANDLE vol_h)
+{
+    DISCRATCHER_STORAGE_DEVICE_NUMBER target_sdn;
+    DWORD bytes = 0;
+    ULONG list_len = 0;
+    WCHAR *buf = NULL;
+    WCHAR *found = NULL;
+
+    memset(&target_sdn, 0, sizeof(target_sdn));
+    if (!DeviceIoControl(vol_h, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+			 NULL, 0, &target_sdn, sizeof(target_sdn), &bytes, NULL))
+	return NULL;
+
+    if (CM_Get_Device_Interface_List_SizeW(
+	    &list_len,
+	    (LPGUID)&DISCRATCHER_GUID_DEVINTERFACE_CDROM,
+	    NULL,
+	    CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || list_len <= 1)
+	return NULL;
+
+    buf = (WCHAR *)calloc((size_t)list_len + 2, sizeof(WCHAR));
+    if (buf == NULL)
+	return NULL;
+
+    if (CM_Get_Device_Interface_ListW(
+	    (LPGUID)&DISCRATCHER_GUID_DEVINTERFACE_CDROM,
+	    NULL,
+	    buf,
+	    list_len,
+	    CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS)
+    {	free(buf);
+	return NULL;
+    }
+
+    for (WCHAR *p = buf; *p != L'\0'; p += wcslen(p) + 1)
+    {	HANDLE ch = CreateFileW(p, FILE_READ_ATTRIBUTES,
+				FILE_SHARE_READ | FILE_SHARE_WRITE,
+				NULL, OPEN_EXISTING, 0, NULL);
+	if (ch != INVALID_HANDLE_VALUE)
+	{   DISCRATCHER_STORAGE_DEVICE_NUMBER cand_sdn;
+	    DWORD cbytes = 0;
+	    memset(&cand_sdn, 0, sizeof(cand_sdn));
+	    if (DeviceIoControl(ch, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+				NULL, 0, &cand_sdn, sizeof(cand_sdn), &cbytes, NULL) &&
+		cand_sdn.DeviceType == target_sdn.DeviceType &&
+		cand_sdn.DeviceNumber == target_sdn.DeviceNumber)
+	    {	CloseHandle(ch);
+		found = _wcsdup(p);
+		break;
+	    }
+	    CloseHandle(ch);
+	}
+    }
+
+    free(buf);
+    return found;
+}
+
+static int win32_set_mcn_disable(HANDLE h, int disable)
+{
+    DWORD junk = 0;
+    DWORD dw_val = disable ? 1UL : 0UL;
+    UCHAR b_val  = disable ? 1U : 0U;
+
+    if (DeviceIoControl(h, IOCTL_STORAGE_MCN_CONTROL,
+			&dw_val, sizeof(dw_val), NULL, 0, &junk, NULL))
+	return 1;
+    if (DeviceIoControl(h, IOCTL_STORAGE_MCN_CONTROL,
+			&b_val, sizeof(b_val), NULL, 0, &junk, NULL))
+	return 1;
+    return 0;
+}
+
+static int win32_lock_cdrom_exclusive_handle(HANDLE h, ULONG *out_flags)
+{
+    DISCRATCHER_CDROM_EXCLUSIVE_LOCK req;
+    const ULONG flags_order[2] = { 1UL /* CDROM_LOCK_IGNORE_VOLUME */, 0UL };
+    DWORD junk = 0;
+
+    memset(&req, 0, sizeof(req));
+    req.Access.RequestType = 1UL; /* ExclusiveAccessLockDevice */
+    memcpy(req.CallerName, "growisofs", sizeof("growisofs") - 1);
+
+    for (int i = 0; i < 2; i++)
+    {	req.Access.Flags = flags_order[i];
+	if (DeviceIoControl(h, IOCTL_CDROM_EXCLUSIVE_ACCESS,
+			    &req, sizeof(req), NULL, 0, &junk, NULL))
+	{   if (out_flags) *out_flags = flags_order[i];
+	    return 1;
+	}
+    }
+    return 0;
+}
+
+static void win32_unlock_cdrom_exclusive_handle(HANDLE h)
+{
+    DISCRATCHER_CDROM_EXCLUSIVE_ACCESS req;
+    DWORD junk = 0;
+
+    req.RequestType = 2UL; /* ExclusiveAccessUnlockDevice */
+    req.Flags = 0UL;
+    DeviceIoControl(h, IOCTL_CDROM_EXCLUSIVE_ACCESS,
+		    &req, sizeof(req), NULL, 0, &junk, NULL);
+}
+
+static struct {
+    volatile LONG active;
+    int           atexit_registered;
+    HANDLE        vol_h;
+    int           vol_crt_fd;
+    int           vol_locked;
+    HANDLE        mcn_h;
+    int           mcn_off;
+    HANDLE        excl_h;
+    int           exclusive_locked;
+} g_win32_burn_locks = {
+    0, 0,
+    INVALID_HANDLE_VALUE, -1, 0,
+    INVALID_HANDLE_VALUE, 0,
+    INVALID_HANDLE_VALUE, 0
+};
+
+static inline HANDLE win32_resolve_scsi_handle(HANDLE h)
+{
+    if (g_win32_burn_locks.active &&
+	g_win32_burn_locks.exclusive_locked &&
+	g_win32_burn_locks.excl_h != INVALID_HANDLE_VALUE &&
+	h == g_win32_burn_locks.vol_h)
+	return g_win32_burn_locks.excl_h;
+    return h;
+}
+
+extern "C" void win32_release_burn_locks(void)
+{
+    DWORD saved_gle = GetLastError();
+    int saved_c_errno = *_errno();
+    DWORD junk = 0;
+
+    if (InterlockedCompareExchange(&g_win32_burn_locks.active, 0, 1) != 1)
+    {	*_errno() = saved_c_errno;
+	SetLastError(saved_gle);
+	return;
+    }
+
+    /* 1. FSCTL_UNLOCK_VOLUME -> close volume handle first (prevents remount collision) */
+    if (g_win32_burn_locks.vol_h != INVALID_HANDLE_VALUE)
+    {	if (g_win32_burn_locks.vol_locked)
+	{   DeviceIoControl(g_win32_burn_locks.vol_h, FSCTL_UNLOCK_VOLUME,
+			    NULL, 0, NULL, 0, &junk, NULL);
+	    g_win32_burn_locks.vol_locked = 0;
+	}
+	if (g_win32_burn_locks.vol_crt_fd >= 0 &&
+	    (HANDLE)_get_osfhandle(g_win32_burn_locks.vol_crt_fd) == g_win32_burn_locks.vol_h)
+	{   _close(g_win32_burn_locks.vol_crt_fd);
+	}
+	else
+	{   CloseHandle(g_win32_burn_locks.vol_h);
+	}
+	g_win32_burn_locks.vol_crt_fd = -1;
+	g_win32_burn_locks.vol_h = INVALID_HANDLE_VALUE;
+    }
+
+    /* 2. Exclusive UNLOCK -> close interface handle */
+    if (g_win32_burn_locks.excl_h != INVALID_HANDLE_VALUE)
+    {	if (g_win32_burn_locks.exclusive_locked)
+	{   win32_unlock_cdrom_exclusive_handle(g_win32_burn_locks.excl_h);
+	    g_win32_burn_locks.exclusive_locked = 0;
+	}
+	CloseHandle(g_win32_burn_locks.excl_h);
+	g_win32_burn_locks.excl_h = INVALID_HANDLE_VALUE;
+    }
+
+    /* 3. Re-enable MCN -> close MCN handle */
+    if (g_win32_burn_locks.mcn_h != INVALID_HANDLE_VALUE)
+    {	if (g_win32_burn_locks.mcn_off)
+	{   win32_set_mcn_disable(g_win32_burn_locks.mcn_h, 0);
+	    g_win32_burn_locks.mcn_off = 0;
+	}
+	CloseHandle(g_win32_burn_locks.mcn_h);
+	g_win32_burn_locks.mcn_h = INVALID_HANDLE_VALUE;
+    }
+
+    *_errno() = saved_c_errno;
+    SetLastError(saved_gle);
+}
+
+static int win32_acquire_burn_locks(HANDLE vol_h, int vol_crt_fd, int engage_exclusive, HANDLE *out_scsi_h)
+{
+    DWORD junk = 0;
+    int vol_lock = 0, dismount = 0, mcn_off = 0, exclusive = 0;
+    int iface_found = 0, iface_open = 0, mcn_open = 0;
+    ULONG excl_flags = 0;
+    int isolate_allowed = engage_exclusive ? 1 : 0;
+    const char *no_iso_env = getenv("DISCRATCHER_GROWISOFS_NO_ISOLATE");
+    HANDLE mcn_h = INVALID_HANDLE_VALUE;
+    HANDLE excl_h = INVALID_HANDLE_VALUE;
+    LARGE_INTEGER qpc_l, qpc_r;
+    uint64_t lock_utc = 0;
+
+    if (no_iso_env != NULL && no_iso_env[0] != '\0' && strcmp(no_iso_env, "0") != 0)
+	isolate_allowed = 0;
+
+    win32_qpc_init();
+
+    for (int attempt = 0; attempt < 3; attempt++)
+    {	if (DeviceIoControl(vol_h, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0, &junk, NULL))
+	{   vol_lock = 1;
+	    break;
+	}
+	if (attempt < 2) Sleep(200);
+    }
+    if (!vol_lock)
+	return -1;
+
+    if (DeviceIoControl(vol_h, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0, &junk, NULL))
+    {	dismount = 1;
+    }
+    else
+    {	DWORD err = GetLastError();
+	if (err != ERROR_INVALID_FUNCTION && err != ERROR_NOT_READY)
+	{   DeviceIoControl(vol_h, FSCTL_UNLOCK_VOLUME, NULL, 0, NULL, 0, &junk, NULL);
+	    SetLastError(err);
+	    return -1;
+	}
+	SetLastError(0);
+    }
+
+    if (isolate_allowed)
+    {	WCHAR *iface_path = win32_find_cdrom_interface_w(vol_h);
+	if (iface_path != NULL)
+	{   iface_found = 1;
+	    mcn_h = CreateFileW(iface_path, FILE_READ_ATTRIBUTES,
+				FILE_SHARE_READ | FILE_SHARE_WRITE,
+				NULL, OPEN_EXISTING, 0, NULL);
+	    if (mcn_h != INVALID_HANDLE_VALUE)
+	    {	if (win32_set_mcn_disable(mcn_h, 1))
+		{   mcn_off = 1;
+		    mcn_open = 1;
+		}
+		else
+		{   CloseHandle(mcn_h);
+		    mcn_h = INVALID_HANDLE_VALUE;
+		}
+	    }
+
+	    excl_h = CreateFileW(iface_path, GENERIC_READ | GENERIC_WRITE,
+				 FILE_SHARE_READ | FILE_SHARE_WRITE,
+				 NULL, OPEN_EXISTING, 0, NULL);
+	    if (excl_h != INVALID_HANDLE_VALUE)
+	    {	iface_open = 1;
+		if (win32_lock_cdrom_exclusive_handle(excl_h, &excl_flags))
+		{   exclusive = 1;
+		}
+		else
+		{   CloseHandle(excl_h);
+		    excl_h = INVALID_HANDLE_VALUE;
+		}
+	    }
+	    free(iface_path);
+	}
+    }
+
+    g_win32_burn_locks.vol_h            = vol_h;
+    g_win32_burn_locks.vol_crt_fd       = vol_crt_fd;
+    g_win32_burn_locks.vol_locked       = vol_lock;
+    g_win32_burn_locks.mcn_h            = mcn_h;
+    g_win32_burn_locks.mcn_off          = mcn_off;
+    g_win32_burn_locks.excl_h           = excl_h;
+    g_win32_burn_locks.exclusive_locked = exclusive;
+    InterlockedExchange(&g_win32_burn_locks.active, 1);
+
+    if (!g_win32_burn_locks.atexit_registered)
+    {	g_win32_burn_locks.atexit_registered = 1;
+	atexit(win32_release_burn_locks);
+    }
+
+    *out_scsi_h = (exclusive && excl_h != INVALID_HANDLE_VALUE) ? excl_h : vol_h;
+
+    win32_qpc_utc_bracket(&qpc_l, &lock_utc, &qpc_r);
+    fprintf(stderr,
+	    "[LOCK] vol_lock=%d dismount=%d mcn_off=%d exclusive=%d iface=%d iface_found=%d iface_open=%d mcn_open=%d excl_flags=%lu isolate=%d pid=%lu qpc_freq=%" PRId64 " qpc_epoch=%" PRId64 " qpcL=%" PRId64 " utc100ns=%" PRIu64 " qpcR=%" PRId64 "\n",
+	    vol_lock, dismount, mcn_off, exclusive, iface_found,
+	    iface_found, iface_open, mcn_open,
+	    (unsigned long)excl_flags, isolate_allowed,
+	    (unsigned long)GetCurrentProcessId(),
+	    win32_qpc_freq_hz(),
+	    (int64_t)g_discratcher_qpc_epoch.QuadPart,
+	    (int64_t)qpc_l.QuadPart, lock_utc, (int64_t)qpc_r.QuadPart);
+    fflush(stderr);
+    SetLastError(0);
+    return 0;
+}
 
 typedef enum {	NONE=SCSI_IOCTL_DATA_UNSPECIFIED,
 		READ=SCSI_IOCTL_DATA_IN,
@@ -1286,19 +1704,58 @@ typedef struct {
 
 class Scsi_Command {
 private:
-    HANDLE fd;
-    int    autoclose;
-    char  *filename;
-    SPKG   p;
+    HANDLE        fd;
+    HANDLE        vol_fd;
+    HANDLE        mcn_fd;
+    int           autoclose;
+    int           exclusive_owned;
+    char         *filename;
+    int           last_io_ok_;
+    int           last_sense_valid_;
+    int           last_short_write_;
+    unsigned char last_scsi_status_;
+    DWORD         last_win32_err_;
+    DWORD         last_requested_;
+    DWORD         last_transferred_;
+    SPKG          p;
 public:
-    Scsi_Command()	{ fd=INVALID_HANDLE_VALUE; autoclose=1; filename=NULL; }
-    Scsi_Command(void*f){ fd=f, autoclose=0; filename=NULL; }
+    Scsi_Command()
+    {	fd=INVALID_HANDLE_VALUE; vol_fd=INVALID_HANDLE_VALUE; mcn_fd=INVALID_HANDLE_VALUE;
+	autoclose=1; exclusive_owned=0; filename=NULL;
+	last_io_ok_=0; last_sense_valid_=0; last_short_write_=0;
+	last_scsi_status_=0; last_win32_err_=0; last_requested_=0; last_transferred_=0;
+    }
+    Scsi_Command(void*f)
+    {	fd=win32_resolve_scsi_handle((HANDLE)f);
+	vol_fd=INVALID_HANDLE_VALUE; mcn_fd=INVALID_HANDLE_VALUE;
+	autoclose=0; exclusive_owned=0; filename=NULL;
+	last_io_ok_=0; last_sense_valid_=0; last_short_write_=0;
+	last_scsi_status_=0; last_win32_err_=0; last_requested_=0; last_transferred_=0;
+    }
     ~Scsi_Command()	{ DWORD junk;
-			    if (fd!=INVALID_HANDLE_VALUE && autoclose)
-			    {   if (autoclose>1)
-				    DeviceIoControl(fd,FSCTL_UNLOCK_VOLUME,
-						NULL,0,NULL,0,&junk,NULL);
-				CloseHandle (fd),fd=INVALID_HANDLE_VALUE;
+			    if (autoclose)
+			    {	/* 1. FSCTL_UNLOCK_VOLUME -> close volume handle first */
+				HANDLE vh = (vol_fd != INVALID_HANDLE_VALUE) ? vol_fd : fd;
+				int iface_separate = (fd != INVALID_HANDLE_VALUE && fd != vh) ? 1 : 0;
+				if (vh != INVALID_HANDLE_VALUE)
+				{   if (autoclose > 1)
+					DeviceIoControl(vh, FSCTL_UNLOCK_VOLUME,
+							NULL, 0, NULL, 0, &junk, NULL);
+				    CloseHandle(vh);
+				}
+				/* 2. Exclusive UNLOCK -> close interface handle */
+				if (iface_separate)
+				{   if (exclusive_owned)
+					win32_unlock_cdrom_exclusive_handle(fd);
+				    CloseHandle(fd);
+				}
+				/* 3. Restore MCN -> close MCN handle */
+				if (mcn_fd != INVALID_HANDLE_VALUE)
+				{   win32_set_mcn_disable(mcn_fd, 0);
+				    CloseHandle(mcn_fd);
+				    mcn_fd = INVALID_HANDLE_VALUE;
+				}
+				fd = vol_fd = INVALID_HANDLE_VALUE;
 			    }
 			    if (filename) free(filename),filename=NULL;
 			}
@@ -1312,7 +1769,9 @@ public:
 			   FILE_SHARE_READ|FILE_SHARE_WRITE,
 			   NULL,OPEN_EXISTING,0,NULL);
 	if (fd!=INVALID_HANDLE_VALUE)
+	{   vol_fd=fd;
 	    filename=strdup(dev);
+	}
 	return fd!=INVALID_HANDLE_VALUE;
     }
     unsigned char &operator[] (size_t i)
@@ -1323,6 +1782,13 @@ public:
 	    p.spt.TimeOutValue = 30;
 	    p.spt.SenseInfoLength = sizeof(p.sense);
 	    p.spt.SenseInfoOffset = offsetof(SPKG,sense);
+	    last_io_ok_ = 0;
+	    last_sense_valid_ = 0;
+	    last_short_write_ = 0;
+	    last_scsi_status_ = 0;
+	    last_win32_err_ = 0;
+	    last_requested_ = 0;
+	    last_transferred_ = 0;
 	}
 	p.spt.CdbLength = i+1;
 	return p.spt.Cdb[i];
@@ -1330,7 +1796,15 @@ public:
     unsigned char &operator()(size_t i)	{ return p.sense[i]; }
     unsigned char *sense()		{ return p.sense;    }
     void timeout(int i)			{ p.spt.TimeOutValue=i; }
-    size_t residue()			{ return 0; } // bogus
+    int current_timeout() const		{ return (int)p.spt.TimeOutValue; }
+    int last_io_ok() const		{ return last_io_ok_; }
+    int last_sense_valid() const	{ return last_sense_valid_; }
+    int last_short_write() const	{ return last_short_write_; }
+    unsigned char last_scsi_status() const { return last_scsi_status_; }
+    DWORD last_win32_error() const	{ return last_win32_err_; }
+    DWORD last_requested() const	{ return last_requested_; }
+    DWORD last_transferred() const	{ return last_transferred_; }
+    size_t residue()			{ return (last_io_ok_ && last_transferred_ < last_requested_) ? (size_t)(last_requested_ - last_transferred_) : 0; }
     int transport(Direction dir=NONE,void *buf=NULL,size_t sz=0)
     { DWORD bytes;
       int   ret=0;
@@ -1338,25 +1812,65 @@ public:
 	p.spt.DataBuffer = buf;
 	p.spt.DataTransferLength = sz;
 	p.spt.DataIn = dir;
+	last_io_ok_ = 0;
+	last_sense_valid_ = 0;
+	last_short_write_ = 0;
+	last_scsi_status_ = 0;
+	last_win32_err_ = 0;
+	last_requested_ = (DWORD)sz;
+	last_transferred_ = 0;
+	SetLastError(0);
 
 	if (DeviceIoControl (fd,IOCTL_SCSI_PASS_THROUGH_DIRECT,
 				&p,sizeof(p),
 				&p,sizeof(p),
-				&bytes,FALSE) == 0) return -1;
+				&bytes,FALSE) == 0)
+	{   last_win32_err_ = GetLastError();
+	    last_scsi_status_ = p.spt.ScsiStatus;
+	    SetLastError(last_win32_err_);
+	    return -1;
+	}
+	last_io_ok_ = 1;
+	last_scsi_status_ = p.spt.ScsiStatus;
+	last_transferred_ = p.spt.DataTransferLength;
 
-	if (p.sense[0]&0x70)
-	{   SetLastError (ERROR_GEN_FAILURE);
+	{ unsigned char resp_code = (p.spt.SenseInfoLength >= 4) ? (p.sense[0] & 0x7F) : 0;
+	  if ((resp_code == 0x70 || resp_code == 0x71) && p.spt.SenseInfoLength >= 14)
+	  { last_sense_valid_ = 1;
+	    SetLastError (ERROR_GEN_FAILURE);
 	    ret = ERRCODE(p.sense);
 	    if (ret==0) ret=-1;
 	    else	CREAM_ON_ERRNO(p.sense);
-	}
-	else if (p.spt.ScsiStatus == 0x08) /* Discratcher Win64 patch 2026-12-06 */
-	{   SetLastError (ERROR_NOT_READY);
+	  }
+	  else if ((resp_code == 0x72 || resp_code == 0x73) && p.spt.SenseInfoLength >= 4)
+	  { unsigned char d_sense[14];
+	    memset(d_sense, 0, sizeof(d_sense));
+	    d_sense[0]  = 0x70;
+	    d_sense[2]  = p.sense[1] & 0x0F;
+	    d_sense[12] = p.sense[2];
+	    d_sense[13] = p.sense[3];
+	    last_sense_valid_ = 1;
+	    SetLastError (ERROR_GEN_FAILURE);
+	    ret = ERRCODE(d_sense);
+	    if (ret==0) ret=-1;
+	    else	CREAM_ON_ERRNO(d_sense);
+	  }
+	  else if (p.spt.ScsiStatus == 0x08) /* Discratcher Win64 patch 2026-12-06 */
+	  { SetLastError (ERROR_NOT_READY);
 	    ret = 0x20408;
-	}
-	else if (p.spt.ScsiStatus != 0)
-	{   SetLastError (ERROR_GEN_FAILURE);
+	  }
+	  else if (p.spt.ScsiStatus != 0)
+	  { SetLastError (ERROR_GEN_FAILURE);
 	    ret = -1;
+	  }
+	  else if (dir == WRITE && sz > 0 &&
+		   (p.spt.Cdb[0] == 0x2A || p.spt.Cdb[0] == 0xAA || p.spt.Cdb[0] == 0x2E) &&
+		   p.spt.DataTransferLength < (ULONG)sz)
+	  { last_short_write_ = 1;
+	    last_win32_err_ = ERROR_IO_INCOMPLETE;
+	    SetLastError (ERROR_IO_INCOMPLETE);
+	    ret = -1;
+	  }
 	}
 #if 0
 	else if (p.spt.Cdb[0] == 0x00)	// TEST UNIT READY
@@ -1382,7 +1896,7 @@ public:
     }
     int umount (intptr_t f=-1) /* Discratcher Win64 patch 2026-12-06 */
     { DWORD junk;
-      HANDLE h = (f==-1) ? fd : (HANDLE)f;
+      HANDLE h = (f==-1) ? ((vol_fd!=INVALID_HANDLE_VALUE)?vol_fd:fd) : (HANDLE)f;
       int locked = 0;
 
 	for (int attempt=0; attempt<3; attempt++)
@@ -1397,12 +1911,39 @@ public:
 	if (!DeviceIoControl(h,FSCTL_DISMOUNT_VOLUME,NULL,0,NULL,0,&junk,NULL))
 	{   DWORD err = GetLastError();
 	    if (err != ERROR_INVALID_FUNCTION && err != ERROR_NOT_READY)
-	    {	SetLastError(err);
+	    {	DeviceIoControl(h,FSCTL_UNLOCK_VOLUME,NULL,0,NULL,0,&junk,NULL);
+		SetLastError(err);
 		return -1;
 	    }
 	    SetLastError(0);
 	}
-	if (h==fd) autoclose++;
+	if (f == -1 && h == vol_fd)
+	{   autoclose++;
+	    WCHAR *iface_path = win32_find_cdrom_interface_w(vol_fd);
+	    if (iface_path != NULL)
+	    {	HANDLE mh = CreateFileW(iface_path, FILE_READ_ATTRIBUTES,
+					FILE_SHARE_READ | FILE_SHARE_WRITE,
+					NULL, OPEN_EXISTING, 0, NULL);
+		if (mh != INVALID_HANDLE_VALUE)
+		{   if (win32_set_mcn_disable(mh, 1))
+			mcn_fd = mh;
+		    else
+			CloseHandle(mh);
+		}
+		HANDLE eh = CreateFileW(iface_path, GENERIC_READ | GENERIC_WRITE,
+					FILE_SHARE_READ | FILE_SHARE_WRITE,
+					NULL, OPEN_EXISTING, 0, NULL);
+		if (eh != INVALID_HANDLE_VALUE)
+		{   if (win32_lock_cdrom_exclusive_handle(eh, NULL))
+		    {	fd = eh;
+			exclusive_owned = 1;
+		    }
+		    else
+			CloseHandle(eh);
+		}
+		free(iface_path);
+	    }
+	}
 	return 0;
     }
 #define RELOAD_NEVER_NEEDED

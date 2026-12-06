@@ -31,6 +31,7 @@ const DEVICE_SCAN: u32 = 16;
 /// SPTI is refused on a read-only handle, so the drive has to be opened for writing
 /// even to ask it a question.
 const DEVICE_ACCESS: u32 = GENERIC_READ | GENERIC_WRITE;
+const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 
 const IOCTL_SCSI_PASS_THROUGH_DIRECT: u32 = 0x0004_D014;
 /// Answers which drive a handle belongs to, whatever name it was opened under.
@@ -39,11 +40,14 @@ const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
 /// Asks whether the medium changed, without reading the medium: the commands that do
 /// read it spin the drive up, and the page asks every three seconds.
 const IOCTL_STORAGE_CHECK_VERIFY: u32 = 0x002D_0801;
+/// Disables or restores `cdrom.sys` periodic media-change polling (`0x4A GESN` / `TUR`).
+const IOCTL_STORAGE_MCN_CONTROL: u32 = 0x002D_0944;
 const IOCTL_CDROM_EXCLUSIVE_ACCESS: u32 = 0x0002_C05C;
 const EXCLUSIVE_ACCESS_LOCK_DEVICE: u32 = 1;
 const EXCLUSIVE_ACCESS_UNLOCK_DEVICE: u32 = 2;
 const CDROM_LOCK_IGNORE_VOLUME: u32 = 1;
 const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
+const FSCTL_UNLOCK_VOLUME: u32 = 0x0009_001C;
 const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
 const SCSI_IOCTL_DATA_OUT: u8 = 0;
 const SCSI_IOCTL_DATA_IN: u8 = 1;
@@ -51,6 +55,13 @@ const SCSI_IOCTL_DATA_UNSPECIFIED: u8 = 2;
 /// Long enough to spin a disc up and seek, short enough that a wedged USB bridge
 /// cannot hold the whole drive list hostage.
 const TIMEOUT_S: u32 = 20;
+/// SPTD timeout (seconds) for `WRITE(10)` during DVD-R burning. Must exceed ~120s
+/// drive-side WOPC / recalibration plateaus observed on USB-SATA optical drives
+/// (up to 98.4s recovered on ASUS DRW-24D1ST + RITEKF1) so `USBSTOR.SYS` never
+/// aborts an in-flight write with `ERROR_SEM_TIMEOUT (121)`.
+const WRITE_TIMEOUT_S: u32 = 600;
+/// Threshold (ms) above which a completed `WRITE(10)` is logged to `last-burn-scsi.log`.
+const SLOW_WRITE_LOG_MS: u128 = 500;
 /// ERROR_NOT_READY, ERROR_MEDIUM_NOT_PRESENT.
 const MEDIUM_ABSENT: [i32; 2] = [21, 55];
 const ACCESS_DENIED: i32 = 5;
@@ -222,34 +233,63 @@ struct Failure {
     asc: u8,
     ascq: u8,
     sksv_progress: Option<u16>,
+    /// True when a non-GOOD, non-BUSY SCSI status arrived without recognizable sense data.
+    unparsed_sense: bool,
+    /// Bytes reported in `sptd.data_transfer_length` when the ioctl completed.
+    transferred_bytes: Option<u32>,
+    /// `(transferred, requested)` when a WRITE `DATA_OUT` ioctl reported `GOOD` with fewer bytes than requested.
+    short_transfer: Option<(u32, u32)>,
 }
 
 impl Failure {
     fn medium_absent(&self) -> bool {
-        self.win32.is_some_and(|c| MEDIUM_ABSENT.contains(&c)) || (self.sense_key == 0x02 && self.asc == 0x3A)
+        self.win32.is_some_and(|c| MEDIUM_ABSENT.contains(&c))
+            || (self.win32.is_none()
+                && !self.unparsed_sense
+                && self.short_transfer.is_none()
+                && self.sense_key == 0x02
+                && self.asc == 0x3A)
     }
 
     fn retryable(&self) -> bool {
-        self.sense_key == UNIT_ATTENTION
+        self.win32.is_none()
+            && !self.unparsed_sense
+            && self.short_transfer.is_none()
+            && self.sense_key == UNIT_ATTENTION
     }
 
     fn in_progress(&self) -> bool {
-        self.win32.is_none() && self.sense_key == 0x02 && self.asc == 0x04 && matches!(self.ascq, 0x01 | 0x04 | 0x07 | 0x08)
+        self.win32.is_none()
+            && !self.unparsed_sense
+            && self.short_transfer.is_none()
+            && self.sense_key == 0x02
+            && self.asc == 0x04
+            && matches!(self.ascq, 0x01 | 0x04 | 0x07 | 0x08)
     }
 
     fn write_busy(&self) -> bool {
         self.in_progress()
             || (self.win32.is_none()
+                && !self.unparsed_sense
+                && self.short_transfer.is_none()
                 && (self.scsi_status == SCSI_STATUS_BUSY
                     || (self.sense_key == 0x02 && self.asc == 0x04 && self.ascq == 0x00)))
     }
 
     fn is_invalid_command(&self) -> bool {
-        self.win32.is_none() && self.sense_key == 0x05 && matches!(self.asc, 0x20 | 0x24)
+        self.win32.is_none()
+            && !self.unparsed_sense
+            && self.short_transfer.is_none()
+            && self.sense_key == 0x05
+            && matches!(self.asc, 0x20 | 0x24)
     }
 
     fn is_sequence_error(&self) -> bool {
-        self.win32.is_none() && self.sense_key == 0x05 && self.asc == 0x2C
+        self.win32.is_none()
+            && !self.unparsed_sense
+            && self.short_transfer.is_none()
+            && self.sense_key == 0x05
+            && self.asc == 0x2C
     }
 
     /// Named in the message: a sense code alone says nothing about which step failed.
@@ -258,6 +298,13 @@ impl Failure {
         match self.win32 {
             Some(c) if c == ACCESS_DENIED => format!("{name} 被拒绝：需要以管理员身份运行"),
             Some(c) => format!("{name} 失败：{}", std::io::Error::from_raw_os_error(c)),
+            None if self.short_transfer.is_some() => {
+                let (got, req) = self.short_transfer.unwrap_or((0, 0));
+                format!("{name} 失败：短写入 {got}/{req} 字节（SCSI 状态 {:#04x}）", self.scsi_status)
+            }
+            None if self.unparsed_sense => {
+                format!("{name} 失败：SCSI 状态 {:#04x}，sense 未知/未解析", self.scsi_status)
+            }
             None => format!(
                 "{name} 失败：SCSI 状态 {:#04x}，sense {:02X}/{:02X}/{:02X}",
                 self.scsi_status, self.sense_key, self.asc, self.ascq
@@ -266,13 +313,113 @@ impl Failure {
     }
 }
 
+/// Parses SPC Fixed (`0x70`/`0x71`, including `VALID=1` `0xF0`/`0xF1`) and Descriptor
+/// (`0x72`/`0x73`) format SCSI sense buffers into `(sense_key, asc, ascq, sksv_progress)`.
+/// Returns `None` on empty, truncated, or unrecognized response codes so callers fail closed.
+fn parse_scsi_sense(sense: &[u8]) -> Option<(u8, u8, u8, Option<u16>)> {
+    let first = *sense.first()?;
+    match first & 0x7F {
+        0x70 | 0x71 => {
+            if sense.len() < 14 {
+                return None;
+            }
+            let sksv_progress = (sense.len() >= 18 && (sense[15] & 0x80) != 0)
+                .then(|| u16::from_be_bytes([sense[16], sense[17]]));
+            Some((sense[2] & 0x0F, sense[12], sense[13], sksv_progress))
+        }
+        0x72 | 0x73 if (first & 0x80) == 0 => {
+            if sense.len() < 4 {
+                return None;
+            }
+            let mut sksv_progress = None;
+            if let Some(&add_len) = sense.get(7) {
+                let end = (8usize.saturating_add(add_len as usize)).min(sense.len());
+                let mut pos = 8usize;
+                while pos + 2 <= end {
+                    let desc_type = sense[pos];
+                    let desc_len = sense[pos + 1] as usize;
+                    let next = pos + 2 + desc_len;
+                    if next > end {
+                        break;
+                    }
+                    if desc_type == 0x02 && desc_len >= 5 && (sense[pos + 4] & 0x80) != 0 {
+                        sksv_progress = Some(u16::from_be_bytes([sense[pos + 5], sense[pos + 6]]));
+                        break;
+                    }
+                    pos = next;
+                }
+            }
+            Some((sense[1] & 0x0F, sense[2], sense[3], sksv_progress))
+        }
+        _ => None,
+    }
+}
+
+fn is_write_cdb(cdb: &[u8]) -> bool {
+    matches!(cdb.first().copied(), Some(0x2A | 0xAA | 0x2E))
+}
+
+fn evaluate_sptd_outcome(
+    cdb: &[u8],
+    dir: u8,
+    requested_len: u32,
+    bytes_returned: u32,
+    scsi_status: u8,
+    transferred_len: u32,
+    sense_info_len: u8,
+    sense_buf: &[u8],
+) -> Result<u32, Failure> {
+    let sptd_hdr_len = std::mem::size_of::<Sptd>();
+    if (bytes_returned as usize) < sptd_hdr_len {
+        return Err(Failure {
+            scsi_status,
+            unparsed_sense: true,
+            ..Default::default()
+        });
+    }
+    if scsi_status != 0 {
+        let returned_sense = (bytes_returned as usize).saturating_sub(sptd_hdr_len);
+        let valid_len = returned_sense.min(sense_info_len as usize).min(sense_buf.len());
+        let sense_slice = &sense_buf[..valid_len];
+        if let Some((sense_key, asc, ascq, sksv_progress)) = parse_scsi_sense(sense_slice) {
+            return Err(Failure {
+                win32: None,
+                scsi_status,
+                sense_key,
+                asc,
+                ascq,
+                sksv_progress,
+                unparsed_sense: false,
+                transferred_bytes: Some(transferred_len),
+                short_transfer: None,
+            });
+        }
+        return Err(Failure {
+            win32: None,
+            scsi_status,
+            unparsed_sense: scsi_status != SCSI_STATUS_BUSY,
+            transferred_bytes: Some(transferred_len),
+            ..Default::default()
+        });
+    }
+    if dir == SCSI_IOCTL_DATA_OUT && is_write_cdb(cdb) && requested_len > 0 && transferred_len < requested_len {
+        return Err(Failure {
+            scsi_status,
+            transferred_bytes: Some(transferred_len),
+            short_transfer: Some((transferred_len, requested_len)),
+            ..Default::default()
+        });
+    }
+    Ok(transferred_len)
+}
+
 fn format_write_failure_with_diag(f: &Failure, lba: u32, diag: Option<&str>) -> String {
     let diag_suffix = diag.filter(|d| !d.is_empty()).map(|d| format!("；[{d}]")).unwrap_or_default();
     let base = f.text(0x2A);
     if f.win32 == Some(ERROR_SEM_TIMEOUT) {
         return format!("{base}（LBA {lba}；USB 光驱桥接芯片等待超时或复位，请检查供电/USB 线缆并降低刻录倍速{diag_suffix}）");
     }
-    if f.win32.is_none() {
+    if f.win32.is_none() && !f.unparsed_sense && f.short_transfer.is_none() {
         match (f.sense_key, f.asc, f.ascq) {
             (0x03, 0x0C, _) => {
                 return format!("{base}（LBA {lba}；光盘介质写入错误，常见于光驱中途激光功率校准 WOPC 失败、盘片染料批次不兼容、外接光驱 12V 供电不稳或倍速过高；建议开启 OPC、降低倍速、检查 12V 供电或更换盘片如 Verbatim AZO{diag_suffix}）");
@@ -304,6 +451,7 @@ fn command_name(op: u8) -> &'static str {
         0x1E => "PREVENT ALLOW MEDIUM REMOVAL",
         0x25 => "READ CAPACITY",
         0x2A => "WRITE(10)",
+        0x2E => "WRITE AND VERIFY(10)",
         0x35 => "SYNCHRONIZE CACHE",
         0x46 => "GET CONFIGURATION",
         0x51 => "READ DISC INFORMATION",
@@ -315,6 +463,7 @@ fn command_name(op: u8) -> &'static str {
         0x5B => "CLOSE TRACK/SESSION",
         0x5C => "READ BUFFER CAPACITY",
         0xA8 => "READ(12)",
+        0xAA => "WRITE(12)",
         0xAC => "GET PERFORMANCE",
         0xB6 => "SET STREAMING",
         0xBE => "READ CD",
@@ -344,6 +493,16 @@ impl WinDrive {
     }
 
     fn exec_dir_once(&mut self, cdb: &[u8], dir: u8, data: Option<&mut [u8]>, timeout_s: u32) -> Result<(), Failure> {
+        self.exec_dir_once_len(cdb, dir, data, timeout_s).map(|_| ())
+    }
+
+    fn exec_dir_once_len(
+        &mut self,
+        cdb: &[u8],
+        dir: u8,
+        data: Option<&mut [u8]>,
+        timeout_s: u32,
+    ) -> Result<u32, Failure> {
         let (ptr, len) = match data {
             Some(d) => (d.as_mut_ptr() as *mut c_void, d.len() as u32),
             None => (std::ptr::null_mut(), 0),
@@ -375,21 +534,21 @@ impl WinDrive {
             DeviceIoControl(self.h, IOCTL_SCSI_PASS_THROUGH_DIRECT, p, size, p, size, &mut got, std::ptr::null_mut())
         };
         if ok == 0 {
-            return Err(Failure { win32: Some(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)), ..Default::default() });
-        }
-        if r.sptd.scsi_status != 0 {
-            let sksv_progress = ((r.sense[15] & 0x80) != 0)
-                .then(|| u16::from_be_bytes([r.sense[16], r.sense[17]]));
             return Err(Failure {
-                win32: None,
-                scsi_status: r.sptd.scsi_status,
-                sense_key: r.sense[2] & 15,
-                asc: r.sense[12],
-                ascq: r.sense[13],
-                sksv_progress,
+                win32: Some(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)),
+                ..Default::default()
             });
         }
-        Ok(())
+        evaluate_sptd_outcome(
+            cdb,
+            dir,
+            len,
+            got,
+            r.sptd.scsi_status,
+            r.sptd.data_transfer_length,
+            r.sptd.sense_info_length,
+            &r.sense,
+        )
     }
 
     fn exec_out(&mut self, cdb: &[u8], data: &mut [u8], timeout_s: u32) -> Result<(), Failure> {
@@ -851,18 +1010,33 @@ pub fn list(force: bool) -> Vec<OpticalDriveInfo> {
 }
 
 /// Reason direct DVD-R DAO could not handle a burn. `Unsupported` only occurs before
-/// any sector is written, so callers can safely hand off to IMAPI2.
-#[derive(Debug)]
+/// any sector is written, so callers can safely hand off to IMAPI2. `TransportAbort`
+/// marks a Win32 transport timeout (`121`), `UNIT ATTENTION` (`SK=06`), short write,
+/// or unparsed sense after track reservation/writing has begun, forbidding any further
+/// `WRITE(10)`, `SYNC CACHE`, `CLOSE`, tray-unlock CDBs, or IMAPI2 fallback.
+#[derive(Debug, PartialEq, Eq)]
 enum DaoBurnError {
     Unsupported,
+    Cancelled,
+    TransportAbort(String),
     Failed(String),
 }
 
-struct DaoTrayLock<'a>(&'a mut WinDrive);
+fn map_wait_err(e: String) -> DaoBurnError {
+    if e == "已取消" {
+        DaoBurnError::Cancelled
+    } else {
+        DaoBurnError::Failed(e)
+    }
+}
+
+struct DaoTrayLock<'a>(&'a mut WinDrive, bool);
 
 impl Drop for DaoTrayLock<'_> {
     fn drop(&mut self) {
-        let _ = self.0.exec(&mmc::prevent_medium_removal(false), None);
+        if !self.1 {
+            let _ = self.0.exec_once(&mmc::prevent_medium_removal(false), None, 5);
+        }
     }
 }
 
@@ -936,37 +1110,140 @@ fn unlock_cdrom_exclusive(h: HANDLE) {
     };
 }
 
+fn set_mcn_disable(h: HANDLE, disable: bool) -> bool {
+    let flag_u32: u32 = u32::from(disable);
+    let mut got = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_MCN_CONTROL,
+            &flag_u32 as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        return true;
+    }
+    let flag_u8: u8 = u8::from(disable);
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_MCN_CONTROL,
+            &flag_u8 as *const u8 as *const c_void,
+            std::mem::size_of::<u8>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    ok != 0
+}
+
+fn unlock_volume(h: HANDLE) {
+    let mut got = 0u32;
+    let _ = unsafe {
+        DeviceIoControl(
+            h,
+            FSCTL_UNLOCK_VOLUME,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VolumeDismountState {
+    NotOpened,
+    SkippedLockFailed,
+    Dismounted,
+    Failed,
+}
+
+impl VolumeDismountState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotOpened => "no_vol",
+            Self::SkippedLockFailed => "skipped",
+            Self::Dismounted => "ok",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Holds ImgBurn-style three-handle isolation across the entire burn:
+/// 1. `drive`: PnP CDROM interface handle (`GENERIC_READ | GENERIC_WRITE`) with
+///    `IOCTL_CDROM_EXCLUSIVE_ACCESS`, carrying all SPTD commands.
+/// 2. `_mcn_lock`: PnP CDROM interface handle (`FILE_READ_ATTRIBUTES = 0x80`) with
+///    `IOCTL_STORAGE_MCN_CONTROL` (`DisableMediaChangeDetection = 1`).
+/// 3. `_vol_lock`: Volume handle (`\\.\G:`) holding `FSCTL_LOCK_VOLUME` +
+///    `FSCTL_DISMOUNT_VOLUME` (never queried for `CDROM_EXCLUSIVE_ACCESS`).
 struct BurnHandle {
-    drive: WinDrive,
+    drive: Option<WinDrive>,
+    _mcn_lock: Option<WinDrive>,
+    _vol_lock: Option<WinDrive>,
+    vol_locked: bool,
+    dismount_state: VolumeDismountState,
+    mcn_disabled: bool,
     exclusive_locked: bool,
+    drive_owns_vol_lock: bool,
     lock_mode: &'static str,
 }
 
 impl Deref for BurnHandle {
     type Target = WinDrive;
     fn deref(&self) -> &Self::Target {
-        &self.drive
+        self.drive.as_ref().expect("burn drive handle active")
     }
 }
 
 impl DerefMut for BurnHandle {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.drive
+        self.drive.as_mut().expect("burn drive handle active")
     }
 }
 
 impl Drop for BurnHandle {
     fn drop(&mut self) {
-        if self.exclusive_locked {
-            unlock_cdrom_exclusive(self.drive.h);
+        // Teardown order: FSCTL_UNLOCK + close volume FIRST -> exclusive UNLOCK + close iface SECOND
+        // -> restore MCN(0) + close MCN LAST (so cdrom.sys polling only resumes after all burn handles close).
+        if let Some(vol) = self._vol_lock.take() {
+            if self.vol_locked {
+                unlock_volume(vol.h);
+            }
+            drop(vol);
+        }
+        if let Some(drive) = self.drive.take() {
+            if self.drive_owns_vol_lock && self.vol_locked {
+                unlock_volume(drive.h);
+            }
+            if self.exclusive_locked {
+                unlock_cdrom_exclusive(drive.h);
+            }
+            drop(drive);
+        }
+        if let Some(mcn) = self._mcn_lock.take() {
+            if self.mcn_disabled {
+                let _ = set_mcn_disable(mcn.h, false);
+            }
+            drop(mcn);
         }
     }
 }
 
-fn lock_and_dismount_volume(vol: &WinDrive) {
+fn lock_and_dismount_volume(vol: &WinDrive) -> (bool, VolumeDismountState) {
     let mut got = 0u32;
+    let mut locked = false;
     for attempt in 0..3 {
-        let locked = unsafe {
+        let ok = unsafe {
             DeviceIoControl(
                 vol.h,
                 FSCTL_LOCK_VOLUME,
@@ -978,14 +1255,18 @@ fn lock_and_dismount_volume(vol: &WinDrive) {
                 std::ptr::null_mut(),
             )
         };
-        if locked != 0 {
+        if ok != 0 {
+            locked = true;
             break;
         }
         if attempt < 2 {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-    unsafe {
+    if !locked {
+        return (false, VolumeDismountState::SkippedLockFailed);
+    }
+    let dismounted = unsafe {
         DeviceIoControl(
             vol.h,
             FSCTL_DISMOUNT_VOLUME,
@@ -995,44 +1276,107 @@ fn lock_and_dismount_volume(vol: &WinDrive) {
             0,
             &mut got,
             std::ptr::null_mut(),
-        );
-    }
+        ) != 0
+    };
+    let state = if dismounted {
+        VolumeDismountState::Dismounted
+    } else {
+        VolumeDismountState::Failed
+    };
+    (true, state)
 }
 
 fn open_locked_for_burn(drive_id: &str) -> Result<BurnHandle, String> {
-    if let Some(letter) = drive_letter(drive_id) {
-        if let Ok(vol) = open_handle(&format!(r"\\.\{letter}"), DEVICE_ACCESS) {
-            lock_and_dismount_volume(&vol);
-            if lock_cdrom_exclusive(vol.h) {
-                return Ok(BurnHandle { drive: vol, exclusive_locked: true, lock_mode: "volume+exclusive" });
-            }
+    let iface_path = cdrom_device_interface_path(drive_id);
+    let mcn_target = iface_path.as_deref().unwrap_or(drive_id);
+
+    // 1. Open low-privilege MCN handle (0x80) before acquiring CDROM exclusive access.
+    let mut mcn_disabled = false;
+    let _mcn_lock = open_handle(mcn_target, FILE_READ_ATTRIBUTES).ok().and_then(|mcn| {
+        if set_mcn_disable(mcn.h, true) {
+            mcn_disabled = true;
+            Some(mcn)
+        } else {
+            None
         }
-    }
-    if let Some(iface) = cdrom_device_interface_path(drive_id) {
-        if let Ok(drive) = open_handle(&iface, DEVICE_ACCESS) {
-            if lock_cdrom_exclusive(drive.h) {
-                return Ok(BurnHandle { drive, exclusive_locked: true, lock_mode: "interface+exclusive" });
-            }
-        }
-    }
-    if let Some(letter) = drive_letter(drive_id) {
-        if let Ok(vol) = open_handle(&format!(r"\\.\{letter}"), DEVICE_ACCESS) {
-            lock_and_dismount_volume(&vol);
-            let exclusive_locked = lock_cdrom_exclusive(vol.h);
+    });
+
+    // 2. Open \\.\G: volume handle for FSCTL_LOCK_VOLUME + gated FSCTL_DISMOUNT_VOLUME and keep it open.
+    let mut vol_locked = false;
+    let mut dismount_state = VolumeDismountState::NotOpened;
+    let mut _vol_lock = drive_letter(drive_id)
+        .and_then(|letter| open_handle(&format!(r"\\.\{letter}"), DEVICE_ACCESS).ok())
+        .map(|vol| {
+            let (lk, dm) = lock_and_dismount_volume(&vol);
+            vol_locked = lk;
+            dismount_state = dm;
+            vol
+        });
+
+    // 3. Open PnP CDROM interface handle for IOCTL_CDROM_EXCLUSIVE_ACCESS + all SPTD traffic.
+    if let Some(ref iface) = iface_path {
+        if let Ok(drive) = open_handle(iface, DEVICE_ACCESS) {
+            let exclusive_locked = lock_cdrom_exclusive(drive.h);
+            let lock_mode = match (_vol_lock.is_some(), exclusive_locked) {
+                (true, true) => "vol+iface+exclusive",
+                (false, true) => "iface+exclusive",
+                (true, false) => "vol+iface",
+                (false, false) => "iface",
+            };
             return Ok(BurnHandle {
-                drive: vol,
+                drive: Some(drive),
+                _mcn_lock,
+                _vol_lock,
+                vol_locked,
+                dismount_state,
+                mcn_disabled,
                 exclusive_locked,
-                lock_mode: if exclusive_locked { "volume+exclusive" } else { "volume" },
+                drive_owns_vol_lock: false,
+                lock_mode,
             });
         }
     }
-    let drive = open_rw(drive_id)?;
-    let exclusive_locked = lock_cdrom_exclusive(drive.h);
-    Ok(BurnHandle {
-        drive,
-        exclusive_locked,
-        lock_mode: if exclusive_locked { "rw+exclusive" } else { "rw" },
-    })
+
+    match open_rw(drive_id) {
+        Ok(drive) => {
+            let exclusive_locked = lock_cdrom_exclusive(drive.h);
+            let lock_mode = match (_vol_lock.is_some(), exclusive_locked) {
+                (true, true) => "vol+rw+exclusive",
+                (false, true) => "rw+exclusive",
+                (true, false) => "vol+rw",
+                (false, false) => "rw",
+            };
+            Ok(BurnHandle {
+                drive: Some(drive),
+                _mcn_lock,
+                _vol_lock,
+                vol_locked,
+                dismount_state,
+                mcn_disabled,
+                exclusive_locked,
+                drive_owns_vol_lock: false,
+                lock_mode,
+            })
+        }
+        Err(e) => {
+            if let Some(vol) = _vol_lock.take() {
+                let exclusive_locked = lock_cdrom_exclusive(vol.h);
+                Ok(BurnHandle {
+                    drive: Some(vol),
+                    _mcn_lock,
+                    _vol_lock: None,
+                    vol_locked,
+                    dismount_state,
+                    mcn_disabled,
+                    exclusive_locked,
+                    drive_owns_vol_lock: true,
+                    lock_mode: if exclusive_locked { "volume+exclusive" } else { "volume" },
+                })
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 fn pick_dao_speed(
@@ -1387,7 +1731,7 @@ fn sleep_cancellable(cancel: &AtomicBool, dur: Duration) -> Result<(), DaoBurnEr
     let end = Instant::now() + dur;
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err(DaoBurnError::Failed("已取消".into()));
+            return Err(DaoBurnError::Cancelled);
         }
         let now = Instant::now();
         if now >= end {
@@ -1409,14 +1753,50 @@ fn busy_backoff_ms(attempt_index: u32) -> u64 {
     }
 }
 
+/// Transport error (`ERROR_SEM_TIMEOUT = 121` or any Win32 I/O failure), `UNIT ATTENTION`
+/// (`SK = 0x06`, fixed or descriptor), short `DATA_OUT` transfer, or unparsed non-BUSY SCSI
+/// sense during a write or busy-wait means the drive's track state is unknown and `WRITE(10)`,
+/// `SYNC CACHE`, and `CLOSE` must never be sent.
+fn is_write_transport_or_ua_abort(f: &Failure) -> bool {
+    f.win32.is_some()
+        || f.unparsed_sense
+        || f.short_transfer.is_some()
+        || f.sense_key == UNIT_ATTENTION
+}
+
+fn should_sync_cache_on_write_err(err: &DaoBurnError) -> bool {
+    matches!(err, DaoBurnError::Cancelled)
+}
+
+trait ScsiTransport {
+    fn exec_once(&mut self, cdb: &[u8], data: Option<&mut [u8]>, timeout_s: u32) -> Result<(), Failure>;
+    fn exec_write_once(&mut self, cdb: &[u8], data: &mut [u8], timeout_s: u32) -> Result<u32, Failure>;
+    fn sync_cache_immed(&mut self);
+}
+
+impl ScsiTransport for WinDrive {
+    fn exec_once(&mut self, cdb: &[u8], data: Option<&mut [u8]>, timeout_s: u32) -> Result<(), Failure> {
+        WinDrive::exec_once(self, cdb, data, timeout_s)
+    }
+
+    fn exec_write_once(&mut self, cdb: &[u8], data: &mut [u8], timeout_s: u32) -> Result<u32, Failure> {
+        WinDrive::exec_dir_once_len(self, cdb, SCSI_IOCTL_DATA_OUT, Some(data), timeout_s)
+    }
+
+    fn sync_cache_immed(&mut self) {
+        let _ = self.exec_with_timeout(&mmc::sync_cache(true), None, 30);
+    }
+}
+
 /// Backs off after `WRITE(10)` receives `write_busy()`: uses fast progressive delays on the
 /// first three retries for normal full-buffer flow control, then switches to quiet 250 ms
-/// 0-byte `TEST UNIT READY` polling and optional `READ BUFFER CAPACITY (0x5C)` checks (with a
-/// 1 s escape hatch if a ready drive reports `free = 0`) to prevent 15 ms `WRITE(10)` storms
-/// during sustained WOPC pauses.
+/// 0-byte `TEST UNIT READY` polling and optional <=5 Hz `READ BUFFER CAPACITY (0x5C)` checks
+/// (with a 1 s escape hatch if a ready drive reports `free = 0`) to prevent 15 ms `WRITE(10)`
+/// storms during sustained WOPC pauses. Aborts immediately with `DaoBurnError::TransportAbort`
+/// on any Win32 error, `SK = 0x06`, or unparsed sense.
 #[allow(clippy::too_many_arguments)]
-fn wait_after_write_busy(
-    d: &mut WinDrive,
+fn wait_after_write_busy<D: ScsiTransport>(
+    d: &mut D,
     bytes: usize,
     lba: u32,
     reserve_sectors: u32,
@@ -1438,7 +1818,7 @@ fn wait_after_write_busy(
     sleep_cancellable(cancel, Duration::from_millis(250))?;
     while Instant::now() < retry_deadline {
         if cancel.load(Ordering::Relaxed) {
-            return Err(DaoBurnError::Failed("已取消".into()));
+            return Err(DaoBurnError::Cancelled);
         }
         if last_busy_ui.elapsed() >= Duration::from_secs(1) {
             *last_busy_ui = Instant::now();
@@ -1460,12 +1840,12 @@ fn wait_after_write_busy(
                 let tur_ready_since = Instant::now();
                 loop {
                     if cancel.load(Ordering::Relaxed) {
-                        return Err(DaoBurnError::Failed("已取消".into()));
+                        return Err(DaoBurnError::Cancelled);
                     }
                     if Instant::now() >= retry_deadline {
                         return Ok(false);
                     }
-                    match d.exec_with_timeout(&mmc::read_buffer_capacity(), Some(cap_buf.as_mut_slice()), 5) {
+                    match d.exec_once(&mmc::read_buffer_capacity(), Some(cap_buf.as_mut_slice()), 5) {
                         Ok(()) => {
                             if let Some((total, free)) = mmc::parse_buffer_capacity(cap_buf.as_slice()) {
                                 if total > 0 && free > 0 {
@@ -1478,17 +1858,23 @@ fn wait_after_write_busy(
                                 return Ok(true);
                             }
                         }
+                        Err(cf) if is_write_transport_or_ua_abort(&cf) => {
+                            return Err(DaoBurnError::TransportAbort(format_write_failure_with_diag(&cf, lba, None)));
+                        }
                         Err(cf) if cf.is_invalid_command() => {
                             *buf_cap_supported = false;
                             return Ok(true);
                         }
-                        Err(cf) if cf.write_busy() || cf.retryable() => break,
+                        Err(cf) if cf.write_busy() => break,
                         Err(_) => return Ok(true),
                     }
-                    sleep_cancellable(cancel, Duration::from_millis(150))?;
+                    sleep_cancellable(cancel, Duration::from_millis(200))?;
                 }
             }
-            Err(tf) if tf.write_busy() || tf.retryable() => {}
+            Err(tf) if is_write_transport_or_ua_abort(&tf) => {
+                return Err(DaoBurnError::TransportAbort(format_write_failure_with_diag(&tf, lba, None)));
+            }
+            Err(tf) if tf.write_busy() => {}
             Err(_) => return Ok(true),
         }
         sleep_cancellable(cancel, Duration::from_millis(250))?;
@@ -1517,7 +1903,7 @@ fn run_opc(
     for attempt in 0..2 {
         match d.exec_with_timeout(&mmc::send_opc(true), None, 90) {
             Ok(()) => {
-                wait_opc(d).map_err(DaoBurnError::Failed)?;
+                wait_opc(d).map_err(map_wait_err)?;
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 trace.log(&format!("SEND OPC attempt={attempt} -> Ok waited elapsed_ms={elapsed_ms}"));
                 on_progress(0.0, &format!("激光功率校准完成 ({:.1}s)", elapsed_ms as f64 / 1000.0));
@@ -1527,14 +1913,14 @@ fn run_opc(
                 trace.log(&format!("SEND OPC attempt={attempt} -> Err {}", f.text(0x54)));
                 match classify_opc_error(&f) {
                     OpcAction::WaitReady => {
-                        wait_opc(d).map_err(DaoBurnError::Failed)?;
+                        wait_opc(d).map_err(map_wait_err)?;
                         let elapsed_ms = started.elapsed().as_millis() as u64;
                         trace.log(&format!("SEND OPC in_progress -> done elapsed_ms={elapsed_ms}"));
                         on_progress(0.0, &format!("激光功率校准完成 ({:.1}s)", elapsed_ms as f64 / 1000.0));
                         return Ok(OpcOutcome::Done { elapsed_ms });
                     }
                     OpcAction::RetryOnceAfterReady if attempt == 0 => {
-                        wait_opc(d).map_err(DaoBurnError::Failed)?;
+                        wait_opc(d).map_err(map_wait_err)?;
                     }
                     OpcAction::RetryOnceAfterReady => {
                         return Err(DaoBurnError::Failed(format!("激光功率校准 (OPC) 持续忙（{}）", f.text(0x54))));
@@ -1559,14 +1945,200 @@ fn run_close_cdb(
     match d.exec_with_timeout(cdb, None, 60) {
         Ok(()) => d
             .wait_ready_progress(cancel, true, Duration::from_secs(300), report_finalize)
-            .map_err(DaoBurnError::Failed),
+            .map_err(map_wait_err),
         Err(f) if f.in_progress() => d
             .wait_ready_progress(cancel, true, Duration::from_secs(300), report_finalize)
-            .map_err(DaoBurnError::Failed),
+            .map_err(map_wait_err),
         Err(f) if ignore_seq_err && (f.is_invalid_command() || (f.win32.is_none() && f.sense_key == 0x05 && matches!(f.asc, 0x2C | 0x72))) => {
             Ok(())
         }
         Err(f) => Err(DaoBurnError::Failed(f.text(cdb[0]))),
+    }
+}
+
+/// Whether a failed `WRITE(10)` may be re-issued at the same LBA after waiting.
+/// Never retries on Win32 transport timeouts (`ERROR_SEM_TIMEOUT = 121`),
+/// `UNIT ATTENTION` (`SK = 0x06`), short transfers, or unparsed sense, because the
+/// drive may already have committed or aborted the track (risking `05/21/02`).
+fn should_retry_write(f: &Failure) -> bool {
+    f.write_busy()
+}
+
+fn format_write10_trace(
+    lba: u32,
+    blocks: u32,
+    req_bytes: u32,
+    timeout_s: u32,
+    elapsed_ms: u128,
+    res: &Result<u32, Failure>,
+) -> String {
+    match res {
+        Ok(xfer) => format!(
+            "[SLOW/ERR] WRITE(10) LBA={lba}(0x{lba:x}) blocks={blocks} xfer={xfer}/{req_bytes} timeout={timeout_s}s elapsed={elapsed_ms}ms scsi=0x00 sense=00/00/00 win32=0"
+        ),
+        Err(f) => {
+            if let Some(w) = f.win32 {
+                format!(
+                    "[SLOW/ERR] WRITE(10) LBA={lba}(0x{lba:x}) blocks={blocks} xfer=NA/{req_bytes} timeout={timeout_s}s elapsed={elapsed_ms}ms scsi=NA sense=NA win32={w}"
+                )
+            } else {
+                let xfer = f
+                    .short_transfer
+                    .map(|(got, _)| got)
+                    .or(f.transferred_bytes)
+                    .map_or_else(|| "NA".to_string(), |v| v.to_string());
+                let sense = if f.unparsed_sense || f.short_transfer.is_some() || f.scsi_status == SCSI_STATUS_BUSY {
+                    "NA".to_string()
+                } else {
+                    format!("{:02X}/{:02X}/{:02X}", f.sense_key, f.asc, f.ascq)
+                };
+                format!(
+                    "[SLOW/ERR] WRITE(10) LBA={lba}(0x{lba:x}) blocks={blocks} xfer={xfer}/{req_bytes} timeout={timeout_s}s elapsed={elapsed_ms}ms scsi=0x{:02x} sense={sense} win32=0",
+                    f.scsi_status
+                )
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_chunk_with_busy_retry<D: ScsiTransport>(
+    d: &mut D,
+    lba: u32,
+    blocks: u32,
+    reserve_sectors: u32,
+    chunk_slice: &mut [u8],
+    write_mode: DvdrWriteMode,
+    opc_outcome: &OpcOutcome,
+    pause_stats: &mut WritePauseStats,
+    smoothed_mb_s: f64,
+    cap_buf: &mut AlignedBuffer,
+    buf_cap_supported: &mut bool,
+    buf_cap_seen_nonzero_free: &mut bool,
+    cancel: &AtomicBool,
+    trace: &mut BurnTrace,
+    on_progress: &(dyn Fn(f64, &str) + Send + Sync),
+) -> Result<(), DaoBurnError> {
+    let bytes = chunk_slice.len();
+    let req_bytes = bytes as u32;
+    let cdb = mmc::write10(lba, blocks as u16);
+    let retry_deadline = Instant::now() + Duration::from_secs(WRITE_TIMEOUT_S as u64);
+    let mut last_busy_ui = Instant::now();
+    let mut pause_started: Option<Instant> = None;
+    let mut pause_retries = 0u32;
+    let mut pause_sense = (0u8, 0u8, 0u8);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            d.sync_cache_immed();
+            return Err(DaoBurnError::Cancelled);
+        }
+        // Sent once, never repeated on UNIT ATTENTION, Win32 transport timeout, short write,
+        // or unparsed sense: after a bus reset or timeout the drive's track state is unknown.
+        let write_started = Instant::now();
+        let write_res = d.exec_write_once(&cdb, chunk_slice, WRITE_TIMEOUT_S);
+        let write_elapsed_ms = write_started.elapsed().as_millis();
+        if write_elapsed_ms >= SLOW_WRITE_LOG_MS || write_res.is_err() {
+            trace.log(&format_write10_trace(
+                lba,
+                blocks,
+                req_bytes,
+                WRITE_TIMEOUT_S,
+                write_elapsed_ms,
+                &write_res,
+            ));
+        }
+        match write_res {
+            Ok(_) => {
+                if let Some(t0) = pause_started {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    pause_stats.record(lba, ms, pause_retries, pause_sense);
+                    if ms >= 250 {
+                        trace.log(&format!(
+                            "write_busy pause cleared at LBA {lba}: {ms}ms retries={pause_retries} sense={:02X}/{:02X}/{:02X}",
+                            pause_sense.0, pause_sense.1, pause_sense.2
+                        ));
+                    }
+                }
+                return Ok(());
+            }
+            Err(f) if should_retry_write(&f) => {
+                pause_started.get_or_insert_with(Instant::now);
+                pause_retries += 1;
+                pause_sense = (f.sense_key, f.asc, f.ascq);
+                match wait_after_write_busy(
+                    d,
+                    bytes,
+                    lba,
+                    reserve_sectors,
+                    smoothed_mb_s,
+                    pause_retries,
+                    retry_deadline,
+                    &mut last_busy_ui,
+                    cap_buf,
+                    buf_cap_supported,
+                    buf_cap_seen_nonzero_free,
+                    cancel,
+                    on_progress,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if let Some(t0) = pause_started {
+                            pause_stats.record(lba, t0.elapsed().as_millis() as u64, pause_retries, pause_sense);
+                        }
+                        let diag = build_burn_diag_for_failure(write_mode, opc_outcome, pause_stats, lba, &f);
+                        trace.log(&format!("WRITE(10) timeout at LBA {lba}: {} [{diag}]", f.text(0x2A)));
+                        return Err(DaoBurnError::Failed(format_write_failure_with_diag(&f, lba, Some(&diag))));
+                    }
+                    Err(e) => {
+                        if should_sync_cache_on_write_err(&e) {
+                            d.sync_cache_immed();
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            Err(f) => {
+                if let Some(t0) = pause_started {
+                    pause_stats.record(lba, t0.elapsed().as_millis() as u64, pause_retries, pause_sense);
+                }
+                let diag = build_burn_diag_for_failure(write_mode, opc_outcome, pause_stats, lba, &f);
+                trace.log(&format!("WRITE(10) Err at LBA {lba}: {} [{diag}]", f.text(0x2A)));
+                let msg = format_write_failure_with_diag(&f, lba, Some(&diag));
+                if is_write_transport_or_ua_abort(&f) {
+                    return Err(DaoBurnError::TransportAbort(msg));
+                }
+                return Err(DaoBurnError::Failed(msg));
+            }
+        }
+    }
+}
+
+/// Waits for `TEST UNIT READY` after `RESERVE TRACK` without swallowing `UNIT ATTENTION`
+/// (`SK=06`), `Win32` transport errors (`121`), or unparsed sense: a reset after track
+/// reservation wipes mode page `0x05` / track state and must abort before `WRITE(10)`.
+fn wait_ready_after_reserve<D: ScsiTransport>(
+    d: &mut D,
+    cancel: &AtomicBool,
+    max_wait: Duration,
+) -> Result<(), DaoBurnError> {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DaoBurnError::Cancelled);
+        }
+        match d.exec_once(&TEST_UNIT_READY, None, 15) {
+            Ok(()) => return Ok(()),
+            Err(f) if is_write_transport_or_ua_abort(&f) => {
+                return Err(DaoBurnError::TransportAbort(f.text(0x00)));
+            }
+            Err(f) if f.write_busy() => {
+                if Instant::now() >= deadline {
+                    return Err(DaoBurnError::Failed(f.text(0x00)));
+                }
+                sleep_cancellable(cancel, Duration::from_millis(250))?;
+            }
+            Err(f) => return Err(DaoBurnError::Failed(f.text(0x00))),
+        }
     }
 }
 
@@ -1583,7 +2155,6 @@ fn burn_dvdr_direct(
     cancel: &AtomicBool,
     on_progress: &(dyn Fn(f64, &str) + Send + Sync),
 ) -> Result<(), DaoBurnError> {
-    const WRITE_TIMEOUT_S: u32 = 180;
     const BUFFER_POOL_COUNT: usize = 512;
 
     let _prio = BurnThreadPriority::enter();
@@ -1609,7 +2180,14 @@ fn burn_dvdr_direct(
         }
     }
     let mut d = open_locked_for_burn(drive_id).map_err(DaoBurnError::Failed)?;
-    trace.log(&format!("LOCKED lock_mode={} exclusive={}", d.lock_mode, d.exclusive_locked));
+    trace.log(&format!(
+        "LOCKED lock_mode={} vol_lock={} dismount={} mcn_off={} exclusive={}",
+        d.lock_mode,
+        d.vol_locked,
+        d.dismount_state.label(),
+        d.mcn_disabled,
+        d.exclusive_locked
+    ));
 
     let file = File::open(iso).map_err(|e| DaoBurnError::Failed(format!("无法打开镜像：{e}")))?;
     let file_len = file.metadata().map_err(|e| DaoBurnError::Failed(format!("读取镜像信息失败：{e}")))?.len();
@@ -1631,7 +2209,7 @@ fn burn_dvdr_direct(
         }
     }
 
-    let lock = DaoTrayLock(&mut *d);
+    let mut lock = DaoTrayLock(&mut *d, false);
     let _ = lock.0.exec(&mmc::prevent_medium_removal(true), None);
     let _ = lock.0.exec(&mmc::sync_cache(false), None);
 
@@ -1766,11 +2344,15 @@ fn burn_dvdr_direct(
     };
 
     if write_mode == DvdrWriteMode::Dao {
-        match lock.0.exec_with_timeout(&mmc::reserve_track(reserve_sectors), None, 30) {
+        match lock.0.exec_once(&mmc::reserve_track(reserve_sectors), None, 30) {
             Ok(()) => trace.log(&format!("RESERVE TRACK({reserve_sectors}) Ok")),
             Err(f) if f.is_invalid_command() => return Err(DaoBurnError::Unsupported),
             Err(f) => {
                 trace.log(&format!("RESERVE TRACK({reserve_sectors}) Err {}", f.text(0x53)));
+                if is_write_transport_or_ua_abort(&f) {
+                    lock.1 = true;
+                    return Err(DaoBurnError::TransportAbort(f.text(0x53)));
+                }
                 return Err(DaoBurnError::Failed(f.text(0x53)));
             }
         }
@@ -1784,11 +2366,16 @@ fn burn_dvdr_direct(
             };
         }
     }
-    lock.0.wait_ready(cancel, true, Duration::from_secs(30)).map_err(DaoBurnError::Failed)?;
+    if let Err(e) = wait_ready_after_reserve(lock.0, cancel, Duration::from_secs(30)) {
+        if matches!(e, DaoBurnError::TransportAbort(_)) {
+            lock.1 = true;
+        }
+        return Err(e);
+    }
 
     let mut init_cap = AlignedBuffer::new_zeroed(12);
     let mut buf_cap_seen_nonzero_free = false;
-    match lock.0.exec_with_timeout(&mmc::read_buffer_capacity(), Some(init_cap.as_mut_slice()), 5) {
+    match lock.0.exec_once(&mmc::read_buffer_capacity(), Some(init_cap.as_mut_slice()), 5) {
         Ok(()) => {
             let parsed = mmc::parse_buffer_capacity(init_cap.as_slice());
             if let Some((total, free)) = parsed {
@@ -1798,12 +2385,20 @@ fn burn_dvdr_direct(
             }
             trace.log(&format!("INIT 0x5C: parsed={parsed:?} raw={}", hex_preview(init_cap.as_slice())));
         }
-        Err(f) => trace.log(&format!("INIT 0x5C failed: {}", f.text(0x5C))),
+        Err(f) if is_write_transport_or_ua_abort(&f) => {
+            let msg = format!("写入前缓存探测异常中止：{}", f.text(0x5C));
+            trace.log(&format!("INIT 0x5C transport/UA abort: {}", f.text(0x5C)));
+            lock.1 = true;
+            return Err(DaoBurnError::TransportAbort(msg));
+        }
+        Err(f) => trace.log(&format!("INIT 0x5C failed (non-fatal): {}", f.text(0x5C))),
     }
 
-    let chunk_sectors = query_max_transfer_sectors(lock.0).min(16);
+    let chunk_sectors = query_max_transfer_sectors(lock.0);
     let chunk_capacity = chunk_sectors as usize * 2048;
-    trace.log(&format!("TRANSFER chunk_sectors={chunk_sectors} chunk_bytes={chunk_capacity} pool={BUFFER_POOL_COUNT}"));
+    trace.log(&format!(
+        "TRANSFER chunk_sectors={chunk_sectors} chunk_bytes={chunk_capacity} pool={BUFFER_POOL_COUNT} write_timeout_s={WRITE_TIMEOUT_S}"
+    ));
 
     on_progress(0.0, &format!("写入数据 ({})", write_mode.label()));
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, usize, AlignedBuffer), String>>(BUFFER_POOL_COUNT);
@@ -1893,8 +2488,8 @@ fn burn_dvdr_direct(
 
         while lba < reserve_sectors {
             if cancel.load(Ordering::Relaxed) {
-                let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
-                return Err(DaoBurnError::Failed("已取消".into()));
+                lock.0.sync_cache_immed();
+                return Err(DaoBurnError::Cancelled);
             }
             let (blocks, bytes, mut chunk) = match rx.recv() {
                 Ok(Ok(triple)) => triple,
@@ -1902,79 +2497,23 @@ fn burn_dvdr_direct(
                 Err(_) => return Err(DaoBurnError::Failed("镜像读取线程意外结束".into())),
             };
 
-            let cdb = mmc::write10(lba, blocks as u16);
-            let retry_deadline = Instant::now() + Duration::from_secs(WRITE_TIMEOUT_S as u64);
-            let mut last_busy_ui = Instant::now();
-            let mut pause_started: Option<Instant> = None;
-            let mut pause_retries = 0u32;
-            let mut pause_sense = (0u8, 0u8, 0u8);
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
-                    return Err(DaoBurnError::Failed("已取消".into()));
-                }
-                // Sent once, never repeated on UNIT ATTENTION: after a bus reset or a disc
-                // change the drive may have dropped the track it was writing.
-                match lock.0.exec_dir_once(&cdb, SCSI_IOCTL_DATA_OUT, Some(&mut chunk.as_mut_slice()[..bytes]), WRITE_TIMEOUT_S) {
-                    Ok(()) => {
-                        if let Some(t0) = pause_started {
-                            let ms = t0.elapsed().as_millis() as u64;
-                            pause_stats.record(lba, ms, pause_retries, pause_sense);
-                            if ms >= 250 {
-                                trace.log(&format!(
-                                    "write_busy pause cleared at LBA {lba}: {ms}ms retries={pause_retries} sense={:02X}/{:02X}/{:02X}",
-                                    pause_sense.0, pause_sense.1, pause_sense.2
-                                ));
-                            }
-                        }
-                        break;
-                    }
-                    Err(f) if f.write_busy() => {
-                        pause_started.get_or_insert_with(Instant::now);
-                        pause_retries += 1;
-                        pause_sense = (f.sense_key, f.asc, f.ascq);
-                        match wait_after_write_busy(
-                            lock.0,
-                            bytes,
-                            lba,
-                            reserve_sectors,
-                            smoothed_mb_s,
-                            pause_retries,
-                            retry_deadline,
-                            &mut last_busy_ui,
-                            &mut cap_buf,
-                            &mut buf_cap_supported,
-                            &mut buf_cap_seen_nonzero_free,
-                            cancel,
-                            on_progress,
-                        ) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                if let Some(t0) = pause_started {
-                                    pause_stats.record(lba, t0.elapsed().as_millis() as u64, pause_retries, pause_sense);
-                                }
-                                let diag = build_burn_diag_for_failure(write_mode, &opc_outcome, &pause_stats, lba, &f);
-                                trace.log(&format!("WRITE(10) timeout at LBA {lba}: {} [{diag}]", f.text(0x2A)));
-                                return Err(DaoBurnError::Failed(format_write_failure_with_diag(&f, lba, Some(&diag))));
-                            }
-                            Err(e) => {
-                                if cancel.load(Ordering::Relaxed) {
-                                    let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
-                                }
-                                return Err(e);
-                            }
-                        }
-                    }
-                    Err(f) => {
-                        if let Some(t0) = pause_started {
-                            pause_stats.record(lba, t0.elapsed().as_millis() as u64, pause_retries, pause_sense);
-                        }
-                        let diag = build_burn_diag_for_failure(write_mode, &opc_outcome, &pause_stats, lba, &f);
-                        trace.log(&format!("WRITE(10) Err at LBA {lba}: {} [{diag}]", f.text(0x2A)));
-                        return Err(DaoBurnError::Failed(format_write_failure_with_diag(&f, lba, Some(&diag))));
-                    }
-                }
-            }
+            write_chunk_with_busy_retry(
+                &mut *lock.0,
+                lba,
+                blocks,
+                reserve_sectors,
+                &mut chunk.as_mut_slice()[..bytes],
+                write_mode,
+                &opc_outcome,
+                &mut pause_stats,
+                smoothed_mb_s,
+                &mut cap_buf,
+                &mut buf_cap_supported,
+                &mut buf_cap_seen_nonzero_free,
+                cancel,
+                &mut trace,
+                on_progress,
+            )?;
             let _ = recycle_tx.send(chunk);
             lba += blocks;
             let dt = last_report.elapsed().as_secs_f64();
@@ -2005,6 +2544,9 @@ fn burn_dvdr_direct(
     drop(rx);
     drop(recycle_tx);
     let _ = reader_thread.join();
+    if matches!(write_res, Err(DaoBurnError::TransportAbort(_))) {
+        lock.1 = true;
+    }
     write_res?;
 
     let finalize_started = Instant::now();
@@ -2018,12 +2560,12 @@ fn burn_dvdr_direct(
     };
     on_progress(99.0, "封盘");
     match lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 60) {
-        Ok(()) => lock.0.wait_ready_progress(cancel, true, Duration::from_secs(300), report_finalize).map_err(DaoBurnError::Failed)?,
+        Ok(()) => lock.0.wait_ready_progress(cancel, true, Duration::from_secs(300), report_finalize).map_err(map_wait_err)?,
         Err(f) if f.is_invalid_command() => {
             lock.0.exec_with_timeout(&mmc::sync_cache(false), None, 300)
                 .map_err(|e| DaoBurnError::Failed(e.text(0x35)))?;
         }
-        Err(f) if f.in_progress() => lock.0.wait_ready_progress(cancel, true, Duration::from_secs(300), report_finalize).map_err(DaoBurnError::Failed)?,
+        Err(f) if f.in_progress() => lock.0.wait_ready_progress(cancel, true, Duration::from_secs(300), report_finalize).map_err(map_wait_err)?,
         Err(f) => return Err(DaoBurnError::Failed(f.text(0x35))),
     }
 
@@ -2041,7 +2583,7 @@ fn burn_dvdr_direct(
 
     if verify {
         on_progress(99.5, "校验刻录结果");
-        verify_written_spots(lock.0, iso, file_len, file_sectors, cancel).map_err(DaoBurnError::Failed)?;
+        verify_written_spots(lock.0, iso, file_len, file_sectors, cancel).map_err(map_wait_err)?;
     }
 
     on_progress(100.0, "刻录完成");
@@ -2256,7 +2798,7 @@ fn burn_with_growisofs(
     write_log(&format!("EXIT code={:?}", status.code()));
 
     if stopped_at.is_some() {
-        return Err(DaoBurnError::Failed("已取消".into()));
+        return Err(DaoBurnError::Cancelled);
     }
 
     if !status.success() {
@@ -2269,7 +2811,7 @@ fn burn_with_growisofs(
         on_progress(99.5, "校验刻录结果");
         let mut vd = open_rw(drive_id).map_err(DaoBurnError::Failed)?;
         let _ = vd.wait_ready(cancel, true, Duration::from_secs(15));
-        verify_written_spots(&mut vd, iso, file_len, file_sectors, cancel).map_err(DaoBurnError::Failed)?;
+        verify_written_spots(&mut vd, iso, file_len, file_sectors, cancel).map_err(map_wait_err)?;
     }
 
     on_progress(100.0, "刻录完成");
@@ -2295,7 +2837,8 @@ pub fn burn(
             if let Some(exe) = find_growisofs_exe() {
                 match burn_with_growisofs(&exe, drive_id, iso, speed, verify, perform_opc, write_mode, &cancel, &on_progress) {
                     Ok(()) => return Ok(()),
-                    Err(DaoBurnError::Failed(e)) => {
+                    Err(DaoBurnError::Cancelled) => return Err("已取消".into()),
+                    Err(DaoBurnError::TransportAbort(e) | DaoBurnError::Failed(e)) => {
                         return Err(if e == "已取消" { e } else { format!("刻录失败：{e}") });
                     }
                     Err(DaoBurnError::Unsupported) => {}
@@ -2306,7 +2849,8 @@ pub fn burn(
                 }
                 match burn_dvdr_direct(drive_id, iso, speed, verify, perform_opc, write_mode, &cancel, &on_progress) {
                     Ok(()) => return Ok(()),
-                    Err(DaoBurnError::Failed(e)) => {
+                    Err(DaoBurnError::Cancelled) => return Err("已取消".into()),
+                    Err(DaoBurnError::TransportAbort(e) | DaoBurnError::Failed(e)) => {
                         return Err(if e == "已取消" { e } else { format!("刻录失败：{e}") });
                     }
                     Err(DaoBurnError::Unsupported) => {}
@@ -2316,7 +2860,8 @@ pub fn burn(
         WindowsBurnEngine::NativeScsi => {
             match burn_dvdr_direct(drive_id, iso, speed, verify, perform_opc, write_mode, &cancel, &on_progress) {
                 Ok(()) => return Ok(()),
-                Err(DaoBurnError::Failed(e)) => {
+                Err(DaoBurnError::Cancelled) => return Err("已取消".into()),
+                Err(DaoBurnError::TransportAbort(e) | DaoBurnError::Failed(e)) => {
                     return Err(if e == "已取消" { e } else { format!("刻录失败：{e}") });
                 }
                 Err(DaoBurnError::Unsupported) => {}
@@ -2584,5 +3129,466 @@ mod tests {
         assert!(!should_retry_opc_after_reserve(&OpcOutcome::Done { elapsed_ms: 13_000 }));
         assert!(!should_retry_opc_after_reserve(&OpcOutcome::Unsupported));
         assert!(!should_retry_opc_after_reserve(&OpcOutcome::Disabled));
+    }
+
+    #[test]
+    fn write_timeout_and_safety_invariants_forbid_resend_on_121_or_unit_attention() {
+        assert!(WRITE_TIMEOUT_S >= 600, "WRITE_TIMEOUT_S={WRITE_TIMEOUT_S}");
+
+        let sem_timeout = Failure { win32: Some(ERROR_SEM_TIMEOUT), ..Default::default() };
+        assert!(!sem_timeout.write_busy());
+        assert!(!sem_timeout.in_progress());
+        assert!(!sem_timeout.retryable());
+        assert!(!should_retry_write(&sem_timeout));
+        assert!(is_write_transport_or_ua_abort(&sem_timeout));
+
+        let sem_with_ua = Failure {
+            win32: Some(ERROR_SEM_TIMEOUT),
+            scsi_status: 0x02,
+            sense_key: UNIT_ATTENTION,
+            asc: 0x29,
+            ascq: 0x00,
+            ..Default::default()
+        };
+        assert!(!sem_with_ua.write_busy());
+        assert!(!sem_with_ua.retryable());
+        assert!(!should_retry_write(&sem_with_ua));
+
+        let bus_reset_ua = Failure {
+            scsi_status: 0x02,
+            sense_key: UNIT_ATTENTION,
+            asc: 0x29,
+            ascq: 0x00,
+            ..Default::default()
+        };
+        assert!(!bus_reset_ua.write_busy());
+        assert!(!bus_reset_ua.in_progress());
+        assert!(!should_retry_write(&bus_reset_ua));
+        assert!(is_write_transport_or_ua_abort(&bus_reset_ua));
+
+        let media_changed_ua = Failure {
+            scsi_status: 0x02,
+            sense_key: UNIT_ATTENTION,
+            asc: 0x28,
+            ascq: 0x00,
+            ..Default::default()
+        };
+        assert!(!media_changed_ua.write_busy());
+        assert!(!should_retry_write(&media_changed_ua));
+
+        let long_write = Failure {
+            scsi_status: 0x02,
+            sense_key: 0x02,
+            asc: 0x04,
+            ascq: 0x08,
+            ..Default::default()
+        };
+        assert!(should_retry_write(&long_write));
+        assert!(!is_write_transport_or_ua_abort(&long_write));
+    }
+
+    #[test]
+    fn format_write10_trace_records_lba_hex_xfer_residue_na_on_win32_and_sense() {
+        let slow_ok = format_write10_trace(66_784, 32, 65_536, 600, 812, &Ok(65_536));
+        assert_eq!(
+            slow_ok,
+            "[SLOW/ERR] WRITE(10) LBA=66784(0x104e0) blocks=32 xfer=65536/65536 timeout=600s elapsed=812ms scsi=0x00 sense=00/00/00 win32=0"
+        );
+
+        let err_121 = format_write10_trace(
+            66_784,
+            32,
+            65_536,
+            600,
+            600_001,
+            &Err(Failure { win32: Some(ERROR_SEM_TIMEOUT), ..Default::default() }),
+        );
+        assert_eq!(
+            err_121,
+            "[SLOW/ERR] WRITE(10) LBA=66784(0x104e0) blocks=32 xfer=NA/65536 timeout=600s elapsed=600001ms scsi=NA sense=NA win32=121"
+        );
+        assert!(!err_121.contains("scsi=0x00"));
+        assert!(!err_121.contains("sense=00/00/00"));
+
+        let err_short = format_write10_trace(
+            66_784,
+            32,
+            65_536,
+            600,
+            45,
+            &Err(Failure {
+                scsi_status: 0x00,
+                transferred_bytes: Some(32_768),
+                short_transfer: Some((32_768, 65_536)),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            err_short,
+            "[SLOW/ERR] WRITE(10) LBA=66784(0x104e0) blocks=32 xfer=32768/65536 timeout=600s elapsed=45ms scsi=0x00 sense=NA win32=0"
+        );
+
+        let err_unparsed = format_write10_trace(
+            66_784,
+            32,
+            65_536,
+            600,
+            15,
+            &Err(Failure {
+                scsi_status: 0x02,
+                unparsed_sense: true,
+                transferred_bytes: Some(0),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            err_unparsed,
+            "[SLOW/ERR] WRITE(10) LBA=66784(0x104e0) blocks=32 xfer=0/65536 timeout=600s elapsed=15ms scsi=0x02 sense=NA win32=0"
+        );
+
+        let err_wopc = format_write10_trace(
+            66_784,
+            32,
+            65_536,
+            600,
+            95_600,
+            &Err(Failure {
+                scsi_status: 0x02,
+                sense_key: 0x03,
+                asc: 0x0C,
+                ascq: 0x00,
+                transferred_bytes: Some(0),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            err_wopc,
+            "[SLOW/ERR] WRITE(10) LBA=66784(0x104e0) blocks=32 xfer=0/65536 timeout=600s elapsed=95600ms scsi=0x02 sense=03/0C/00 win32=0"
+        );
+    }
+
+    #[test]
+    fn parse_scsi_sense_and_sptd_outcome_handle_fixed_descriptor_and_unparsed_formats() {
+        let mut fixed_sksv = [0u8; 18];
+        fixed_sksv[0] = 0x70;
+        fixed_sksv[2] = 0x02;
+        fixed_sksv[7] = 0x0A;
+        fixed_sksv[12] = 0x04;
+        fixed_sksv[13] = 0x08;
+        fixed_sksv[15] = 0x80;
+        fixed_sksv[16] = 0x40;
+        fixed_sksv[17] = 0x00;
+        assert_eq!(parse_scsi_sense(&fixed_sksv), Some((0x02, 0x04, 0x08, Some(0x4000))));
+
+        let mut fixed_valid_bit = [0u8; 18];
+        fixed_valid_bit[0] = 0xF0;
+        fixed_valid_bit[2] = 0x06;
+        fixed_valid_bit[12] = 0x29;
+        fixed_valid_bit[13] = 0x00;
+        assert_eq!(parse_scsi_sense(&fixed_valid_bit), Some((0x06, 0x29, 0x00, None)));
+
+        let mut fixed_deferred = [0u8; 14];
+        fixed_deferred[0] = 0x71;
+        fixed_deferred[2] = 0x03;
+        fixed_deferred[12] = 0x0C;
+        fixed_deferred[13] = 0x00;
+        assert_eq!(parse_scsi_sense(&fixed_deferred), Some((0x03, 0x0C, 0x00, None)));
+
+        let full_ret = std::mem::size_of::<SptdSense>() as u32;
+        let hdr_only = std::mem::size_of::<Sptd>() as u32;
+
+        let desc_ua = [0x72u8, 0x06, 0x29, 0x00, 0, 0, 0, 0];
+        let desc_err = evaluate_sptd_outcome(&mmc::write10(66_784, 32), SCSI_IOCTL_DATA_OUT, 65_536, hdr_only + 8, 0x02, 0, 8, &desc_ua)
+            .expect_err("descriptor CHECK CONDITION must fail");
+        assert_eq!((desc_err.sense_key, desc_err.asc, desc_err.ascq), (UNIT_ATTENTION, 0x29, 0x00));
+        assert!(!desc_err.unparsed_sense);
+        assert!(is_write_transport_or_ua_abort(&desc_err));
+        assert!(!should_retry_write(&desc_err));
+        assert!(!desc_err.write_busy());
+
+        let desc_sksv = [
+            0x73u8, 0x02, 0x04, 0x08, 0, 0, 0, 0x08,
+            0x02, 0x06, 0, 0, 0x80, 0x20, 0x00, 0,
+        ];
+        assert_eq!(parse_scsi_sense(&desc_sksv), Some((0x02, 0x04, 0x08, Some(0x2000))));
+
+        assert_eq!(parse_scsi_sense(&[]), None);
+        assert_eq!(parse_scsi_sense(&[0x70, 0x00, 0x02]), None);
+        assert_eq!(parse_scsi_sense(&[0x72, 0x06, 0x29]), None);
+        assert_eq!(parse_scsi_sense(&[0x00; 18]), None);
+
+        let truncated_hdr = evaluate_sptd_outcome(&mmc::write10(66_784, 32), SCSI_IOCTL_DATA_OUT, 65_536, hdr_only - 1, 0x00, 65_536, 32, &[0u8; 32])
+            .expect_err("truncated SPTD header must never be treated as GOOD");
+        assert!(truncated_hdr.unparsed_sense);
+        assert!(is_write_transport_or_ua_abort(&truncated_hdr));
+
+        let no_returned_sense = evaluate_sptd_outcome(&mmc::write10(66_784, 32), SCSI_IOCTL_DATA_OUT, 65_536, hdr_only, 0x02, 0, 32, &fixed_sksv)
+            .expect_err("CHECK CONDITION with zero returned sense bytes beyond header must fail closed");
+        assert!(no_returned_sense.unparsed_sense);
+        assert!(is_write_transport_or_ua_abort(&no_returned_sense));
+
+        let unparsed = evaluate_sptd_outcome(&mmc::write10(66_784, 32), SCSI_IOCTL_DATA_OUT, 65_536, full_ret, 0x02, 0, 0, &[0u8; 32])
+            .expect_err("zero-sense CHECK CONDITION must fail closed");
+        assert!(unparsed.unparsed_sense);
+        assert!(!unparsed.write_busy());
+        assert!(!unparsed.in_progress());
+        assert!(!unparsed.retryable());
+        assert!(!should_retry_write(&unparsed));
+        assert!(is_write_transport_or_ua_abort(&unparsed));
+
+        let busy = evaluate_sptd_outcome(&mmc::write10(66_784, 32), SCSI_IOCTL_DATA_OUT, 65_536, hdr_only, SCSI_STATUS_BUSY, 0, 0, &[0u8; 32])
+            .expect_err("SCSI BUSY must remain retryable");
+        assert!(!busy.unparsed_sense);
+        assert!(busy.write_busy());
+        assert!(should_retry_write(&busy));
+        assert!(!is_write_transport_or_ua_abort(&busy));
+    }
+
+    #[test]
+    fn short_data_out_is_enforced_for_write_cdbs_only() {
+        assert!(is_write_cdb(&mmc::write10(0, 32)));
+        assert!(is_write_cdb(&[0xAA, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0]));
+        assert!(is_write_cdb(&[0x2E, 0, 0, 0, 0, 0, 0, 0, 32, 0]));
+        assert!(!is_write_cdb(&mmc::mode_select_10(60)));
+        assert!(!is_write_cdb(&mmc::set_streaming_cdb(28)));
+        assert!(!is_write_cdb(&mmc::send_opc(true)));
+        assert!(!is_write_cdb(&TEST_UNIT_READY));
+
+        let hdr_only = std::mem::size_of::<Sptd>() as u32;
+        let short_w = evaluate_sptd_outcome(&mmc::write10(66_784, 32), SCSI_IOCTL_DATA_OUT, 65_536, hdr_only, 0x00, 32_768, 32, &[0u8; 32])
+            .expect_err("short WRITE(10) DATA_OUT must fail");
+        assert_eq!(short_w.short_transfer, Some((32_768, 65_536)));
+        assert!(!short_w.write_busy());
+        assert!(!should_retry_write(&short_w));
+        assert!(is_write_transport_or_ua_abort(&short_w));
+        assert!(short_w.text(0x2A).contains("32768/65536"));
+
+        assert_eq!(
+            evaluate_sptd_outcome(&mmc::mode_select_10(60), SCSI_IOCTL_DATA_OUT, 60, hdr_only, 0x00, 0, 32, &[0u8; 32])
+                .expect("MODE SELECT with residual transfer length must not false-abort"),
+            0
+        );
+        assert_eq!(
+            evaluate_sptd_outcome(&mmc::set_streaming_cdb(28), SCSI_IOCTL_DATA_OUT, 28, hdr_only, 0x00, 0, 32, &[0u8; 32])
+                .expect("SET STREAMING with residual transfer length must not false-abort"),
+            0
+        );
+    }
+
+    #[test]
+    fn transport_abort_during_busy_wait_never_sends_sync_cache_even_when_cancelled() {
+        use std::collections::VecDeque;
+
+        enum Step {
+            WriteErr { cancel_too: bool, err: Failure },
+            ExecOk,
+            ExecErr { cancel_too: bool, err: Failure },
+        }
+
+        struct FakeScsi<'a> {
+            steps: VecDeque<Step>,
+            ops: Vec<u8>,
+            cancel: &'a AtomicBool,
+        }
+
+        impl ScsiTransport for FakeScsi<'_> {
+            fn exec_once(&mut self, cdb: &[u8], _data: Option<&mut [u8]>, _timeout_s: u32) -> Result<(), Failure> {
+                self.ops.push(cdb[0]);
+                match self.steps.pop_front().expect("unexpected exec_once call") {
+                    Step::ExecOk => Ok(()),
+                    Step::ExecErr { cancel_too, err } => {
+                        if cancel_too {
+                            self.cancel.store(true, Ordering::Relaxed);
+                        }
+                        Err(err)
+                    }
+                    Step::WriteErr { .. } => panic!("expected exec_once step, got WriteErr"),
+                }
+            }
+
+            fn exec_write_once(&mut self, cdb: &[u8], _data: &mut [u8], _timeout_s: u32) -> Result<u32, Failure> {
+                self.ops.push(cdb[0]);
+                match self.steps.pop_front().expect("unexpected exec_write_once call") {
+                    Step::WriteErr { cancel_too, err } => {
+                        if cancel_too {
+                            self.cancel.store(true, Ordering::Relaxed);
+                        }
+                        Err(err)
+                    }
+                    _ => panic!("expected WriteErr step"),
+                }
+            }
+
+            fn sync_cache_immed(&mut self) {
+                self.ops.push(0x35);
+            }
+        }
+
+        let long_write = Failure { scsi_status: 0x02, sense_key: 0x02, asc: 0x04, ascq: 0x08, ..Default::default() };
+        let mut chunk = AlignedBuffer::new_zeroed(65_536);
+        let mut cap_buf = AlignedBuffer::new_zeroed(12);
+        let mut trace = BurnTrace { file: None, started: Instant::now() };
+        let opc = OpcOutcome::Done { elapsed_ms: 13_000 };
+
+        // Scenario A: 4x 02/04/08 -> TUR Ok -> 0x5C sets cancel=true and fails with Win32 121.
+        let cancel_a = AtomicBool::new(false);
+        let mut stats_a = WritePauseStats::default();
+        let mut buf_sup_a = true;
+        let mut seen_free_a = false;
+        let mut fake_a = FakeScsi {
+            steps: VecDeque::from(vec![
+                Step::WriteErr { cancel_too: false, err: long_write },
+                Step::WriteErr { cancel_too: false, err: long_write },
+                Step::WriteErr { cancel_too: false, err: long_write },
+                Step::WriteErr { cancel_too: false, err: long_write },
+                Step::ExecOk,
+                Step::ExecErr {
+                    cancel_too: true,
+                    err: Failure { win32: Some(ERROR_SEM_TIMEOUT), ..Default::default() },
+                },
+            ]),
+            ops: Vec::new(),
+            cancel: &cancel_a,
+        };
+        let res_a = write_chunk_with_busy_retry(
+            &mut fake_a,
+            66_784,
+            32,
+            2_295_104,
+            chunk.as_mut_slice(),
+            DvdrWriteMode::Dao,
+            &opc,
+            &mut stats_a,
+            11.0,
+            &mut cap_buf,
+            &mut buf_sup_a,
+            &mut seen_free_a,
+            &cancel_a,
+            &mut trace,
+            &|_, _| {},
+        );
+        assert!(matches!(res_a, Err(DaoBurnError::TransportAbort(_))), "got: {res_a:?}");
+        assert!(!should_sync_cache_on_write_err(res_a.as_ref().unwrap_err()));
+        assert_eq!(fake_a.ops, vec![0x2A, 0x2A, 0x2A, 0x2A, 0x00, 0x5C]);
+
+        // Scenario B: 4x 02/04/08 -> TUR sets cancel=true and fails with descriptor 72 06 29 00.
+        let hdr_only = std::mem::size_of::<Sptd>() as u32;
+        let desc_ua = evaluate_sptd_outcome(&TEST_UNIT_READY, SCSI_IOCTL_DATA_UNSPECIFIED, 0, hdr_only + 8, 0x02, 0, 8, &[0x72, 0x06, 0x29, 0x00, 0, 0, 0, 0])
+            .unwrap_err();
+        let cancel_b = AtomicBool::new(false);
+        let mut stats_b = WritePauseStats::default();
+        let mut buf_sup_b = true;
+        let mut seen_free_b = false;
+        let mut fake_b = FakeScsi {
+            steps: VecDeque::from(vec![
+                Step::WriteErr { cancel_too: false, err: long_write },
+                Step::WriteErr { cancel_too: false, err: long_write },
+                Step::WriteErr { cancel_too: false, err: long_write },
+                Step::WriteErr { cancel_too: false, err: long_write },
+                Step::ExecErr { cancel_too: true, err: desc_ua },
+            ]),
+            ops: Vec::new(),
+            cancel: &cancel_b,
+        };
+        let res_b = write_chunk_with_busy_retry(
+            &mut fake_b,
+            66_784,
+            32,
+            2_295_104,
+            chunk.as_mut_slice(),
+            DvdrWriteMode::Dao,
+            &opc,
+            &mut stats_b,
+            11.0,
+            &mut cap_buf,
+            &mut buf_sup_b,
+            &mut seen_free_b,
+            &cancel_b,
+            &mut trace,
+            &|_, _| {},
+        );
+        assert!(matches!(res_b, Err(DaoBurnError::TransportAbort(_))), "got: {res_b:?}");
+        assert_eq!(fake_b.ops, vec![0x2A, 0x2A, 0x2A, 0x2A, 0x00]);
+
+        // Scenario C: Short WRITE(10) with cancel=true toggled mid-write -> TransportAbort, zero SYNC CACHE.
+        let short_err = evaluate_sptd_outcome(&mmc::write10(66_784, 32), SCSI_IOCTL_DATA_OUT, 65_536, hdr_only, 0x00, 32_768, 32, &[0u8; 32])
+            .unwrap_err();
+        let cancel_c = AtomicBool::new(false);
+        let mut stats_c = WritePauseStats::default();
+        let mut buf_sup_c = true;
+        let mut seen_free_c = false;
+        let mut fake_c = FakeScsi {
+            steps: VecDeque::from(vec![Step::WriteErr { cancel_too: true, err: short_err }]),
+            ops: Vec::new(),
+            cancel: &cancel_c,
+        };
+        let res_c = write_chunk_with_busy_retry(
+            &mut fake_c,
+            66_784,
+            32,
+            2_295_104,
+            chunk.as_mut_slice(),
+            DvdrWriteMode::Dao,
+            &opc,
+            &mut stats_c,
+            11.0,
+            &mut cap_buf,
+            &mut buf_sup_c,
+            &mut seen_free_c,
+            &cancel_c,
+            &mut trace,
+            &|_, _| {},
+        );
+        assert!(matches!(res_c, Err(DaoBurnError::TransportAbort(_))), "got: {res_c:?}");
+        assert_eq!(fake_c.ops, vec![0x2A]);
+
+        // Scenario D: Clean user cancellation with no transport error -> Cancelled, SYNC CACHE sent once.
+        let cancel_d = AtomicBool::new(false);
+        let mut stats_d = WritePauseStats::default();
+        let mut buf_sup_d = true;
+        let mut seen_free_d = false;
+        let mut fake_d = FakeScsi {
+            steps: VecDeque::from(vec![Step::WriteErr { cancel_too: true, err: long_write }]),
+            ops: Vec::new(),
+            cancel: &cancel_d,
+        };
+        let res_d = write_chunk_with_busy_retry(
+            &mut fake_d,
+            66_784,
+            32,
+            2_295_104,
+            chunk.as_mut_slice(),
+            DvdrWriteMode::Dao,
+            &opc,
+            &mut stats_d,
+            11.0,
+            &mut cap_buf,
+            &mut buf_sup_d,
+            &mut seen_free_d,
+            &cancel_d,
+            &mut trace,
+            &|_, _| {},
+        );
+        assert_eq!(res_d, Err(DaoBurnError::Cancelled));
+        assert_eq!(fake_d.ops, vec![0x2A, 0x35]);
+
+        // Scenario E: Post-RESERVE wait_ready_after_reserve aborts on UA without swallowing it.
+        let cancel_e = AtomicBool::new(false);
+        let mut fake_e = FakeScsi {
+            steps: VecDeque::from(vec![Step::ExecErr { cancel_too: false, err: desc_ua }]),
+            ops: Vec::new(),
+            cancel: &cancel_e,
+        };
+        let res_e = wait_ready_after_reserve(&mut fake_e, &cancel_e, Duration::from_secs(5));
+        assert!(matches!(res_e, Err(DaoBurnError::TransportAbort(_))), "got: {res_e:?}");
+        assert_eq!(fake_e.ops, vec![0x00]);
+    }
+
+    #[test]
+    fn volume_dismount_state_labels_distinguish_skipped_from_failed_and_ok() {
+        assert_eq!(VolumeDismountState::NotOpened.label(), "no_vol");
+        assert_eq!(VolumeDismountState::SkippedLockFailed.label(), "skipped");
+        assert_eq!(VolumeDismountState::Dismounted.label(), "ok");
+        assert_eq!(VolumeDismountState::Failed.label(), "failed");
     }
 }
