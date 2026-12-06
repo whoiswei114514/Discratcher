@@ -50,6 +50,7 @@ pub struct McpBurnStatus {
     pub verify: bool,
     pub perform_opc: bool,
     pub write_mode: String,
+    pub burn_engine: String,
     pub auto_clean_iso: bool,
 }
 
@@ -2722,6 +2723,7 @@ fn mcp_tools_list() -> Vec<Value> {
                     "verify": { "type": "boolean", "description": "Verify written sectors after burning (default false)." },
                     "performOpc": { "type": "boolean", "description": "Run Optimum Power Calibration (OPC) before writing (default true)." },
                     "writeMode": { "type": "string", "enum": ["incremental", "dao"], "description": "DVD-R write mode on Windows: dao (default, Disc-at-Once, recommended) or incremental (experimental, defers Lead-In until finalization; some USB drives stall at 0%)." },
+                    "burnEngine": { "type": "string", "enum": ["growisofs", "native", "imapi"], "description": "Windows burn backend: growisofs (default, dvd+rw-tools), native (built-in SCSI SPTD), or imapi (Windows IMAPI2)." },
                     "autoCleanIso": { "type": "boolean", "description": "Delete temporary ISO file when finished or failed (default true)." },
                     "chromaWeight": { "type": "number" },
                     "exposure": { "type": "number" },
@@ -3434,6 +3436,7 @@ fn execute_burn_design(app: &AppHandle, args: Value) -> Result<Value, String> {
     let verify = args.get("verify").and_then(Value::as_bool).unwrap_or(false);
     let perform_opc = args.get("performOpc").and_then(Value::as_bool).unwrap_or(true);
     let write_mode = drive::DvdrWriteMode::from_str_opt(args.get("writeMode").and_then(Value::as_str));
+    let burn_engine = drive::WindowsBurnEngine::from_str_opt(args.get("burnEngine").and_then(Value::as_str));
     let auto_clean_iso = args.get("autoCleanIso").and_then(Value::as_bool).unwrap_or(true);
 
     let cache_dir = crate::iso_cache_dir(app)?;
@@ -3456,6 +3459,7 @@ fn execute_burn_design(app: &AppHandle, args: Value) -> Result<Value, String> {
         verify,
         perform_opc,
         write_mode: write_mode.as_str().into(),
+        burn_engine: burn_engine.as_str().into(),
         auto_clean_iso,
     });
 
@@ -3525,7 +3529,7 @@ fn execute_burn_design(app: &AppHandle, args: Value) -> Result<Value, String> {
             {
                 let reporter = app_bg.clone();
                 let bridge_cb = bridge_bg.clone();
-                drive::windows::burn(&drive_id, &iso_path, speed, verify, perform_opc, write_mode, cancel.clone(), move |percent, phase_msg| {
+                drive::windows::burn(&drive_id, &iso_path, speed, verify, perform_opc, write_mode, burn_engine, cancel.clone(), move |percent, phase_msg| {
                     let p = drive::burner::BurnProgress {
                         percent: Some(percent),
                         message: phase_msg.to_string(),
@@ -3541,7 +3545,7 @@ fn execute_burn_design(app: &AppHandle, args: Value) -> Result<Value, String> {
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let _ = (perform_opc, write_mode);
+                let _ = (perform_opc, write_mode, burn_engine);
                 let argv = drive::burner::burn_command(&drive_id, &iso_path, speed, verify)?;
                 let mut emit = |p: drive::burner::BurnProgress| {
                     let _ = app_bg.emit("burn://progress", &p);
@@ -3588,6 +3592,7 @@ fn execute_burn_design(app: &AppHandle, args: Value) -> Result<Value, String> {
         "verify": verify,
         "performOpc": perform_opc,
         "writeMode": write_mode.as_str(),
+        "burnEngine": burn_engine.as_str(),
         "autoCleanIso": auto_clean_iso,
         "isoPath": iso_path,
     }))

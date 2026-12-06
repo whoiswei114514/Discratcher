@@ -136,6 +136,21 @@
 
             <div class="setting-row">
               <div class="setting-label">
+                <span>{{ t('settings.burnEngine') }}</span>
+                <span class="small muted">{{ t('settings.burnEngineHint') }}</span>
+              </div>
+              <div class="setting-control">
+                <UiSelect
+                  v-model="c.burnEngine"
+                  class="control-wide"
+                  :label="t('settings.burnEngine')"
+                  :options="burnEngineOptions"
+                />
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-label">
                 <span>{{ t('settings.performOpc') }}</span>
                 <span class="small muted">{{ t('settings.performOpcHint') }}</span>
               </div>
@@ -417,7 +432,7 @@ import { poseTuner } from '../discPose'
 import { locales, missingLocale, preference, setLocale, SYSTEM, t } from '../i18n'
 import { localeDir, reloadUserLocales } from '../userLocales'
 import { useProcess } from '../stores/process'
-import { useStudio } from '../stores/studio'
+import { useStudio, type WindowsBurnEngine } from '../stores/studio'
 import { accent, ACCENTS, themePreference, type ThemePreference } from '../theme'
 import { appVersion, canCheckUpdate, checkForUpdate, checking, notesOpen, update } from '../updater'
 
@@ -438,6 +453,11 @@ const themeOptions = computed<{ value: ThemePreference; label: string }[]>(() =>
   { value: 'system', label: t('settings.themeSystem') },
   { value: 'light', label: t('settings.themeLight') },
   { value: 'dark', label: t('settings.themeDark') },
+])
+const burnEngineOptions = computed<{ value: WindowsBurnEngine; label: string }[]>(() => [
+  { value: 'growisofs', label: t('settings.burnEngineGrowisofs') },
+  { value: 'native', label: t('settings.burnEngineNative') },
+  { value: 'imapi', label: t('settings.burnEngineImapi') },
 ])
 function setTheme(v: string) {
   themePreference.value = v as ThemePreference

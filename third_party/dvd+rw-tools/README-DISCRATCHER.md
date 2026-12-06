@@ -1,0 +1,37 @@
+# dvd+rw-tools 7.1 (growisofs) — Discratcher Vendored Source
+
+- **Upstream Author**: Andy Polyakov `<appro@fy.chalmers.se>`
+- **Upstream Homepage**: http://fy.chalmers.se/~appro/linux/DVD+RW/
+- **Win32/Win64 Port Source**: https://github.com/vt-idiot/dvd-rw-tools-windows (dvd+rw-tools 7.1)
+- **License**: GNU General Public License version 2 (see [`LICENSE`](LICENSE))
+
+## Build Instructions (Windows x64)
+
+Built as a standalone static executable (`growisofs.exe`) with MinGW-w64 (`gcc` / `g++`) via:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-growisofs-win.ps1
+```
+
+`growisofs.exe` is executed by Discratcher solely as an external CLI subprocess over pipes (`-dvd-compat ... -Z <drive>:=<iso>`), keeping it strictly separate from `discratcher.exe` in compliance with GPL-2.0 and GPL-3.0-or-later aggregation terms.
+
+## Discratcher Modifications Changelog (2026-12-06)
+
+Pursuant to GNU GPL v2 Section 2(a), the following minimal Windows x64 compatibility and robustness patches were applied on **2026-12-06**:
+
+1. **`growisofs.c`** (2026-12-06):
+   - Included `<stdint.h>` and updated `ioctl_fd` / `fumount(intptr_t)` from 32-bit `long`/`int` to `intptr_t` for LP64/LLP64 64-bit Windows `HANDLE` safety.
+   - Defaulted `_WIN32_WINNT` to `0x0600` when unset.
+   - Fixed operator precedence bug (`|` vs `?:`) in `open64_zero()`, used `FILE_FLAG_SEQUENTIAL_SCAN` / `FILE_FLAG_WRITE_THROUGH` directly (avoiding `FILE_FLAG_NO_BUFFERING` sector-alignment failures on odd-sector ISOs/`NUL:`), and added UTF-8 -> UTF-16 (`MultiByteToWideChar` with `CP_ACP` fallback) + `CreateFileW` path handling for Unicode ISO paths.
+   - Added `SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)` in `builtin_dd()` on Windows.
+   - Changed `progress_print()` polling interval from `3333 ms` to `1000 ms` for responsive progress output.
+   - Updated `-version` on `_WIN32` to exit `0` gracefully with `(not installed)` when `mkisofs.exe` is absent (standalone ISO mode).
+2. **`growisofs_mmc.cpp`** (2026-12-06):
+   - Included `<stdint.h>` and updated `ioctl_fd` / `fumount(intptr_t)` to `intptr_t`.
+   - Emitted `<device>: performing OPC...` status message before `SEND OPC INFORMATION` (`0x54`) and waited via `wait_for_unit()` if `0x54` returns `0x20407` or `0x20408`.
+3. **`transport.hxx`** (2026-12-06):
+   - Included `<stdint.h>` on `_WIN32`, expanded `SPKG.sense` from 18 to 32 bytes, and passed `sizeof(p)` as both input and output buffer lengths in `IOCTL_SCSI_PASS_THROUGH_DIRECT`.
+   - Mapped raw `ScsiStatus == 0x08` (BUSY) without sense bytes to `0x20408` (`ERROR_NOT_READY`) and other non-zero SCSI statuses without sense bytes to `-1`.
+   - Updated `umount(intptr_t)` to retry `FSCTL_LOCK_VOLUME` (3x) and tolerate `ERROR_INVALID_FUNCTION` / `ERROR_NOT_READY` on `FSCTL_DISMOUNT_VOLUME` for unformatted blank media.
+4. **`growisofs.manifest` & `growisofs.rc`** (2026-12-06):
+   - Added UTF-8 process active code page application manifest for `growisofs.exe` on Windows.

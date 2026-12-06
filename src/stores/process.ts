@@ -269,6 +269,7 @@ export const useProcess = defineStore('process', () => {
           verify: burnSettings.verify,
           performOpc: burnSettings.performOpc,
           writeMode: burnSettings.dvdrIncremental ? 'incremental' : 'dao',
+          burnEngine: s.config.burnEngine,
         })
         burning = p.catch((e) => {
           burning = null

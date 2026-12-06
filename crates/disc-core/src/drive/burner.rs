@@ -45,6 +45,141 @@ pub fn parse_hdiutil_line(line: &str) -> Option<BurnProgress> {
     Some(BurnProgress { message: msg.to_string(), ..Default::default() })
 }
 
+/// Parse one stdout or stderr line emitted by `growisofs`.
+pub fn parse_growisofs_line(line: &str) -> Option<BurnProgress> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let (Some(open), Some(close_rel)) = (trimmed.find('('), trimmed.find("%)")) {
+        if open < close_rel {
+            if let Ok(pct) = trimmed[open + 1..close_rel].trim().parse::<f64>() {
+                let tail = trimmed[close_rel + 2..].trim();
+                let speed = tail
+                    .split('@')
+                    .nth(1)
+                    .and_then(|s| s.split([',', ' ']).next())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let ubu = tail
+                    .split("UBU")
+                    .nth(1)
+                    .and_then(|s| s.trim().strip_suffix('%').or_else(|| s.trim().split('%').next()))
+                    .and_then(|s| s.trim().parse::<f64>().ok());
+                let scaled = (pct * 0.99).clamp(0.0, 99.0);
+                let message = if speed.eq_ignore_ascii_case("0x") || (pct <= 0.0 && speed.is_empty()) {
+                    if pct > 0.0 {
+                        "写入数据 · 等待光驱缓存…".to_string()
+                    } else {
+                        "写入 Lead-In / 启动刻录…".to_string()
+                    }
+                } else if !speed.is_empty() {
+                    if let Some(u) = ubu.filter(|v| *v > 0.0 && *v <= 100.0) {
+                        format!("写入数据 · {speed} (缓存 {u:.0}%)")
+                    } else {
+                        format!("写入数据 · {speed}")
+                    }
+                } else {
+                    "写入数据".to_string()
+                };
+                return Some(BurnProgress { phase: BurnPhase::Write, percent: Some(scaled), message });
+            }
+        }
+    }
+    if trimmed.starts_with("builtin_dd:") && trimmed.contains("out @ average") {
+        return Some(BurnProgress {
+            phase: BurnPhase::Write,
+            percent: Some(99.0),
+            message: "数据写入完成，准备封盘…".into(),
+        });
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("performing opc") {
+        return Some(BurnProgress { phase: BurnPhase::Write, percent: None, message: "校准激光功率 (OPC)…".into() });
+    }
+    if lower.contains("engaging") && lower.contains("dao") {
+        return Some(BurnProgress { phase: BurnPhase::Write, percent: None, message: "初始化光驱 (DAO)…".into() });
+    }
+    if trimmed.contains("Current Write Speed") {
+        if let Some((_, rest)) = trimmed.split_once("is ") {
+            let speed_text = rest.trim().trim_end_matches('.');
+            return Some(BurnProgress {
+                phase: BurnPhase::Write,
+                percent: None,
+                message: format!("写入速度 {speed_text}"),
+            });
+        }
+    }
+    if lower.contains("reserving") && lower.contains("blocks") {
+        return Some(BurnProgress { phase: BurnPhase::Write, percent: None, message: "预留轨道…".into() });
+    }
+    if lower.contains("flushing cache") {
+        return Some(BurnProgress { phase: BurnPhase::Write, percent: Some(99.0), message: "封盘 · 刷新缓存…".into() });
+    }
+    if lower.contains("updating rma")
+        || lower.contains("closing track")
+        || lower.contains("closing disc")
+        || lower.contains("closing session")
+        || lower.contains("writing lead-out")
+    {
+        return Some(BurnProgress { phase: BurnPhase::Write, percent: Some(99.3), message: "封盘…".into() });
+    }
+    None
+}
+
+/// Format `growisofs` failure output into a concise diagnostic message with Chinese hints.
+pub fn format_growisofs_error(stderr: &str, code: i32) -> String {
+    let diag_lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with(":-(") || l.starts_with("FATAL:") || l.starts_with("WARNING:"))
+        .collect();
+    let raw = if !diag_lines.is_empty() {
+        diag_lines
+            .iter()
+            .filter(|l| !l.starts_with("WARNING:"))
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" | ")
+    } else {
+        stderr
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string()
+    };
+    let lower = stderr.to_ascii_lowercase();
+    let hint = if lower.contains("access is denied") || lower.contains("拒绝访问") {
+        Some("需要以管理员身份运行才能直接访问光驱")
+    } else if lower.contains("sharing violation")
+        || lower.contains("being used by another process")
+        || lower.contains("unable to umount")
+    {
+        Some("光驱正被其他程序占用，请关闭资源管理器窗口或其他刻录软件")
+    } else if lower.contains("sk=3h/asc=73h") || lower.contains("asc=73h") || lower.contains("power calibration") {
+        Some("激光功率校准区 (PCA) 写入失败，请更换新的空白光盘")
+    } else if lower.contains("sk=3h/asc=0ch") || lower.contains("asc=0ch") || lower.contains("write error") {
+        Some("光盘介质写入错误（常见于 WOPC 校准失败、盘片不兼容或供电/倍速过高）")
+    } else if lower.contains("sk=5h/asc=21h") || lower.contains("asc=21h") || lower.contains("invalid address") {
+        Some("写入地址无效，光驱可能已中止当前轨道")
+    } else if lower.contains("blocks are free") {
+        Some("ISO 镜像超出了光盘可用容量")
+    } else if lower.contains("sk=2h/asc=3ah") || lower.contains("asc=3ah") || lower.contains("medium not present") {
+        Some("光驱中没有光盘")
+    } else if lower.contains("media is not recognized as recordable dvd") {
+        Some("光驱中的光盘不是可刻录的 DVD 介质")
+    } else {
+        None
+    };
+    let detail = if raw.is_empty() { format!("growisofs 退出码 {code}") } else { raw };
+    match hint {
+        Some(h) => format!("{h}（{detail}；exit={code}）"),
+        None => format!("{detail}（exit={code}）"),
+    }
+}
+
 /// The speed to ask for, in sectors per second: the fastest the drive lists for this disc
 /// at or below `wanted`, or its slowest when it lists none that low.
 ///
@@ -139,8 +274,12 @@ fn terminate(child: &mut Child) {
 /// lost.
 pub fn burn(argv: &[String], cancel: &AtomicBool, on_progress: &mut dyn FnMut(BurnProgress)) -> Result<(), String> {
     let log = burn_log::mark();
+    let is_growisofs = argv
+        .first()
+        .is_some_and(|cmd| cmd.rsplit(['/', '\\']).next().is_some_and(|b| b.starts_with("growisofs")));
     run(argv, cancel, &mut |line| {
-        if let Some(p) = parse_hdiutil_line(line) {
+        let parsed = if is_growisofs { parse_growisofs_line(line) } else { parse_hdiutil_line(line) };
+        if let Some(p) = parsed {
             on_progress(p);
         }
     })
@@ -380,5 +519,51 @@ mod tests {
         assert_eq!(r.unwrap_err(), "已取消");
         assert_eq!(seen, Some(10.0));
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn parses_growisofs_progress_and_phase_lines() {
+        let p0 = parse_growisofs_line("          0/4700372992 ( 0.0%) @0x, remaining ??:?? RBU 100.0% UBU   0.0%").unwrap();
+        assert_eq!(p0.percent, Some(0.0));
+        assert!(p0.message.contains("Lead-In"));
+
+        let p1 = parse_growisofs_line("  123456789/4700372992 ( 2.6%) @8.0x, remaining 7:12 RBU 100.0% UBU  98.4%").unwrap();
+        assert!((p1.percent.unwrap() - 2.574).abs() < 1e-6);
+        assert!(p1.message.contains("8.0x"));
+        assert!(p1.message.contains("98%"));
+
+        let opc = parse_growisofs_line(r"\\.\G:: performing OPC...").unwrap();
+        assert_eq!(opc.percent, None);
+        assert!(opc.message.contains("OPC"));
+
+        let dao = parse_growisofs_line(r"\\.\G:: engaging DVD-R DAO upon user request...").unwrap();
+        assert!(dao.message.contains("DAO"));
+
+        let spd = parse_growisofs_line(r#"\\.\G:: "Current Write Speed" is 8.0x1352KBps."#).unwrap();
+        assert!(spd.message.contains("8.0x1352KBps"));
+
+        let flush = parse_growisofs_line(r"\\.\G:: flushing cache").unwrap();
+        assert_eq!(flush.percent, Some(99.0));
+        assert!(flush.message.contains("刷新缓存"));
+
+        let close = parse_growisofs_line(r"\\.\G:: closing disc").unwrap();
+        assert_eq!(close.percent, Some(99.3));
+        assert!(close.message.contains("封盘"));
+    }
+
+    #[test]
+    fn formats_growisofs_errors_with_helpful_hints() {
+        let denied = format_growisofs_error(":-( unable to open \\\\.\\G:: Access is denied.", 65541);
+        assert!(denied.contains("管理员"));
+        assert!(denied.contains("65541"));
+
+        let wopc = format_growisofs_error(":-( unable to WRITE@LBA=10500h: Input/output error\n:-( SK=3h/ASC=0Ch/ACQ=00h", 5);
+        assert!(wopc.contains("写入错误"));
+
+        let pca = format_growisofs_error(":-( PERFORM OPC failed: SK=3h/ASC=73h/ACQ=03h", 5);
+        assert!(pca.contains("PCA"));
+
+        let space = format_growisofs_error(":-( \\\\.\\G:: 2295104 blocks are free, 2297888 to be written!", 28);
+        assert!(space.contains("超出"));
     }
 }

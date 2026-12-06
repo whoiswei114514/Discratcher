@@ -75,8 +75,18 @@ export type View = 'home' | 'models' | 'calibrate' | 'carve' | 'holo' | 'setting
 const BURN_SAFETY_KEY = 'discratcher.burnSafety'
 const DESIGN_LOCATION_KEY = 'discratcher.holo.designLocation'
 
+export type WindowsBurnEngine = 'growisofs' | 'native' | 'imapi'
+
 function loadBurnSafety() {
-  const defaults = { servoSafeDither: true, maxDarkDutyCycle: 0.65, performOpc: true, dvdrIncremental: false, dvdrModeVersion: 2, autoCleanIso: true }
+  const defaults = {
+    servoSafeDither: true,
+    maxDarkDutyCycle: 0.65,
+    performOpc: true,
+    dvdrIncremental: false,
+    dvdrModeVersion: 2,
+    burnEngine: 'growisofs' as WindowsBurnEngine,
+    autoCleanIso: true,
+  }
   try {
     const raw = localStorage.getItem(BURN_SAFETY_KEY)
     if (!raw) return defaults
@@ -84,6 +94,10 @@ function loadBurnSafety() {
     const duty = typeof parsed.maxDarkDutyCycle === 'number' && Number.isFinite(parsed.maxDarkDutyCycle)
       ? Math.min(0.85, Math.max(0.5, Math.round(parsed.maxDarkDutyCycle * 100) / 100))
       : defaults.maxDarkDutyCycle
+    const engine: WindowsBurnEngine =
+      parsed.burnEngine === 'native' || parsed.burnEngine === 'imapi' || parsed.burnEngine === 'growisofs'
+        ? parsed.burnEngine
+        : defaults.burnEngine
     return {
       servoSafeDither: typeof parsed.servoSafeDither === 'boolean' ? parsed.servoSafeDither : defaults.servoSafeDither,
       maxDarkDutyCycle: duty,
@@ -93,6 +107,7 @@ function loadBurnSafety() {
           ? parsed.dvdrIncremental
           : defaults.dvdrIncremental,
       dvdrModeVersion: 2,
+      burnEngine: engine,
       autoCleanIso: typeof parsed.autoCleanIso === 'boolean' ? parsed.autoCleanIso : defaults.autoCleanIso,
     }
   } catch {

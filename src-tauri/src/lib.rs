@@ -978,9 +978,11 @@ async fn burn_iso_to_drive(
     verify: bool,
     perform_opc: Option<bool>,
     write_mode: Option<String>,
+    burn_engine: Option<String>,
 ) -> Result<(), String> {
     let perform_opc = perform_opc.unwrap_or(true);
     let write_mode = disc_core::drive::DvdrWriteMode::from_str_opt(write_mode.as_deref());
+    let burn_engine = disc_core::drive::WindowsBurnEngine::from_str_opt(burn_engine.as_deref());
     let cancel = fresh_cancel(&state);
     // Quitting mid-burn stops the burner and waits for it, rather than leave it writing alone.
     let held = Holding::new(&state);
@@ -1002,19 +1004,18 @@ async fn burn_iso_to_drive(
                 return Err("已取消".into());
             }
         }
-        // Windows burns inside the app: IMAPI2 is called straight from Rust, so progress
-        // arrives from the drive and no window or helper process is involved.
+        // Windows burns with growisofs (by default) / native SCSI / IMAPI2 depending on settings and medium.
         #[cfg(target_os = "windows")]
         {
             let reporter = app.clone();
-            return disc_core::drive::windows::burn(&drive_id, &iso_path, speed, verify, perform_opc, write_mode, cancel, move |percent, phase| {
+            return disc_core::drive::windows::burn(&drive_id, &iso_path, speed, verify, perform_opc, write_mode, burn_engine, cancel, move |percent, phase| {
                 let p = burner::BurnProgress { percent: Some(percent), message: phase.to_string(), ..Default::default() };
                 let _ = reporter.emit("burn://progress", p);
             });
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (perform_opc, write_mode);
+            let _ = (perform_opc, write_mode, burn_engine);
             let argv = burner::burn_command(&drive_id, &iso_path, speed, verify)?;
             let mut emit = |p: burner::BurnProgress| {
                 let _ = app.emit("burn://progress", p);

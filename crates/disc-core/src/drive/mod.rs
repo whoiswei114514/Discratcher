@@ -51,6 +51,41 @@ impl DvdrWriteMode {
     }
 }
 
+/// Windows optical burning backend selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowsBurnEngine {
+    #[default]
+    Growisofs,
+    NativeScsi,
+    Imapi2,
+}
+
+impl WindowsBurnEngine {
+    pub fn from_str_opt(s: Option<&str>) -> Self {
+        match s.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("native" | "native_scsi" | "sptd") => Self::NativeScsi,
+            Some("imapi" | "imapi2") => Self::Imapi2,
+            _ => Self::Growisofs,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Growisofs => "growisofs",
+            Self::NativeScsi => "native",
+            Self::Imapi2 => "imapi",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Growisofs => "growisofs",
+            Self::NativeScsi => "Native SCSI",
+            Self::Imapi2 => "IMAPI2",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpticalDriveInfo {
@@ -1192,6 +1227,20 @@ mod tests {
         assert_eq!(DvdrWriteMode::from_str_opt(Some(" INCREMENTAL ")), DvdrWriteMode::Incremental);
         assert_eq!(DvdrWriteMode::Incremental.as_str(), "incremental");
         assert_eq!(DvdrWriteMode::Dao.as_str(), "dao");
+    }
+
+    #[test]
+    fn windows_burn_engine_parses_and_defaults_to_growisofs() {
+        assert_eq!(WindowsBurnEngine::default(), WindowsBurnEngine::Growisofs);
+        assert_eq!(WindowsBurnEngine::from_str_opt(None), WindowsBurnEngine::Growisofs);
+        assert_eq!(WindowsBurnEngine::from_str_opt(Some("growisofs")), WindowsBurnEngine::Growisofs);
+        assert_eq!(WindowsBurnEngine::from_str_opt(Some("unknown")), WindowsBurnEngine::Growisofs);
+        assert_eq!(WindowsBurnEngine::from_str_opt(Some("native")), WindowsBurnEngine::NativeScsi);
+        assert_eq!(WindowsBurnEngine::from_str_opt(Some("sptd")), WindowsBurnEngine::NativeScsi);
+        assert_eq!(WindowsBurnEngine::from_str_opt(Some("IMAPI2")), WindowsBurnEngine::Imapi2);
+        assert_eq!(WindowsBurnEngine::Growisofs.as_str(), "growisofs");
+        assert_eq!(WindowsBurnEngine::NativeScsi.as_str(), "native");
+        assert_eq!(WindowsBurnEngine::Imapi2.as_str(), "imapi");
     }
 
     #[test]

@@ -6,15 +6,17 @@
 //! its size. SPTI carries FUA and SET CD SPEED, so a timed read is byte-for-byte the
 //! command macOS sends over IOKit.
 
-use super::{mmc, DvdrWriteMode, OpticalDriveInfo, TimedDrive, TimedRead};
+use super::{burner, mmc, DvdrWriteMode, OpticalDriveInfo, TimedDrive, TimedRead, WindowsBurnEngine};
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::{Deref, DerefMut};
-use std::process::Command;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
@@ -109,11 +111,16 @@ extern "system" {
     ) -> u32;
 }
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+const CTRL_BREAK_EVENT: u32 = 1;
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentThread() -> HANDLE;
     fn GetThreadPriority(thread: HANDLE) -> i32;
     fn SetThreadPriority(thread: HANDLE, priority: i32) -> i32;
+    fn GenerateConsoleCtrlEvent(ctrl_event: u32, process_group_id: u32) -> i32;
 }
 
 struct BurnThreadPriority {
@@ -1299,14 +1306,23 @@ fn should_retry_opc_after_reserve(outcome: &OpcOutcome) -> bool {
     }
 }
 
-fn prewrite_pace_delay_ms(poll_index: u32) -> u64 {
-    match poll_index {
-        0 => 10,
-        1 => 15,
-        2 => 20,
-        3 => 40,
-        _ => 100,
-    }
+fn open_burn_log(filename: &str) -> Option<BufWriter<File>> {
+    std::env::var_os("LOCALAPPDATA").and_then(|local| {
+        let mut path = PathBuf::from(local);
+        path.push("dev.popcornboom.discratcher");
+        path.push("burn");
+        if std::fs::create_dir_all(&path).is_err() {
+            return None;
+        }
+        path.push(filename);
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .ok()
+            .map(BufWriter::new)
+    })
 }
 
 fn hex_preview(bytes: &[u8]) -> String {
@@ -1331,23 +1347,7 @@ struct BurnTrace {
 
 impl BurnTrace {
     fn open() -> Self {
-        let file = std::env::var_os("LOCALAPPDATA").and_then(|local| {
-            let mut path = std::path::PathBuf::from(local);
-            path.push("dev.popcornboom.discratcher");
-            path.push("burn");
-            if std::fs::create_dir_all(&path).is_err() {
-                return None;
-            }
-            path.push("last-burn-scsi.log");
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(path)
-                .ok()
-                .map(BufWriter::new)
-        });
-        Self { file, started: Instant::now() }
+        Self { file: open_burn_log("last-burn-scsi.log"), started: Instant::now() }
     }
 
     fn log(&mut self, msg: &str) {
@@ -1801,7 +1801,7 @@ fn burn_dvdr_direct(
         Err(f) => trace.log(&format!("INIT 0x5C failed: {}", f.text(0x5C))),
     }
 
-    let chunk_sectors = query_max_transfer_sectors(lock.0);
+    let chunk_sectors = query_max_transfer_sectors(lock.0).min(16);
     let chunk_capacity = chunk_sectors as usize * 2048;
     trace.log(&format!("TRANSFER chunk_sectors={chunk_sectors} chunk_bytes={chunk_capacity} pool={BUFFER_POOL_COUNT}"));
 
@@ -1889,7 +1889,6 @@ fn burn_dvdr_direct(
         let mut smoothed_mb_s = 0.0f64;
         let mut lba = 0u32;
         let mut buf_cap_supported = true;
-        let mut pace_buffer = false;
         let mut cap_buf = init_cap;
 
         while lba < reserve_sectors {
@@ -1903,79 +1902,6 @@ fn burn_dvdr_direct(
                 Err(_) => return Err(DaoBurnError::Failed("镜像读取线程意外结束".into())),
             };
 
-            if lba >= 512 && !buf_cap_seen_nonzero_free && buf_cap_supported && (lba % 1024 == 0) {
-                match lock.0.exec_with_timeout(&mmc::read_buffer_capacity(), Some(cap_buf.as_mut_slice()), 5) {
-                    Ok(()) => {
-                        if let Some((total, free)) = mmc::parse_buffer_capacity(cap_buf.as_slice()) {
-                            if total > 0 && free > 0 {
-                                buf_cap_seen_nonzero_free = true;
-                                trace.log(&format!("0x5C armed at LBA {lba}: total={total} free={free}"));
-                            }
-                        }
-                    }
-                    Err(cf) if cf.is_invalid_command() => {
-                        buf_cap_supported = false;
-                        trace.log(&format!("0x5C unsupported at LBA {lba}"));
-                    }
-                    Err(_) => {}
-                }
-            }
-
-            if pace_buffer && buf_cap_supported && buf_cap_seen_nonzero_free {
-                let pace_began = Instant::now();
-                let pace_deadline = pace_began + Duration::from_secs(20);
-                let mut last_pace_ui = pace_began;
-                let mut poll_idx = 0u32;
-                loop {
-                    if cancel.load(Ordering::Relaxed) {
-                        let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
-                        return Err(DaoBurnError::Failed("已取消".into()));
-                    }
-                    if Instant::now() >= pace_deadline {
-                        break;
-                    }
-                    match lock.0.exec_with_timeout(&mmc::read_buffer_capacity(), Some(cap_buf.as_mut_slice()), 5) {
-                        Ok(()) => {
-                            if let Some((total, free)) = mmc::parse_buffer_capacity(cap_buf.as_slice()) {
-                                if total == 0 || free >= bytes as u32 {
-                                    break;
-                                }
-                                if pace_began.elapsed() >= Duration::from_secs(1) && last_pace_ui.elapsed() >= Duration::from_secs(1) {
-                                    last_pace_ui = Instant::now();
-                                    let pct = (lba as f64 * 99.0 / reserve_sectors as f64).clamp(0.0, 99.0);
-                                    let secs = pace_began.elapsed().as_secs();
-                                    let msg = if smoothed_mb_s > 0.05 {
-                                        let x = smoothed_mb_s / 1.385;
-                                        format!("写入数据 · 等待光驱校准/缓存 ({secs}s, {x:.1}x)")
-                                    } else {
-                                        format!("写入数据 · 等待光驱校准/缓存 ({secs}s)")
-                                    };
-                                    on_progress(pct, &msg);
-                                }
-                                sleep_cancellable(cancel, Duration::from_millis(prewrite_pace_delay_ms(poll_idx)))?;
-                                poll_idx = poll_idx.saturating_add(1);
-                            } else {
-                                break;
-                            }
-                        }
-                        Err(cf) if cf.is_invalid_command() => {
-                            buf_cap_supported = false;
-                            break;
-                        }
-                        Err(cf) if cf.write_busy() || cf.retryable() => {
-                            sleep_cancellable(cancel, Duration::from_millis(250))?;
-                            let _ = lock.0.exec_once(&TEST_UNIT_READY, None, 15);
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let waited_ms = pace_began.elapsed().as_millis() as u64;
-                if waited_ms >= 250 {
-                    pause_stats.record(lba, waited_ms, poll_idx, (0x00, 0x00, 0x00));
-                    trace.log(&format!("prewrite 0x5C pause at LBA {lba}: {waited_ms}ms polls={poll_idx}"));
-                }
-            }
-
             let cdb = mmc::write10(lba, blocks as u16);
             let retry_deadline = Instant::now() + Duration::from_secs(WRITE_TIMEOUT_S as u64);
             let mut last_busy_ui = Instant::now();
@@ -1987,14 +1913,10 @@ fn burn_dvdr_direct(
                     let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
                     return Err(DaoBurnError::Failed("已取消".into()));
                 }
-                let write_t0 = Instant::now();
                 // Sent once, never repeated on UNIT ATTENTION: after a bus reset or a disc
                 // change the drive may have dropped the track it was writing.
                 match lock.0.exec_dir_once(&cdb, SCSI_IOCTL_DATA_OUT, Some(&mut chunk.as_mut_slice()[..bytes]), WRITE_TIMEOUT_S) {
                     Ok(()) => {
-                        if write_t0.elapsed() >= Duration::from_millis(25) {
-                            pace_buffer = true;
-                        }
                         if let Some(t0) = pause_started {
                             let ms = t0.elapsed().as_millis() as u64;
                             pause_stats.record(lba, ms, pause_retries, pause_sense);
@@ -2008,7 +1930,6 @@ fn burn_dvdr_direct(
                         break;
                     }
                     Err(f) if f.write_busy() => {
-                        pace_buffer = true;
                         pause_started.get_or_insert_with(Instant::now);
                         pause_retries += 1;
                         pause_sense = (f.sense_key, f.asc, f.ascq);
@@ -2131,8 +2052,232 @@ fn burn_dvdr_direct(
     Ok(())
 }
 
-/// Burns an ISO on Windows: uses direct SCSI MMC-5 (`Incremental` or `DAO`) for blank single-layer
-/// DVD-R (falling back to IMAPI2 if setup is refused before any write), and IMAPI2 for all other media.
+fn find_growisofs_exe() -> Option<PathBuf> {
+    if let Some(env_path) = std::env::var_os("DISCRATCHER_GROWISOFS") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in ["growisofs.exe", "growisofs-x86_64-pc-windows-msvc.exe"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("growisofs.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn is_growisofs_profile(profile: u16) -> bool {
+    matches!(
+        profile,
+        0x0011
+            | 0x0012
+            | 0x0013
+            | 0x0014
+            | 0x0015
+            | 0x0016
+            | 0x001A
+            | 0x001B
+            | 0x002A
+            | 0x002B
+            | 0x0041
+            | 0x0042
+            | 0x0043
+    )
+}
+
+fn build_growisofs_args(
+    letter: &str,
+    iso: &str,
+    speed: u8,
+    perform_opc: bool,
+    is_blank_dvdr: bool,
+    write_mode: DvdrWriteMode,
+) -> Vec<String> {
+    let mut args = vec![
+        "-dvd-compat".to_string(),
+        "-use-the-force-luke=tty".to_string(),
+        "-use-the-force-luke=notray".to_string(),
+        "-use-the-force-luke=bufsize:32m".to_string(),
+    ];
+    if is_blank_dvdr && write_mode == DvdrWriteMode::Dao {
+        args.push("-use-the-force-luke=dao".to_string());
+    }
+    if !perform_opc {
+        args.push("-use-the-force-luke=noopc".to_string());
+    }
+    if speed > 0 {
+        args.push(format!("-speed={speed}"));
+    }
+    args.push("-Z".to_string());
+    args.push(format!("{letter}={iso}"));
+    args
+}
+
+fn burn_with_growisofs(
+    exe: &std::path::Path,
+    drive_id: &str,
+    iso: &str,
+    speed: u8,
+    verify: bool,
+    perform_opc: bool,
+    write_mode: DvdrWriteMode,
+    cancel: &AtomicBool,
+    on_progress: &(dyn Fn(f64, &str) + Send + Sync),
+) -> Result<(), DaoBurnError> {
+    let mut log = open_burn_log("last-burn-growisofs.log");
+    let mut write_log = |msg: &str| {
+        if let Some(ref mut w) = log {
+            let _ = writeln!(w, "{msg}");
+            let _ = w.flush();
+        }
+    };
+
+    let file = File::open(iso).map_err(|e| DaoBurnError::Failed(format!("无法打开镜像：{e}")))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| DaoBurnError::Failed(format!("读取镜像信息失败：{e}")))?
+        .len();
+    drop(file);
+    if file_len == 0 {
+        return Err(DaoBurnError::Failed("镜像文件为空".into()));
+    }
+    let file_sectors = u32::try_from(file_len.div_ceil(2048))
+        .map_err(|_| DaoBurnError::Failed("镜像大小超出 32 位扇区范围".into()))?;
+
+    let (prof, disc_status) = {
+        let mut probe = open_rw(drive_id).map_err(DaoBurnError::Failed)?;
+        for _ in 0..3 {
+            if probe.exec(&TEST_UNIT_READY, None).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        (probe.current_profile(), probe.disc_status())
+    };
+    write_log(&format!("PROBE drive={drive_id} profile={prof:?} disc_status={disc_status:?}"));
+    if !prof.is_some_and(is_growisofs_profile) {
+        return Err(DaoBurnError::Unsupported);
+    }
+
+    let letter = drive_letter(drive_id)
+        .ok_or_else(|| DaoBurnError::Failed(format!("{drive_id} 没有盘符，无法交给 growisofs")))?;
+    let is_blank_dvdr = prof == Some(mmc::PROFILE_DVDR_SEQ) && disc_status == Some(0);
+    let args = build_growisofs_args(&letter, iso, speed, perform_opc, is_blank_dvdr, write_mode);
+    write_log(&format!("SPAWN {} {}", exe.display(), args.join(" ")));
+    on_progress(0.0, &format!("初始化刻录引擎 (growisofs, {})…", write_mode.label()));
+
+    let mut child = Command::new(exe)
+        .args(&args)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| DaoBurnError::Failed(format!("无法启动 {}：{e}", exe.display())))?;
+
+    let (tx, rx) = mpsc::channel::<(bool, String)>();
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+
+    let tx_out = tx.clone();
+    let out_thread = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx_out.send((false, line)).is_err() {
+                break;
+            }
+        }
+    });
+    let err_thread = std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx.send((true, line)).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut stderr_lines: Vec<String> = Vec::new();
+    let mut last_pct = 0.0f64;
+    let mut stopped_at: Option<Instant> = None;
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok((is_err, line)) => {
+                write_log(&format!("[{}] {line}", if is_err { "stderr" } else { "stdout" }));
+                if is_err && !line.trim().is_empty() {
+                    stderr_lines.push(line.clone());
+                }
+                if let Some(p) = burner::parse_growisofs_line(&line) {
+                    if let Some(pct) = p.percent {
+                        last_pct = last_pct.max(pct);
+                    }
+                    on_progress(last_pct, &p.message);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            match stopped_at {
+                None => {
+                    let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) != 0 };
+                    write_log(&format!("CANCEL requested -> CTRL_BREAK_EVENT sent={sent}"));
+                    if !sent {
+                        let _ = child.kill();
+                    }
+                    stopped_at = Some(Instant::now());
+                }
+                Some(t) if t.elapsed() >= Duration::from_secs(10) => {
+                    write_log("CANCEL grace expired -> kill()");
+                    let _ = child.kill();
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    let status = child.wait().map_err(|e| DaoBurnError::Failed(format!("等待 growisofs 退出失败：{e}")))?;
+    let _ = out_thread.join();
+    let _ = err_thread.join();
+    write_log(&format!("EXIT code={:?}", status.code()));
+
+    if stopped_at.is_some() {
+        return Err(DaoBurnError::Failed("已取消".into()));
+    }
+
+    if !status.success() {
+        let code = status.code().unwrap_or(-1);
+        let stderr_all = stderr_lines.join("\n");
+        return Err(DaoBurnError::Failed(burner::format_growisofs_error(&stderr_all, code)));
+    }
+
+    if verify {
+        on_progress(99.5, "校验刻录结果");
+        let mut vd = open_rw(drive_id).map_err(DaoBurnError::Failed)?;
+        let _ = vd.wait_ready(cancel, true, Duration::from_secs(15));
+        verify_written_spots(&mut vd, iso, file_len, file_sectors, cancel).map_err(DaoBurnError::Failed)?;
+    }
+
+    on_progress(100.0, "刻录完成");
+    Ok(())
+}
+
+/// Burns an ISO on Windows using the configured engine (`growisofs` by default, falling back cleanly
+/// for unsupported media like CD-R), direct SCSI MMC-5, or IMAPI2.
 pub fn burn(
     drive_id: &str,
     iso: &str,
@@ -2140,16 +2285,44 @@ pub fn burn(
     verify: bool,
     perform_opc: bool,
     write_mode: DvdrWriteMode,
+    engine: WindowsBurnEngine,
     cancel: Arc<AtomicBool>,
     on_progress: impl Fn(f64, &str) + Send + Sync + 'static,
 ) -> Result<(), String> {
     let _guard = BurnActivityGuard::enter();
-    match burn_dvdr_direct(drive_id, iso, speed, verify, perform_opc, write_mode, &cancel, &on_progress) {
-        Ok(()) => return Ok(()),
-        Err(DaoBurnError::Failed(e)) => {
-            return Err(if e == "已取消" { e } else { format!("刻录失败：{e}") });
+    match engine {
+        WindowsBurnEngine::Growisofs => {
+            if let Some(exe) = find_growisofs_exe() {
+                match burn_with_growisofs(&exe, drive_id, iso, speed, verify, perform_opc, write_mode, &cancel, &on_progress) {
+                    Ok(()) => return Ok(()),
+                    Err(DaoBurnError::Failed(e)) => {
+                        return Err(if e == "已取消" { e } else { format!("刻录失败：{e}") });
+                    }
+                    Err(DaoBurnError::Unsupported) => {}
+                }
+            } else {
+                if let Some(mut log) = open_burn_log("last-burn-growisofs.log") {
+                    let _ = writeln!(log, "WARN growisofs.exe not found; falling back to native SCSI/IMAPI2");
+                }
+                match burn_dvdr_direct(drive_id, iso, speed, verify, perform_opc, write_mode, &cancel, &on_progress) {
+                    Ok(()) => return Ok(()),
+                    Err(DaoBurnError::Failed(e)) => {
+                        return Err(if e == "已取消" { e } else { format!("刻录失败：{e}") });
+                    }
+                    Err(DaoBurnError::Unsupported) => {}
+                }
+            }
         }
-        Err(DaoBurnError::Unsupported) => {}
+        WindowsBurnEngine::NativeScsi => {
+            match burn_dvdr_direct(drive_id, iso, speed, verify, perform_opc, write_mode, &cancel, &on_progress) {
+                Ok(()) => return Ok(()),
+                Err(DaoBurnError::Failed(e)) => {
+                    return Err(if e == "已取消" { e } else { format!("刻录失败：{e}") });
+                }
+                Err(DaoBurnError::Unsupported) => {}
+            }
+        }
+        WindowsBurnEngine::Imapi2 => {}
     }
     let letter = drive_letter(drive_id).ok_or_else(|| format!("{drive_id} 没有盘符，无法交给刻录机"))?;
     super::imapi::burn(&letter, iso, speed, verify, perform_opc, cancel, on_progress)
@@ -2384,13 +2557,22 @@ mod tests {
     }
 
     #[test]
-    fn prewrite_pace_delay_ramps_smoothly() {
-        assert_eq!(prewrite_pace_delay_ms(0), 10);
-        assert_eq!(prewrite_pace_delay_ms(1), 15);
-        assert_eq!(prewrite_pace_delay_ms(2), 20);
-        assert_eq!(prewrite_pace_delay_ms(3), 40);
-        assert_eq!(prewrite_pace_delay_ms(4), 100);
-        assert_eq!(prewrite_pace_delay_ms(20), 100);
+    fn growisofs_args_and_profiles_match_dvdr_dao_expectations() {
+        assert!(is_growisofs_profile(0x0011));
+        assert!(is_growisofs_profile(0x001B));
+        assert!(!is_growisofs_profile(0x0009));
+
+        let dao = build_growisofs_args("G:", r"C:\iso\holo.iso", 8, true, true, DvdrWriteMode::Dao);
+        assert!(dao.contains(&"-dvd-compat".to_string()));
+        assert!(dao.contains(&"-use-the-force-luke=dao".to_string()));
+        assert!(dao.contains(&"-use-the-force-luke=bufsize:32m".to_string()));
+        assert!(!dao.contains(&"-use-the-force-luke=noopc".to_string()));
+        assert!(dao.contains(&"-speed=8".to_string()));
+        assert_eq!(&dao[dao.len() - 2..], &["-Z".to_string(), r"G:=C:\iso\holo.iso".to_string()]);
+
+        let inc_noopc = build_growisofs_args("G:", "test.iso", 4, false, true, DvdrWriteMode::Incremental);
+        assert!(!inc_noopc.contains(&"-use-the-force-luke=dao".to_string()));
+        assert!(inc_noopc.contains(&"-use-the-force-luke=noopc".to_string()));
     }
 
     #[test]

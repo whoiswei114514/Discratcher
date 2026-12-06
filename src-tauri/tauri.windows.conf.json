@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "externalBin": [
+      "binaries/growisofs"
+    ],
+    "resources": {
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "../third_party/dvd+rw-tools/LICENSE": "licenses/dvd+rw-tools-GPL-2.0.txt"
+    }
+  }
+}
