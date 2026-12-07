@@ -151,7 +151,6 @@ import { isCd } from '../etaModel'
 import { useProcess } from '../stores/process'
 import { useStudio } from '../stores/studio'
 
-
 const s = useStudio()
 const p = useProcess()
 const b = p.burnSettings

@@ -321,13 +321,14 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, St
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
+/// Where a full-disc image lives between composing and burning.
 pub(crate) fn iso_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("burn");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
 
-/// Where a full-disc image lives between composing and burning.
+/// Where Windows burn diagnostic logs (`last-burn-*.log` / `last-burn-cdb-trace.jsonl`) are written.
 pub(crate) fn burn_logs_dir(app: &AppHandle) -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
