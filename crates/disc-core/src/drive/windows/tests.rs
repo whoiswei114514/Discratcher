@@ -4,10 +4,10 @@ use super::super::{mmc, BurnDebugOptions, DvdrWriteMode, WindowsBurnEngine};
 use super::dao::{
     build_burn_diag_for_failure, busy_backoff_ms, classify_opc_error, dao_link_size_order,
     finalize_post_sync_close, incremental_mode_page_candidates, is_write_transport_or_ua_abort,
-    run_opc, run_sync_cache_finalize, should_poll_buffer_capacity_at_lba,
+    poll_buffer_capacity_after_first_write, run_opc, run_sync_cache_finalize,
     should_retry_opc_after_reserve, should_retry_write, should_sync_cache_on_write_err,
-    wait_ready_after_reserve, write_chunk_with_busy_retry, BufferCapState, OpcAction, OpcOutcome,
-    WriteChunkCtx, WritePauseStats,
+    wait_ready_after_reserve, write_chunk_with_busy_retry, OpcAction, OpcOutcome, WriteChunkCtx,
+    WritePauseStats,
 };
 use super::growisofs::{
     build_growisofs_args_with_debug, is_growisofs_profile, is_growisofs_transport_abort,
@@ -235,12 +235,34 @@ fn opc_and_pause_diagnostics_format_cleanly() {
 }
 
 #[test]
-fn busy_backoff_stays_fast_before_escalating_to_quiet_polling() {
-    assert_eq!(busy_backoff_ms(0), 50);
-    assert_eq!(busy_backoff_ms(1), 100);
-    assert_eq!(busy_backoff_ms(2), 250);
-    assert_eq!(busy_backoff_ms(3), 250);
-    assert_eq!(busy_backoff_ms(10), 250);
+fn busy_backoff_matches_imgburn_leadin_and_data_zone_pacing() {
+    for leadin_lba in [0u32, 256, 671] {
+        assert_eq!(busy_backoff_ms(0, leadin_lba), 0);
+        assert_eq!(busy_backoff_ms(23, leadin_lba), 0);
+        assert_eq!(busy_backoff_ms(24, leadin_lba), 5);
+        assert_eq!(busy_backoff_ms(48, leadin_lba), 5);
+        assert_eq!(busy_backoff_ms(49, leadin_lba), 10);
+        assert_eq!(busy_backoff_ms(98, leadin_lba), 10);
+        assert_eq!(busy_backoff_ms(99, leadin_lba), 20);
+        assert_eq!(busy_backoff_ms(500, leadin_lba), 20);
+    }
+
+    for data_lba in [672u32, 66_784] {
+        assert_eq!(busy_backoff_ms(0, data_lba), 0);
+        assert_eq!(busy_backoff_ms(49, data_lba), 0);
+        assert_eq!(busy_backoff_ms(50, data_lba), 1);
+        assert_eq!(busy_backoff_ms(99, data_lba), 1);
+        assert_eq!(busy_backoff_ms(100, data_lba), 5);
+        assert_eq!(busy_backoff_ms(500, data_lba), 5);
+    }
+
+    for lba in [0u32, 256, 671, 672, 66_784] {
+        for attempt in [0u32, 24, 49, 99, 500] {
+            let ms = busy_backoff_ms(attempt, lba);
+            assert!(ms <= 20, "lba={lba} attempt={attempt} gave unexpected {ms}ms");
+            assert_ne!(ms, 250);
+        }
+    }
 }
 
 #[test]
@@ -597,7 +619,7 @@ fn transport_abort_during_busy_wait_never_sends_sync_cache_even_when_cancelled()
     let mut trace = BurnTrace { file: None, started: Instant::now() };
     let opc = OpcOutcome::Done { elapsed_ms: 13_000 };
 
-    // Scenario A: 3x 02/04/08 at LBA 66,784 (>= 672) -> zero TUR -> 0x5C sets cancel=true and fails with Win32 121.
+    // Scenario A: 3x 02/04/08 at LBA 66,784 (>= 672) -> zero TUR/0x5C -> 4th WRITE(10) sets cancel=true and fails with Win32 121.
     let cancel_a = AtomicBool::new(false);
     let mut stats_a = WritePauseStats::default();
     let mut fake_a = FakeScsi {
@@ -605,7 +627,7 @@ fn transport_abort_during_busy_wait_never_sends_sync_cache_even_when_cancelled()
             Step::WriteErr { cancel_too: false, err: long_write },
             Step::WriteErr { cancel_too: false, err: long_write },
             Step::WriteErr { cancel_too: false, err: long_write },
-            Step::ExecErr {
+            Step::WriteErr {
                 cancel_too: true,
                 err: Failure { win32: Some(ERROR_SEM_TIMEOUT), ..Default::default() },
             },
@@ -613,18 +635,12 @@ fn transport_abort_during_busy_wait_never_sends_sync_cache_even_when_cancelled()
         ops: Vec::new(),
         cancel: &cancel_a,
     };
-    let mut cap_a = BufferCapState {
-        buf: AlignedBuffer::new_zeroed(12),
-        supported: true,
-        seen_nonzero_free: false,
-    };
     let mut ctx_a = WriteChunkCtx {
         reserve_sectors: 2_295_104,
         write_mode: DvdrWriteMode::Dao,
         opc_outcome: &opc,
         pause_stats: &mut stats_a,
         smoothed_mb_s: 11.0,
-        cap: &mut cap_a,
         cancel: &cancel_a,
         trace: &mut trace,
         on_progress: &|_, _| {},
@@ -638,10 +654,12 @@ fn transport_abort_during_busy_wait_never_sends_sync_cache_even_when_cancelled()
     );
     assert!(matches!(res_a, Err(DaoBurnError::TransportAbort(_))), "got: {res_a:?}");
     assert!(!should_sync_cache_on_write_err(res_a.as_ref().unwrap_err()));
-    assert_eq!(fake_a.ops, vec![0x2A, 0x2A, 0x2A, 0x5C]);
+    assert_eq!(fake_a.ops, vec![0x2A, 0x2A, 0x2A, 0x2A]);
     assert!(!fake_a.ops.contains(&0x00));
+    assert!(!fake_a.ops.contains(&0x5C));
+    assert!(!fake_a.ops.contains(&0x35));
 
-    // Scenario B: 3x 02/04/08 at LBA 66,784 -> zero TUR -> 0x5C sets cancel=true and fails with descriptor 72 06 29 00.
+    // Scenario B: 3x 02/04/08 at LBA 66,784 -> zero TUR/0x5C -> 4th WRITE(10) sets cancel=true and fails with descriptor 72 06 29 00.
     let hdr_only = std::mem::size_of::<Sptd>() as u32;
     let desc_ua = evaluate_sptd_outcome(&TEST_UNIT_READY, SCSI_IOCTL_DATA_UNSPECIFIED, 0, hdr_only + 8, 0x02, 0, 8, &[0x72, 0x06, 0x29, 0x00, 0, 0, 0, 0])
         .unwrap_err();
@@ -652,15 +670,10 @@ fn transport_abort_during_busy_wait_never_sends_sync_cache_even_when_cancelled()
             Step::WriteErr { cancel_too: false, err: long_write },
             Step::WriteErr { cancel_too: false, err: long_write },
             Step::WriteErr { cancel_too: false, err: long_write },
-            Step::ExecErr { cancel_too: true, err: desc_ua },
+            Step::WriteErr { cancel_too: true, err: desc_ua },
         ]),
         ops: Vec::new(),
         cancel: &cancel_b,
-    };
-    let mut cap_b = BufferCapState {
-        buf: AlignedBuffer::new_zeroed(12),
-        supported: true,
-        seen_nonzero_free: false,
     };
     let mut ctx_b = WriteChunkCtx {
         reserve_sectors: 2_295_104,
@@ -668,7 +681,6 @@ fn transport_abort_during_busy_wait_never_sends_sync_cache_even_when_cancelled()
         opc_outcome: &opc,
         pause_stats: &mut stats_b,
         smoothed_mb_s: 11.0,
-        cap: &mut cap_b,
         cancel: &cancel_b,
         trace: &mut trace,
         on_progress: &|_, _| {},
@@ -681,8 +693,10 @@ fn transport_abort_during_busy_wait_never_sends_sync_cache_even_when_cancelled()
         &mut ctx_b,
     );
     assert!(matches!(res_b, Err(DaoBurnError::TransportAbort(_))), "got: {res_b:?}");
-    assert_eq!(fake_b.ops, vec![0x2A, 0x2A, 0x2A, 0x5C]);
+    assert_eq!(fake_b.ops, vec![0x2A, 0x2A, 0x2A, 0x2A]);
     assert!(!fake_b.ops.contains(&0x00));
+    assert!(!fake_b.ops.contains(&0x5C));
+    assert!(!fake_b.ops.contains(&0x35));
 
     // Scenario C: Short WRITE(10) with cancel=true toggled mid-write -> TransportAbort, zero SYNC CACHE.
     let short_err = evaluate_sptd_outcome(&mmc::write10(66_784, 32), SCSI_IOCTL_DATA_OUT, 65_536, hdr_only, 0x00, 32_768, 32, &[0u8; 32])
@@ -694,18 +708,12 @@ fn transport_abort_during_busy_wait_never_sends_sync_cache_even_when_cancelled()
         ops: Vec::new(),
         cancel: &cancel_c,
     };
-    let mut cap_c = BufferCapState {
-        buf: AlignedBuffer::new_zeroed(12),
-        supported: true,
-        seen_nonzero_free: false,
-    };
     let mut ctx_c = WriteChunkCtx {
         reserve_sectors: 2_295_104,
         write_mode: DvdrWriteMode::Dao,
         opc_outcome: &opc,
         pause_stats: &mut stats_c,
         smoothed_mb_s: 11.0,
-        cap: &mut cap_c,
         cancel: &cancel_c,
         trace: &mut trace,
         on_progress: &|_, _| {},
@@ -728,18 +736,12 @@ fn transport_abort_during_busy_wait_never_sends_sync_cache_even_when_cancelled()
         ops: Vec::new(),
         cancel: &cancel_d,
     };
-    let mut cap_d = BufferCapState {
-        buf: AlignedBuffer::new_zeroed(12),
-        supported: true,
-        seen_nonzero_free: false,
-    };
     let mut ctx_d = WriteChunkCtx {
         reserve_sectors: 2_295_104,
         write_mode: DvdrWriteMode::Dao,
         opc_outcome: &opc,
         pause_stats: &mut stats_d,
         smoothed_mb_s: 11.0,
-        cap: &mut cap_d,
         cancel: &cancel_d,
         trace: &mut trace,
         on_progress: &|_, _| {},
@@ -775,27 +777,22 @@ fn volume_dismount_state_labels_distinguish_skipped_from_failed_and_ok() {
 }
 
 #[test]
-fn leadin_lba_below_672_suppresses_0x5c_polls_matching_imgburn() {
+fn write_retries_direct_without_tur_or_0x5c_and_post_lba0_0x5c_probe_matches_imgburn() {
     use std::collections::VecDeque;
-
-    assert!(!should_poll_buffer_capacity_at_lba(0, true));
-    assert!(!should_poll_buffer_capacity_at_lba(640, true));
-    assert!(!should_poll_buffer_capacity_at_lba(671, true));
-    assert!(should_poll_buffer_capacity_at_lba(672, true));
-    assert!(!should_poll_buffer_capacity_at_lba(672, false));
 
     enum Step {
         WriteOk(u32),
         WriteErr(Failure),
         BufCapOk([u8; 12]),
+        BufCapErr(Failure),
     }
 
-    struct LeadinFake {
+    struct WriteAndCapFake {
         steps: VecDeque<Step>,
         ops: Vec<u8>,
     }
 
-    impl ScsiTransport for LeadinFake {
+    impl ScsiTransport for WriteAndCapFake {
         fn exec_once(&mut self, cdb: &[u8], data: Option<&mut [u8]>, _timeout_s: u32) -> Result<(), Failure> {
             self.ops.push(cdb[0]);
             match self.steps.pop_front().expect("unexpected exec_once") {
@@ -805,7 +802,11 @@ fn leadin_lba_below_672_suppresses_0x5c_polls_matching_imgburn() {
                     out[..12].copy_from_slice(&reply);
                     Ok(())
                 }
-                _ => panic!("expected BufCapOk"),
+                Step::BufCapErr(err) => {
+                    assert_eq!(cdb[0], 0x5C);
+                    Err(err)
+                }
+                _ => panic!("expected BufCap step"),
             }
         }
 
@@ -825,13 +826,13 @@ fn leadin_lba_below_672_suppresses_0x5c_polls_matching_imgburn() {
 
     let long_write = Failure { scsi_status: 0x02, sense_key: 0x02, asc: 0x04, ascq: 0x08, ..Default::default() };
     let mut chunk = AlignedBuffer::new_zeroed(65_536);
-    let cap_buf = AlignedBuffer::new_zeroed(12);
+    let mut cap_buf = AlignedBuffer::new_zeroed(12);
     let mut trace = BurnTrace { file: None, started: Instant::now() };
     let opc = OpcOutcome::Disabled;
     let cancel = AtomicBool::new(false);
 
-    // At LBA 640 (< 672, Lead-In chunk #20): 4x 02/04/08 -> retries WRITE(10) directly with ZERO TUR and ZERO 0x5C!
-    let mut fake_leadin = LeadinFake {
+    // 1. Lead-In (LBA 256): 4x 02/04/08 -> retries WRITE(10) directly with ZERO TUR and ZERO 0x5C!
+    let mut fake_leadin = WriteAndCapFake {
         steps: VecDeque::from(vec![
             Step::WriteErr(long_write),
             Step::WriteErr(long_write),
@@ -842,66 +843,96 @@ fn leadin_lba_below_672_suppresses_0x5c_polls_matching_imgburn() {
         ops: Vec::new(),
     };
     let mut stats = WritePauseStats::default();
-    let mut cap = BufferCapState {
-        buf: cap_buf,
-        supported: true,
-        seen_nonzero_free: false,
-    };
     let mut leadin_ctx = WriteChunkCtx {
         reserve_sectors: 2_295_104,
         write_mode: DvdrWriteMode::Dao,
         opc_outcome: &opc,
         pause_stats: &mut stats,
         smoothed_mb_s: 0.0,
-        cap: &mut cap,
         cancel: &cancel,
         trace: &mut trace,
         on_progress: &|_, _| {},
     };
-    write_chunk_with_busy_retry(
-        &mut fake_leadin,
-        640,
-        32,
-        chunk.as_mut_slice(),
-        &mut leadin_ctx,
-    )
-    .expect("Lead-In chunk at LBA 640 should succeed without TUR or 0x5C");
+    write_chunk_with_busy_retry(&mut fake_leadin, 256, 32, chunk.as_mut_slice(), &mut leadin_ctx)
+        .expect("Lead-In chunk at LBA 256 should succeed without TUR or 0x5C");
     assert_eq!(fake_leadin.ops, vec![0x2A, 0x2A, 0x2A, 0x2A, 0x2A]);
-    assert!(!fake_leadin.ops.contains(&0x00));
-    assert!(!fake_leadin.ops.contains(&0x5C));
 
-    // At LBA 672 (>= 672, post-Lead-In): 3x 02/04/08 -> zero TUR -> 0x5C (free=131072) -> WRITE(10) Ok.
-    let mut fake_post = LeadinFake {
+    // 2. Data Zone (LBA 672): 3x 02/04/08 -> retries WRITE(10) directly with ZERO TUR and ZERO 0x5C!
+    let mut fake_data = WriteAndCapFake {
         steps: VecDeque::from(vec![
             Step::WriteErr(long_write),
             Step::WriteErr(long_write),
             Step::WriteErr(long_write),
-            Step::BufCapOk([0x00, 0x0A, 0, 0, 0x00, 0x13, 0xF8, 0x00, 0x00, 0x02, 0x00, 0x00]),
             Step::WriteOk(65_536),
         ]),
         ops: Vec::new(),
     };
-    let mut post_ctx = WriteChunkCtx {
+    let mut data_ctx = WriteChunkCtx {
         reserve_sectors: 2_295_104,
         write_mode: DvdrWriteMode::Dao,
         opc_outcome: &opc,
         pause_stats: &mut stats,
         smoothed_mb_s: 11.0,
-        cap: &mut cap,
         cancel: &cancel,
         trace: &mut trace,
         on_progress: &|_, _| {},
     };
-    write_chunk_with_busy_retry(
-        &mut fake_post,
-        672,
-        32,
-        chunk.as_mut_slice(),
-        &mut post_ctx,
-    )
-    .expect("post-Lead-In chunk at LBA 672 should poll 0x5C without TUR");
-    assert_eq!(fake_post.ops, vec![0x2A, 0x2A, 0x2A, 0x5C, 0x2A]);
-    assert!(!fake_post.ops.contains(&0x00));
+    write_chunk_with_busy_retry(&mut fake_data, 672, 32, chunk.as_mut_slice(), &mut data_ctx)
+        .expect("Data-Zone chunk at LBA 672 should retry WRITE(10) directly without TUR or 0x5C");
+    assert_eq!(fake_data.ops, vec![0x2A, 0x2A, 0x2A, 0x2A]);
+
+    // 3a. Post-LBA 0 0x5C probe retries 02/04/08 cleanly and returns Ok(()) when drive responds.
+    let mut fake_cap_ok = WriteAndCapFake {
+        steps: VecDeque::from(vec![
+            Step::BufCapErr(long_write),
+            Step::BufCapOk([0x00, 0x0A, 0, 0, 0x00, 0x13, 0xF8, 0x00, 0x00, 0x02, 0x00, 0x00]),
+        ]),
+        ops: Vec::new(),
+    };
+    poll_buffer_capacity_after_first_write(&mut fake_cap_ok, &mut cap_buf, &cancel, &mut trace, Duration::from_secs(5))
+        .expect("post-LBA0 0x5C probe should retry 02/04/08 and succeed");
+    assert_eq!(fake_cap_ok.ops, vec![0x5C, 0x5C]);
+    assert_eq!(mmc::parse_buffer_capacity(cap_buf.as_slice()), Some((1_308_672, 131_072)));
+
+    // 3b. Post-LBA 0 0x5C aborts with TransportAbort on 72 06 29 00 or Win32 121 (zero 0x35).
+    let hdr_only = std::mem::size_of::<Sptd>() as u32;
+    let desc_ua = evaluate_sptd_outcome(&mmc::read_buffer_capacity(), SCSI_IOCTL_DATA_UNSPECIFIED, 0, hdr_only + 8, 0x02, 0, 8, &[0x72, 0x06, 0x29, 0x00, 0, 0, 0, 0])
+        .unwrap_err();
+    let mut fake_cap_ua = WriteAndCapFake {
+        steps: VecDeque::from(vec![Step::BufCapErr(desc_ua)]),
+        ops: Vec::new(),
+    };
+    let ua_res = poll_buffer_capacity_after_first_write(&mut fake_cap_ua, &mut cap_buf, &cancel, &mut trace, Duration::from_secs(5));
+    assert!(matches!(ua_res, Err(DaoBurnError::TransportAbort(_))), "got: {ua_res:?}");
+    assert_eq!(fake_cap_ua.ops, vec![0x5C]);
+
+    let mut fake_cap_121 = WriteAndCapFake {
+        steps: VecDeque::from(vec![Step::BufCapErr(Failure { win32: Some(ERROR_SEM_TIMEOUT), ..Default::default() })]),
+        ops: Vec::new(),
+    };
+    let w121_res = poll_buffer_capacity_after_first_write(&mut fake_cap_121, &mut cap_buf, &cancel, &mut trace, Duration::from_secs(5));
+    assert!(matches!(w121_res, Err(DaoBurnError::TransportAbort(_))), "got: {w121_res:?}");
+    assert_eq!(fake_cap_121.ops, vec![0x5C]);
+
+    // 3c. Post-LBA 0 0x5C ignores unsupported 05/20/00 as non-fatal Ok(()).
+    let inv_cmd = Failure { scsi_status: 0x02, sense_key: 0x05, asc: 0x20, ascq: 0x00, ..Default::default() };
+    let mut fake_cap_inv = WriteAndCapFake {
+        steps: VecDeque::from(vec![Step::BufCapErr(inv_cmd)]),
+        ops: Vec::new(),
+    };
+    poll_buffer_capacity_after_first_write(&mut fake_cap_inv, &mut cap_buf, &cancel, &mut trace, Duration::from_secs(5))
+        .expect("05/20/00 on post-LBA0 0x5C should be non-fatal");
+    assert_eq!(fake_cap_inv.ops, vec![0x5C]);
+
+    // 3d. Cancellation during post-LBA 0 0x5C sends SYNC CACHE immed and returns Cancelled.
+    let cancelled = AtomicBool::new(true);
+    let mut fake_cap_cancel = WriteAndCapFake {
+        steps: VecDeque::new(),
+        ops: Vec::new(),
+    };
+    let cancel_res = poll_buffer_capacity_after_first_write(&mut fake_cap_cancel, &mut cap_buf, &cancelled, &mut trace, Duration::from_secs(5));
+    assert_eq!(cancel_res, Err(DaoBurnError::Cancelled));
+    assert_eq!(fake_cap_cancel.ops, vec![0x35]);
 }
 
 #[test]
@@ -1261,7 +1292,14 @@ fn strict_finalize_and_opc_waits_abort_on_06_29_00_and_deferred_71_03_0c_00_and_
     assert_eq!(fake_sync_900.cdbs[1], mmc::sync_cache(false));
     assert_eq!(fake_sync_900.timeouts[1], 900);
 
-    // 4. `SEND OPC (0x54)` aborts with TransportAbort if TUR sees descriptor `72 06 29 00`.
+    // 4a. Synchronous `0x54 SEND OPC` returning `Ok` completes with ZERO extra `0x00 TUR`!
+    let mut trace = BurnTrace { file: None, started: Instant::now() };
+    let mut fake_opc_sync = StrictFake::new(vec![Reply::OkNoData]);
+    let opc_sync_res = run_opc(&mut fake_opc_sync, &cancel, &mut trace, &|_, _| {});
+    assert!(matches!(opc_sync_res, Ok(OpcOutcome::Done { .. })), "got: {opc_sync_res:?}");
+    assert_eq!(fake_opc_sync.cdbs, vec![mmc::send_opc(true).to_vec()]);
+
+    // 4b. `SEND OPC (0x54)` returning `02/04/07` polls `TUR` and aborts with TransportAbort on descriptor `72 06 29 00`.
     let desc_ua = evaluate_sptd_outcome(
         &TEST_UNIT_READY,
         SCSI_IOCTL_DATA_UNSPECIFIED,
@@ -1273,10 +1311,17 @@ fn strict_finalize_and_opc_waits_abort_on_06_29_00_and_deferred_71_03_0c_00_and_
         &[0x72, 0x06, 0x29, 0x00, 0, 0, 0, 0],
     )
     .unwrap_err();
-    let mut trace = BurnTrace { file: None, started: Instant::now() };
-    let mut fake_opc_ua = StrictFake::new(vec![Reply::OkNoData, Reply::Err(desc_ua)]);
+    let opc_in_progress = Failure {
+        scsi_status: 0x02,
+        sense_key: 0x02,
+        asc: 0x04,
+        ascq: 0x07,
+        ..Default::default()
+    };
+    let mut fake_opc_ua = StrictFake::new(vec![Reply::Err(opc_in_progress), Reply::Err(desc_ua)]);
     let opc_res = run_opc(&mut fake_opc_ua, &cancel, &mut trace, &|_, _| {});
     assert!(matches!(opc_res, Err(DaoBurnError::TransportAbort(_))), "got: {opc_res:?}");
+    assert_eq!(fake_opc_ua.cdbs, vec![mmc::send_opc(true).to_vec(), TEST_UNIT_READY.to_vec()]);
 
     // 5. `DvdrWriteMode::Dao` NEVER sends `0x5B CLOSE TRACK/SESSION` or post-sync `0x51`!
     let mut fake_dao_close = StrictFake::new(vec![]);

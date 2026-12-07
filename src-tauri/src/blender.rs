@@ -2725,7 +2725,7 @@ fn mcp_tools_list() -> Vec<Value> {
                     "verify": { "type": "boolean", "description": "Verify written sectors after burning (default false)." },
                     "performOpc": { "type": "boolean", "description": "Run Optimum Power Calibration (OPC) before writing (default true)." },
                     "writeMode": { "type": "string", "enum": ["incremental", "dao"], "description": "DVD-R write mode on Windows: dao (default, Disc-at-Once, recommended) or incremental (experimental, defers Lead-In until finalization; some USB drives stall at 0%)." },
-                    "burnEngine": { "type": "string", "enum": ["growisofs", "native", "imapi"], "description": "Windows burn backend: growisofs (default, dvd+rw-tools), native (built-in SCSI SPTD), or imapi (Windows IMAPI2)." },
+                    "burnEngine": { "type": "string", "enum": ["native", "growisofs", "imapi"], "description": "Windows burn backend: native (default, built-in SCSI SPTD), growisofs (dvd+rw-tools), or imapi (Windows IMAPI2)." },
                     "autoCleanIso": { "type": "boolean", "description": "Delete temporary ISO file when finished or failed (default true)." },
                     "chromaWeight": { "type": "number" },
                     "exposure": { "type": "number" },

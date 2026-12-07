@@ -84,7 +84,8 @@ function loadBurnSafety() {
     performOpc: true,
     dvdrIncremental: false,
     dvdrModeVersion: 2,
-    burnEngine: 'growisofs' as WindowsBurnEngine,
+    burnEngine: 'native' as WindowsBurnEngine,
+    burnEngineVersion: 2,
     autoCleanIso: true,
   }
   try {
@@ -95,7 +96,8 @@ function loadBurnSafety() {
       ? Math.min(0.85, Math.max(0.5, Math.round(parsed.maxDarkDutyCycle * 100) / 100))
       : defaults.maxDarkDutyCycle
     const engine: WindowsBurnEngine =
-      parsed.burnEngine === 'native' || parsed.burnEngine === 'imapi' || parsed.burnEngine === 'growisofs'
+      parsed.burnEngineVersion === 2 &&
+      (parsed.burnEngine === 'native' || parsed.burnEngine === 'imapi' || parsed.burnEngine === 'growisofs')
         ? parsed.burnEngine
         : defaults.burnEngine
     return {
@@ -108,6 +110,7 @@ function loadBurnSafety() {
           : defaults.dvdrIncremental,
       dvdrModeVersion: 2,
       burnEngine: engine,
+      burnEngineVersion: 2,
       autoCleanIso: typeof parsed.autoCleanIso === 'boolean' ? parsed.autoCleanIso : defaults.autoCleanIso,
     }
   } catch {

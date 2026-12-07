@@ -201,10 +201,6 @@ pub(super) fn should_retry_opc_after_reserve(outcome: &OpcOutcome) -> bool {
     }
 }
 
-pub(super) fn should_poll_buffer_capacity_at_lba(lba: u32, buf_cap_supported: bool) -> bool {
-    buf_cap_supported && lba >= LEADIN_0X5C_GATE_SECTORS
-}
-
 pub(super) fn dao_link_size_order(feature_0021_reply: Option<&[u8]>) -> [bool; 2] {
     if feature_0021_reply.is_some_and(mmc::feature_0021_has_link_size_16) {
         [true, false]
@@ -235,14 +231,27 @@ fn sleep_cancellable(cancel: &AtomicBool, dur: Duration) -> Result<(), DaoBurnEr
     }
 }
 
-/// Progressive backoff (ms) for consecutive `write_busy()` (`02/04/08`) responses on a chunk:
-/// gentle `50 ms -> 100 ms -> 250 ms` (`4 Hz` cap) pacing with zero interleaved `0x00 TUR`
-/// commands, matching `ImgBurn.exe` (`VA 0x475F1D`) while avoiding USB BOT command storms.
-pub(super) fn busy_backoff_ms(attempt_index: u32) -> u64 {
-    match attempt_index {
-        0 => 50,
-        1 => 100,
-        _ => 250,
+/// Progressive backoff (ms) for consecutive `write_busy()` (`02/04/08` / `02/04/07`) responses
+/// matching `ImgBurn.exe` (`VA 0x475F1D..0x475FB8`):
+/// - Lead-In (`lba < 672`): `0 ms` (<24) -> `5 ms` (<49) -> `10 ms` (<99) -> `20 ms` (99+),
+///   guaranteeing host wakeup well before the ~72.6 ms post-Lead-In drive buffer drain on
+///   MediaTek MT1882N / ASUS DRW-24D1ST (preventing BURN-Proof relink stalls at LBA 832).
+/// - Data Zone (`lba >= 672`): `0 ms` (<50) -> `1 ms` (<100) -> `5 ms` (100+), never sleeping
+///   200-250 ms while the drive is actively draining media at 5x-16x.
+pub(super) fn busy_backoff_ms(attempt_index: u32, lba: u32) -> u64 {
+    if lba < LEADIN_0X5C_GATE_SECTORS {
+        match attempt_index {
+            0..=23 => 0,
+            24..=48 => 5,
+            49..=98 => 10,
+            _ => 20,
+        }
+    } else {
+        match attempt_index {
+            0..=49 => 0,
+            50..=99 => 1,
+            _ => 5,
+        }
     }
 }
 
@@ -261,14 +270,7 @@ pub(super) fn should_sync_cache_on_write_err(err: &DaoBurnError) -> bool {
     matches!(err, DaoBurnError::Cancelled)
 }
 
-pub(super) struct BufferCapState {
-    pub buf: AlignedBuffer,
-    pub supported: bool,
-    pub seen_nonzero_free: bool,
-}
-
 pub(super) struct BusyWaitCtx<'a> {
-    pub bytes: usize,
     pub lba: u32,
     pub write_sectors: u32,
     pub smoothed_mb_s: f64,
@@ -276,90 +278,90 @@ pub(super) struct BusyWaitCtx<'a> {
     pub pause_retries: u32,
     pub retry_deadline: Instant,
     pub last_busy_ui: &'a mut Instant,
-    pub cap: &'a mut BufferCapState,
     pub cancel: &'a AtomicBool,
     pub on_progress: &'a (dyn Fn(f64, &str) + Send + Sync),
 }
 
-/// Backs off after `WRITE(10)` receives `write_busy()` (`02/04/08` / `02/04/07` / `BUSY`):
-/// sleeps with progressive `50 ms -> 100 ms -> 250 ms` (`4 Hz`) delays and **never** sends
-/// `0x00 TEST UNIT READY` (proven on MediaTek MT1882N to return `0x00 GOOD` while `WRITE(10)`
-/// is still in `02/04/08`, and matching `ImgBurn.exe VA 0x475F1D`). During Lead-In
-/// (`lba < 672`) or the first two fast retries, returns directly so `WRITE(10)` is retried
-/// with zero extra CDBs; during sustained Data-Zone pauses (`lba >= 672`, `pause_retries >= 3`),
-/// polls `0x5C READ BUFFER CAPACITY` at <= 5 Hz until `free >= bytes` (with a 1s escape hatch).
-/// Aborts immediately with `DaoBurnError::TransportAbort` on Win32 error, `SK = 0x06`, or
-/// unparsed sense.
-fn wait_after_write_busy<D: ScsiTransport>(
+/// Backs off after `WRITE(10)` receives `write_busy()` (`02/04/08` / `02/04/07` / `BUSY`)
+/// using `ImgBurn.exe` (`VA 0x475F1D..0x475FB8`) retry pacing without sending `0x00 TEST UNIT READY`
+/// or blocking `0x5C` polls: returns immediately (`0 ms`) for initial busy responses, then steps up to
+/// `5 -> 10 -> 20 ms` in Lead-In (`lba < 672`) or `1 -> 5 ms` in Data Zone (`lba >= 672`).
+fn wait_after_write_busy(ctx: &mut BusyWaitCtx<'_>) -> Result<bool, DaoBurnError> {
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return Err(DaoBurnError::Cancelled);
+    }
+    if Instant::now() >= ctx.retry_deadline {
+        return Ok(false);
+    }
+    let delay_ms = busy_backoff_ms(ctx.pause_retries.saturating_sub(1), ctx.lba);
+    if delay_ms > 0 {
+        sleep_cancellable(ctx.cancel, Duration::from_millis(delay_ms))?;
+    }
+    if ctx.last_busy_ui.elapsed() >= Duration::from_secs(1) {
+        *ctx.last_busy_ui = Instant::now();
+        let pct = (ctx.lba as f64 * 99.0 / ctx.write_sectors.max(1) as f64).clamp(0.0, 99.0);
+        let secs = ctx.pause_started.elapsed().as_secs();
+        let msg = if ctx.smoothed_mb_s > 0.05 {
+            let x = ctx.smoothed_mb_s / 1.385;
+            format!("写入数据 · 等待光驱校准/缓存 ({secs}s, {x:.1}x)")
+        } else {
+            format!("写入数据 · 等待光驱校准/缓存 ({secs}s)")
+        };
+        (ctx.on_progress)(pct, &msg);
+    }
+    if Instant::now() >= ctx.retry_deadline {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Issues a single `0x5C READ BUFFER CAPACITY` probe immediately after the first `WRITE(10)`
+/// (`LBA 0`) succeeds, matching `ImgBurn.exe` (`VA 0x474C90 -> 0x5A303C`). Retries `write_busy()`
+/// (`02/04/07` / `02/04/08`) using Lead-In pacing (`0/5/10/20 ms`), aborts with `TransportAbort`
+/// on Win32 transport error or `UNIT ATTENTION`, and treats unsupported/timeout replies as non-fatal.
+pub(super) fn poll_buffer_capacity_after_first_write<D: ScsiTransport>(
     d: &mut D,
-    ctx: &mut BusyWaitCtx<'_>,
-) -> Result<bool, DaoBurnError> {
-    if Instant::now() >= ctx.retry_deadline {
-        return Ok(false);
-    }
-    let delay_ms = busy_backoff_ms(ctx.pause_retries.saturating_sub(1));
-    sleep_cancellable(ctx.cancel, Duration::from_millis(delay_ms))?;
-    let report_busy_ui = |last_ui: &mut Instant| {
-        if last_ui.elapsed() >= Duration::from_secs(1) {
-            *last_ui = Instant::now();
-            let pct = (ctx.lba as f64 * 99.0 / ctx.write_sectors.max(1) as f64).clamp(0.0, 99.0);
-            let secs = ctx.pause_started.elapsed().as_secs();
-            let msg = if ctx.smoothed_mb_s > 0.05 {
-                let x = ctx.smoothed_mb_s / 1.385;
-                format!("写入数据 · 等待光驱校准/缓存 ({secs}s, {x:.1}x)")
-            } else {
-                format!("写入数据 · 等待光驱校准/缓存 ({secs}s)")
-            };
-            (ctx.on_progress)(pct, &msg);
-        }
-    };
-    report_busy_ui(ctx.last_busy_ui);
-    if Instant::now() >= ctx.retry_deadline {
-        return Ok(false);
-    }
-    if ctx.pause_retries < 3 || !should_poll_buffer_capacity_at_lba(ctx.lba, ctx.cap.supported) {
-        return Ok(true);
-    }
-    let cap_wait_started = Instant::now();
+    buf: &mut AlignedBuffer,
+    cancel: &AtomicBool,
+    trace: &mut BurnTrace,
+    max_wait: Duration,
+) -> Result<(), DaoBurnError> {
+    let deadline = Instant::now() + max_wait;
+    let mut attempt = 0u32;
     loop {
-        if ctx.cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) {
+            d.sync_cache_immed();
             return Err(DaoBurnError::Cancelled);
         }
-        if Instant::now() >= ctx.retry_deadline {
-            return Ok(false);
-        }
-        report_busy_ui(ctx.last_busy_ui);
-        match d.exec_once(&mmc::read_buffer_capacity(), Some(ctx.cap.buf.as_mut_slice()), 5) {
+        match d.exec_once(&mmc::read_buffer_capacity(), Some(buf.as_mut_slice()), 5) {
             Ok(()) => {
-                if let Some((total, free)) = mmc::parse_buffer_capacity(ctx.cap.buf.as_slice()) {
-                    if total > 0 && free > 0 {
-                        ctx.cap.seen_nonzero_free = true;
+                let parsed = mmc::parse_buffer_capacity(buf.as_slice());
+                trace.log(&format!("POST-LBA0 0x5C: parsed={parsed:?} raw={}", hex_preview(buf.as_slice())));
+                return Ok(());
+            }
+            Err(f) if is_write_transport_or_ua_abort(&f) => {
+                trace.log(&format!("POST-LBA0 0x5C transport/UA abort: {}", f.text(0x5C)));
+                return Err(DaoBurnError::TransportAbort(format_write_failure_with_diag(&f, 0, None)));
+            }
+            Err(f) if f.write_busy() => {
+                if Instant::now() >= deadline {
+                    trace.log(&format!("POST-LBA0 0x5C busy timeout (non-fatal): {}", f.text(0x5C)));
+                    return Ok(());
+                }
+                let delay_ms = busy_backoff_ms(attempt, 0);
+                attempt = attempt.saturating_add(1);
+                if delay_ms > 0 {
+                    if let Err(e) = sleep_cancellable(cancel, Duration::from_millis(delay_ms)) {
+                        d.sync_cache_immed();
+                        return Err(e);
                     }
-                    if total == 0
-                        || free >= ctx.bytes as u32
-                        || cap_wait_started.elapsed() >= Duration::from_secs(1)
-                    {
-                        return Ok(true);
-                    }
-                } else {
-                    return Ok(true);
                 }
             }
-            Err(cf) if is_write_transport_or_ua_abort(&cf) => {
-                return Err(DaoBurnError::TransportAbort(format_write_failure_with_diag(
-                    &cf,
-                    ctx.lba,
-                    None,
-                )));
+            Err(f) => {
+                trace.log(&format!("POST-LBA0 0x5C failed (non-fatal): {}", f.text(0x5C)));
+                return Ok(());
             }
-            Err(cf) if cf.is_invalid_command() => {
-                ctx.cap.supported = false;
-                return Ok(true);
-            }
-            Err(cf) if cf.write_busy() => {}
-            Err(_) => return Ok(true),
         }
-        sleep_cancellable(ctx.cancel, Duration::from_millis(200))?;
     }
 }
 
@@ -448,9 +450,8 @@ pub(super) fn run_opc<D: ScsiTransport>(
     for attempt in 0..2 {
         match d.exec_once(&mmc::send_opc(true), None, 90) {
             Ok(()) => {
-                wait_opc(d)?;
                 let elapsed_ms = started.elapsed().as_millis() as u64;
-                trace.log(&format!("SEND OPC attempt={attempt} -> Ok waited elapsed_ms={elapsed_ms}"));
+                trace.log(&format!("SEND OPC attempt={attempt} -> Ok elapsed_ms={elapsed_ms}"));
                 on_progress(0.0, &format!("激光功率校准完成 ({:.1}s)", elapsed_ms as f64 / 1000.0));
                 return Ok(OpcOutcome::Done { elapsed_ms });
             }
@@ -583,7 +584,6 @@ pub(super) struct WriteChunkCtx<'a> {
     pub opc_outcome: &'a OpcOutcome,
     pub pause_stats: &'a mut WritePauseStats,
     pub smoothed_mb_s: f64,
-    pub cap: &'a mut BufferCapState,
     pub cancel: &'a AtomicBool,
     pub trace: &'a mut BurnTrace,
     pub on_progress: &'a (dyn Fn(f64, &str) + Send + Sync),
@@ -614,7 +614,10 @@ pub(super) fn write_chunk_with_busy_retry<D: ScsiTransport>(
         let write_started = Instant::now();
         let write_res = d.exec_write_once(&cdb, chunk_slice, WRITE_TIMEOUT_S);
         let write_elapsed_ms = write_started.elapsed().as_millis();
-        if write_elapsed_ms >= SLOW_WRITE_LOG_MS || write_res.is_err() {
+        let is_busy_err = matches!(&write_res, Err(f) if should_retry_write(f));
+        if write_elapsed_ms >= SLOW_WRITE_LOG_MS
+            || (write_res.is_err() && (!is_busy_err || pause_retries == 0 || pause_retries % 50 == 0))
+        {
             ctx.trace.log(&format_write10_trace(
                 lba,
                 blocks,
@@ -643,7 +646,6 @@ pub(super) fn write_chunk_with_busy_retry<D: ScsiTransport>(
                 pause_retries += 1;
                 pause_sense = (f.sense_key, f.asc, f.ascq);
                 let mut busy_ctx = BusyWaitCtx {
-                    bytes,
                     lba,
                     write_sectors: ctx.reserve_sectors,
                     smoothed_mb_s: ctx.smoothed_mb_s,
@@ -651,11 +653,10 @@ pub(super) fn write_chunk_with_busy_retry<D: ScsiTransport>(
                     pause_retries,
                     retry_deadline,
                     last_busy_ui: &mut last_busy_ui,
-                    cap: ctx.cap,
                     cancel: ctx.cancel,
                     on_progress: ctx.on_progress,
                 };
-                match wait_after_write_busy(d, &mut busy_ctx) {
+                match wait_after_write_busy(&mut busy_ctx) {
                     Ok(true) => {}
                     Ok(false) => {
                         if let Some(t0) = pause_started {
@@ -759,7 +760,7 @@ pub(super) fn burn_dvdr_direct(req: &BurnRequest<'_>, tray_reloaded: &mut bool) 
     let debug = req.debug;
     let cancel = req.cancel;
     let on_progress = req.on_progress;
-    const BUFFER_POOL_COUNT: usize = 512;
+    const BUFFER_POOL_COUNT: usize = 1024;
 
     let _prio = BurnThreadPriority::enter();
     let _cdb_trace = CdbTraceGuard::enter(debug.full_cdb_trace || env_cdb_trace_enabled(), Some(iso));
@@ -824,6 +825,11 @@ pub(super) fn burn_dvdr_direct(req: &BurnRequest<'_>, tray_reloaded: &mut bool) 
         }
 
         let mut lock = DaoTrayLock(&mut *d, false);
+        let chunk_sectors = query_max_transfer_sectors(lock.0);
+        let chunk_capacity = chunk_sectors as usize * 2048;
+        trace.log(&format!(
+            "TRANSFER chunk_sectors={chunk_sectors} chunk_bytes={chunk_capacity} pool={BUFFER_POOL_COUNT} write_timeout_s={WRITE_TIMEOUT_S} write_sectors={write_sectors} reserve_sectors={reserve_sectors}"
+        ));
         let _ = lock.0.exec(&mmc::prevent_medium_removal(true), None);
         let _ = lock.0.exec(&mmc::sync_cache(false), None);
 
@@ -986,6 +992,15 @@ pub(super) fn burn_dvdr_direct(req: &BurnRequest<'_>, tray_reloaded: &mut bool) 
         if write_mode == DvdrWriteMode::Dao {
             match lock.0.exec_once(&mmc::reserve_track(reserve_sectors), None, 30) {
                 Ok(()) => trace.log(&format!("RESERVE TRACK({reserve_sectors}) Ok")),
+                Err(f) if f.in_progress() => {
+                    trace.log(&format!("RESERVE TRACK({reserve_sectors}) in_progress {} -> waiting", f.text(0x53)));
+                    if let Err(e) = wait_ready_after_reserve(lock.0, cancel, Duration::from_secs(30)) {
+                        if matches!(e, DaoBurnError::TransportAbort(_)) {
+                            lock.1 = true;
+                        }
+                        return Err(e);
+                    }
+                }
                 Err(f) if f.is_invalid_command() => return Err(DaoBurnError::Unsupported),
                 Err(f) => {
                     trace.log(&format!("RESERVE TRACK({reserve_sectors}) Err {}", f.text(0x53)));
@@ -1014,23 +1029,11 @@ pub(super) fn burn_dvdr_direct(req: &BurnRequest<'_>, tray_reloaded: &mut bool) 
                 };
             }
         }
-        if let Err(e) = wait_ready_after_reserve(lock.0, cancel, Duration::from_secs(30)) {
-            if matches!(e, DaoBurnError::TransportAbort(_)) {
-                lock.1 = true;
-            }
-            return Err(e);
-        }
 
         let mut init_cap = AlignedBuffer::new_zeroed(12);
-        let mut buf_cap_seen_nonzero_free = false;
         match lock.0.exec_once(&mmc::read_buffer_capacity(), Some(init_cap.as_mut_slice()), 5) {
             Ok(()) => {
                 let parsed = mmc::parse_buffer_capacity(init_cap.as_slice());
-                if let Some((total, free)) = parsed {
-                    if total > 0 && free > 0 {
-                        buf_cap_seen_nonzero_free = true;
-                    }
-                }
                 trace.log(&format!("INIT 0x5C: parsed={parsed:?} raw={}", hex_preview(init_cap.as_slice())));
             }
             Err(f) if is_write_transport_or_ua_abort(&f) => {
@@ -1041,12 +1044,6 @@ pub(super) fn burn_dvdr_direct(req: &BurnRequest<'_>, tray_reloaded: &mut bool) 
             }
             Err(f) => trace.log(&format!("INIT 0x5C failed (non-fatal): {}", f.text(0x5C))),
         }
-
-        let chunk_sectors = query_max_transfer_sectors(lock.0);
-        let chunk_capacity = chunk_sectors as usize * 2048;
-        trace.log(&format!(
-            "TRANSFER chunk_sectors={chunk_sectors} chunk_bytes={chunk_capacity} pool={BUFFER_POOL_COUNT} write_timeout_s={WRITE_TIMEOUT_S} write_sectors={write_sectors} reserve_sectors={reserve_sectors}"
-        ));
 
         on_progress(0.0, &format!("写入数据 ({})", write_mode.label()));
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, usize, AlignedBuffer), String>>(BUFFER_POOL_COUNT);
@@ -1111,7 +1108,7 @@ pub(super) fn burn_dvdr_direct(req: &BurnRequest<'_>, tray_reloaded: &mut bool) 
         let total_chunks = write_sectors.div_ceil(chunk_sectors) as usize;
         let prefill_target = total_chunks.min(BUFFER_POOL_COUNT);
         {
-            let prefill_deadline = Instant::now() + Duration::from_secs(5);
+            let prefill_deadline = Instant::now() + Duration::from_secs(8);
             if let Ok(mut guard) = prefill.0.lock() {
                 while guard.0 < prefill_target && !guard.1 && !cancel.load(Ordering::Relaxed) {
                     let now = Instant::now();
@@ -1131,11 +1128,6 @@ pub(super) fn burn_dvdr_direct(req: &BurnRequest<'_>, tray_reloaded: &mut bool) 
             let mut last_report_lba = 0u32;
             let mut smoothed_mb_s = 0.0f64;
             let mut lba = 0u32;
-            let mut cap = BufferCapState {
-                buf: init_cap,
-                supported: true,
-                seen_nonzero_free: buf_cap_seen_nonzero_free,
-            };
 
             while lba < write_sectors {
                 if cancel.load(Ordering::Relaxed) {
@@ -1154,7 +1146,6 @@ pub(super) fn burn_dvdr_direct(req: &BurnRequest<'_>, tray_reloaded: &mut bool) 
                     opc_outcome: &opc_outcome,
                     pause_stats: &mut pause_stats,
                     smoothed_mb_s,
-                    cap: &mut cap,
                     cancel,
                     trace: &mut trace,
                     on_progress,
@@ -1167,6 +1158,15 @@ pub(super) fn burn_dvdr_direct(req: &BurnRequest<'_>, tray_reloaded: &mut bool) 
                     &mut chunk_ctx,
                 )?;
                 let _ = recycle_tx.send(chunk);
+                if lba == 0 {
+                    poll_buffer_capacity_after_first_write(
+                        &mut *lock.0,
+                        &mut init_cap,
+                        cancel,
+                        &mut trace,
+                        Duration::from_secs(5),
+                    )?;
+                }
                 lba += blocks;
                 let dt = last_report.elapsed().as_secs_f64();
                 if dt >= 0.5 || lba >= write_sectors {

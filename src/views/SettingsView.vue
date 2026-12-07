@@ -455,8 +455,8 @@ const themeOptions = computed<{ value: ThemePreference; label: string }[]>(() =>
   { value: 'dark', label: t('settings.themeDark') },
 ])
 const burnEngineOptions = computed<{ value: WindowsBurnEngine; label: string }[]>(() => [
-  { value: 'growisofs', label: t('settings.burnEngineGrowisofs') },
   { value: 'native', label: t('settings.burnEngineNative') },
+  { value: 'growisofs', label: t('settings.burnEngineGrowisofs') },
   { value: 'imapi', label: t('settings.burnEngineImapi') },
 ])
 function setTheme(v: string) {

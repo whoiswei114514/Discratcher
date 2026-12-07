@@ -15,8 +15,12 @@
  *   TEST UNIT READY polling and emit [SETUP] hex traces + test_write max_sectors.
  *
  * Discratcher Win64 patches (2026-12-07):
- * - Drop redundant 0x00 TEST UNIT READY from poor_mans_pwrite64() 0x20408 loop
- *   (sleep 250ms and directly retry WRITE(10) at 4 Hz, matching ImgBurn).
+ * - Match ImgBurn VA 0x475F1D..0x475FB8 direct WRITE(10) 0x20408 retry
+ *   pacing without 0x00 TEST UNIT READY / 0x5C / 0x4A: Lead-In (LBA < 672)
+ *   uses 0/5/10/20 ms backoff and Data Zone uses 0/1/5 ms backoff with an
+ *   elapsed-time 600s safety limit (replacing the 250ms sleep that exceeded
+ *   post-Lead-In drive buffer drain and caused LBA 832 relink failures),
+ *   while throttling redundant 0x20408 [QPC] log lines.
  * - Clear media_written = 0 on ALL fatal WRITE failures so atexit finalize never
  *   sends FLUSH CACHE (0x35) after a failed WRITE(10) (e.g. 03/0C/00).
  * - Propagate strict wait_for_unit() / flush_cache() / OPC errors so mid-flush
@@ -29,8 +33,9 @@
  *   a transport/UA abort occurred, preventing permanently locked trays on 03/0C/00.
  * - Align DVD-R DAO setup closer to ImgBurn/NativeScsi: best-effort initial
  *   0x35 SYNC CACHE after 0x1E (prevent=1), skip 0x4A GET EVENT between 0x54 OPC
- *   and 0x53 RESERVE TRACK, add post-reserve wait_for_unit() + 0x5C probe, and
- *   retry 0x54 once after 0x53 if pre-reserve OPC returned in < 1000 ms.
+ *   and 0x53 RESERVE TRACK, wait via wait_for_unit() after RESERVE TRACK only
+ *   when 0x53 returns 0x20407/0x20408, add initial 0x5C probe, and retry 0x54
+ *   once after 0x53 if pre-reserve OPC returned in < 1000 ms.
  */
 #ifndef _LARGEFILE_SOURCE
 #define _LARGEFILE_SOURCE
@@ -769,7 +774,8 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 	    int saved_c_errno = *_errno();
 	    win32_qpc_now(&qpc_t1);
 	    int64_t elapsed_ms = win32_qpc_delta_ms(qpc_t0, qpc_t1);
-	    if (elapsed_ms >= 500 || errcode != 0 || log_window)
+	    int is_busy_retry = (errcode == 0x20408);
+	    if (elapsed_ms >= 500 || (errcode != 0 && (!is_busy_retry || retries == 0 || (retries % 50) == 0)) || log_window)
 	    {	LARGE_INTEGER qpc_el, qpc_er;
 		uint64_t end_utc = 0;
 		win32_qpc_utc_bracket(&qpc_el, &end_utc, &qpc_er);
@@ -873,10 +879,11 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 #endif
 
 	if (errcode==0x20408)		// "LONG WRITE IN PROGRESS"
-	{   // Discratcher patch (2026-12-07): sleep 250ms (4 Hz) and directly
-	    // retry WRITE(10) without sending 0x00 TEST UNIT READY, 0x5C, or
-	    // 0x4A (MT1882N answers TUR with GOOD in 0.5ms even while WRITE(10)
-	    // is busy in 02/04/08, and ImgBurn retries WRITE(10) directly).
+	{   // Discratcher patch (2026-12-07): match ImgBurn VA 0x475F1D..0x475FB8
+	    // direct WRITE(10) retry pacing without 0x00 TUR / 0x5C / 0x4A.
+	    // Lead-In (< 672): 0/5/10/20 ms so host always wakes before the ~70 ms
+	    // drive buffer drain after Lead-In completes (avoiding LBA 832 relink
+	    // failures caused by 250 ms sleep). Data Zone (>= 672): 0/1/5 ms.
 	    if (!busy_active)
 	    {	busy_active = 1;
 #ifdef _WIN32
@@ -888,9 +895,32 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 	    if (leadin_drain > 0)
 		leadin_drain = -1;
 
-	    if (++retries > 2400) // 600s safety bound at 250ms cadence
+#ifdef _WIN32
+	    {   LARGE_INTEGER busy_now;
+		win32_qpc_now(&busy_now);
+		if (win32_qpc_delta_ms(busy_qpc_t0, busy_now) >= 600000LL)
+		    goto write_failed;
+	    }
+#else
+	    if ((long)(getmsecs() - busy_start_ms) >= 600000L)
 		goto write_failed;
-	    poll (NULL, 0, 250);
+#endif
+	    ++retries;
+	    {   int delay_ms;
+		if (lba < 672U)
+		{   if (retries < 25)       delay_ms = 0;
+		    else if (retries < 50)  delay_ms = 5;
+		    else if (retries < 100) delay_ms = 10;
+		    else                    delay_ms = 20;
+		}
+		else
+		{   if (retries <= 50)       delay_ms = 0;
+		    else if (retries <= 100) delay_ms = 1;
+		    else                     delay_ms = 5;
+		}
+		if (delay_ms > 0)
+		    poll (NULL, 0, delay_ms);
+	    }
 	    continue;
 	}
 	else if (lba==0 && errcode==0x20401)	// "IN PROCESS OF BECOMING READY"
@@ -1976,11 +2006,20 @@ static int minus_r_reserve_track (Scsi_Command &cmd,off64_t size)
       win32_qpc_now(&res_t1);
       win32_log_setup_cmd("RESERVE_TRACK",cmd,NULL,0,err,res_t0,res_t1);
     }
-    if (err)
 #else
-    if ((err=cmd.transport ()))
+    err = cmd.transport ();
 #endif
-    {	sperror ("RESERVE TRACK",err);
+    if (err)
+    {	if (err == 0x20407 || err == 0x20408)
+	{   if ((err = wait_for_unit(cmd)))
+	    {	int wait_errno = errno ? (int)errno : ENXIO;
+		mark_transport_abort_if_needed(cmd, err);
+		sperror ("RESERVE TRACK (wait)", err);
+		exit(FATAL_START(wait_errno));
+	    }
+	    return 0;
+	}
+	sperror ("RESERVE TRACK",err);
 	return 1;
     }
 
@@ -2553,11 +2592,6 @@ pwrite64_t poor_mans_setup (void *fd,off64_t leadout)
 			opc_before_reserve_ms >= 0 &&
 			opc_before_reserve_ms < 1000)
 			(void)perform_opc_once(cmd, "SEND_OPC_POST_RESERVE");
-
-		    if ((err = wait_for_unit(cmd)))
-		    {   mark_transport_abort_if_needed(cmd, err);
-			exit(FATAL_START(errno ? (int)errno : ENXIO));
-		    }
 
 		    unsigned char init_bcap[12];
 		    cmd[0] = 0x5C;	// READ BUFFER CAPACITY

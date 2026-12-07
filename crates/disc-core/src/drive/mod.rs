@@ -54,8 +54,8 @@ impl DvdrWriteMode {
 /// Windows optical burning backend selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WindowsBurnEngine {
-    #[default]
     Growisofs,
+    #[default]
     NativeScsi,
     Imapi2,
 }
@@ -63,9 +63,9 @@ pub enum WindowsBurnEngine {
 impl WindowsBurnEngine {
     pub fn from_str_opt(s: Option<&str>) -> Self {
         match s.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("native" | "native_scsi" | "sptd") => Self::NativeScsi,
+            Some("growisofs") => Self::Growisofs,
             Some("imapi" | "imapi2") => Self::Imapi2,
-            _ => Self::Growisofs,
+            _ => Self::NativeScsi,
         }
     }
 
@@ -1315,13 +1315,13 @@ mod tests {
     }
 
     #[test]
-    fn windows_burn_engine_parses_and_defaults_to_growisofs() {
-        assert_eq!(WindowsBurnEngine::default(), WindowsBurnEngine::Growisofs);
-        assert_eq!(WindowsBurnEngine::from_str_opt(None), WindowsBurnEngine::Growisofs);
-        assert_eq!(WindowsBurnEngine::from_str_opt(Some("growisofs")), WindowsBurnEngine::Growisofs);
-        assert_eq!(WindowsBurnEngine::from_str_opt(Some("unknown")), WindowsBurnEngine::Growisofs);
+    fn windows_burn_engine_parses_and_defaults_to_native() {
+        assert_eq!(WindowsBurnEngine::default(), WindowsBurnEngine::NativeScsi);
+        assert_eq!(WindowsBurnEngine::from_str_opt(None), WindowsBurnEngine::NativeScsi);
+        assert_eq!(WindowsBurnEngine::from_str_opt(Some("unknown")), WindowsBurnEngine::NativeScsi);
         assert_eq!(WindowsBurnEngine::from_str_opt(Some("native")), WindowsBurnEngine::NativeScsi);
         assert_eq!(WindowsBurnEngine::from_str_opt(Some("sptd")), WindowsBurnEngine::NativeScsi);
+        assert_eq!(WindowsBurnEngine::from_str_opt(Some("growisofs")), WindowsBurnEngine::Growisofs);
         assert_eq!(WindowsBurnEngine::from_str_opt(Some("IMAPI2")), WindowsBurnEngine::Imapi2);
         assert_eq!(WindowsBurnEngine::Growisofs.as_str(), "growisofs");
         assert_eq!(WindowsBurnEngine::NativeScsi.as_str(), "native");
