@@ -2000,8 +2000,6 @@ static inline void win32_log_setup_cmd(
     LARGE_INTEGER qpc_t0,
     LARGE_INTEGER qpc_t1)
 {
-    if (win32_trace_mode() <= 0)
-	return;
     DWORD saved_gle = GetLastError();
     int saved_c_errno = *_errno();
     LARGE_INTEGER qpc_l, qpc_r;

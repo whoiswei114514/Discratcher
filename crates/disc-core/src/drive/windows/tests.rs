@@ -11,6 +11,7 @@ use super::dao::{
 };
 use super::growisofs::{
     build_growisofs_args_with_debug, is_growisofs_profile, is_growisofs_transport_abort,
+    should_unlock_tray_after_growisofs,
 };
 use super::locking::{wait_and_verify_post_reload_disc, VolumeDismountState};
 use super::sptd::{
@@ -1397,4 +1398,29 @@ fn post_test_write_reload_verifies_blank_tolerates_06_28_00_rejects_06_29_00_and
         wait_and_verify_post_reload_disc(&mut fake_reset, Duration::from_secs(5), Duration::ZERO),
         (false, None, None)
     );
+}
+
+#[test]
+fn growisofs_tray_unlock_policy_matches_error_kind() {
+    assert!(should_unlock_tray_after_growisofs(
+        false,
+        &Err::<(), _>(DaoBurnError::Failed("03/0C/00".into()))
+    ));
+    assert!(should_unlock_tray_after_growisofs(
+        false,
+        &Err::<(), _>(DaoBurnError::Cancelled)
+    ));
+    assert!(should_unlock_tray_after_growisofs(
+        false,
+        &Err::<(), _>(DaoBurnError::Unsupported)
+    ));
+    assert!(!should_unlock_tray_after_growisofs(
+        false,
+        &Err::<(), _>(DaoBurnError::TransportAbort("win32=121".into()))
+    ));
+    assert!(!should_unlock_tray_after_growisofs(false, &Ok::<(), _>(())));
+    assert!(!should_unlock_tray_after_growisofs(
+        true,
+        &Err::<(), _>(DaoBurnError::Failed("03/0C/00".into()))
+    ));
 }

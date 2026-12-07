@@ -4,8 +4,8 @@ use super::super::{burner, mmc, BurnDebugOptions, DvdrWriteMode};
 use super::dao::verify_written_spots;
 use super::locking::reload_tray_after_test_write;
 use super::sptd::{
-    open_rw, AlignedBuffer, GenerateConsoleCtrlEvent, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-    CTRL_BREAK_EVENT, TEST_UNIT_READY,
+    open_rw, AlignedBuffer, GenerateConsoleCtrlEvent, ScsiTransport, CREATE_NEW_PROCESS_GROUP,
+    CREATE_NO_WINDOW, CTRL_BREAK_EVENT, TEST_UNIT_READY,
 };
 use super::trace::{env_cdb_trace_enabled, open_burn_log_with_fallback, CdbTraceGuard};
 use super::{
@@ -33,6 +33,16 @@ pub(super) fn is_growisofs_transport_abort(stderr: &str) -> bool {
         || stderr.contains("设备没有连接")
         || lower.contains("device is not connected")
         || lower.contains("sk=6h")
+}
+
+/// Returns `true` when `growisofs` failed/cancelled during a real burn and the caller should issue a
+/// defense-in-depth `0x1E PREVENT ALLOW MEDIUM REMOVAL (prevent=0)` unlock, skipping `TransportAbort`
+/// and `test_write` (which is already handled by `reload_tray_after_test_write`).
+pub(super) fn should_unlock_tray_after_growisofs<T>(
+    test_write: bool,
+    res: &Result<T, DaoBurnError>,
+) -> bool {
+    !test_write && res.is_err() && !matches!(res, Err(DaoBurnError::TransportAbort(_)))
 }
 
 pub(super) fn find_growisofs_exe() -> Option<PathBuf> {
@@ -337,6 +347,19 @@ pub(super) fn burn_with_growisofs(
         }
     } else if debug.test_write {
         write_log("WARN TEST_WRITE skipping tray reload due to TransportAbort");
+    }
+
+    if should_unlock_tray_after_growisofs(debug.test_write, &outcome) {
+        if let Ok(mut ud) = open_rw(drive_id) {
+            let r = ud.exec_once(&mmc::prevent_medium_removal(false), None, 5);
+            write_log(&format!(
+                "UNLOCK_TRAY fallback (0x1E 00): {}",
+                match r {
+                    Ok(()) => "ok".to_string(),
+                    Err(f) => f.text(0x1E),
+                }
+            ));
+        }
     }
 
     outcome

@@ -24,6 +24,13 @@
  * - Reserve full ISO track blocks in minus_r_reserve_track() even when
  *   DISCRATCHER_GROWISOFS_MAX_SECTORS truncates Test Write, and expose
  *   disarm_media_written() so truncated Test Write skips SYNC CACHE cleanly.
+ * - Track door_locked / transport_aborted state so ALL finalize/_exit paths
+ *   (and setup aborts) unconditionally unlock the tray (0x1E prevent=0) unless
+ *   a transport/UA abort occurred, preventing permanently locked trays on 03/0C/00.
+ * - Align DVD-R DAO setup closer to ImgBurn/NativeScsi: best-effort initial
+ *   0x35 SYNC CACHE after 0x1E (prevent=1), skip 0x4A GET EVENT between 0x54 OPC
+ *   and 0x53 RESERVE TRACK, add post-reserve wait_for_unit() + 0x5C probe, and
+ *   retry 0x54 once after 0x53 if pre-reserve OPC returned in < 1000 ms.
  */
 #ifndef _LARGEFILE_SOURCE
 #define _LARGEFILE_SOURCE
@@ -57,7 +64,10 @@ extern "C" void atsignals (void (*)(void));
 
 static int		media_written=0,next_track=1,
 			is_dao=0,quickgrown=0,do_reload=1,
-			_1x=DVD_1X,_64k=0,bdr_plus_pow=0;
+			_1x=DVD_1X,_64k=0,bdr_plus_pow=0,
+			door_locked=0,transport_aborted=0,
+			opc_ran_before_reserve=0;
+static int64_t		opc_before_reserve_ms=-1;
 static unsigned int	stdnap=(256*1000)/DVD_1X,// measured in milliseconds
 			buf_size=512;		// measured in KBs
 static class __velocity__ {
@@ -97,6 +107,48 @@ int fumount (intptr_t fd) /* Discratcher Win64 patch 2026-12-06 */
   return cmd.umount(fd);
 }
 
+static inline void mark_transport_abort_if_needed(const Scsi_Command &cmd, int err)
+{
+#ifdef _WIN32
+    if (!cmd.last_io_ok() || cmd.last_short_write())
+    {   transport_aborted = 1;
+	return;
+    }
+#else
+    (void)cmd;
+#endif
+    if (err > 0 && (err & 0xF0000) == 0x60000)
+	transport_aborted = 1;
+}
+
+static void ensure_door_unlocked(void)
+{
+    if (!door_locked || transport_aborted)
+	return;
+    if (ioctl_handle == NULL || ioctl_handle == (void *)-1)
+    {   door_locked = 0;
+	return;
+    }
+#ifdef _WIN32
+    DWORD saved_gle = GetLastError();
+#endif
+    int saved_errno = errno;
+    Scsi_Command cmd(ioctl_handle);
+    cmd[0] = 0x1E;	// ALLOW MEDIA REMOVAL
+    cmd[4] = 0;
+    cmd[5] = 0;
+    cmd.timeout(5);
+    (void)cmd.transport();
+    door_locked = 0;
+    errno = saved_errno;
+#ifdef _WIN32
+    SetLastError(saved_gle);
+#endif
+}
+
+static void early_exit_unlock_atexit(void);
+static void early_signal_unlock(void);
+
 #ifdef _WIN32
 extern "C"
 int win32_lock_and_isolate (void **p_ioctl_handle, int vol_crt_fd, int engage_exclusive)
@@ -122,6 +174,20 @@ static inline int win32_env_flag(const char *name)
     return (v != NULL && v[0] != '\0' && strcmp(v, "0") != 0) ? 1 : 0;
 }
 #endif
+
+static void early_exit_unlock_atexit(void)
+{
+    ensure_door_unlocked();
+#ifdef _WIN32
+    win32_finalize_release_locks();
+#endif
+}
+
+static void early_signal_unlock(void)
+{
+    early_exit_unlock_atexit();
+    _exit(EINTR);
+}
 
 extern "C"
 void disarm_media_written (void)
@@ -159,6 +225,7 @@ int media_reload (char *name=NULL,struct stat *sb=NULL,unsigned int cap2k=0)
 	{   cmd[0] = 0x1E;	// ALLOW MEDIA REMOVAL
 	    cmd[5] = 0;
 	    cmd.transport ();
+	    door_locked = 0;
 #ifdef _WIN32
 	    // MMC-5 §4.3.4.3 requires medium reload after DVD-R Test Write so the
 	    // drive clears simulated track state in RAM. When caller did NOT pass
@@ -867,6 +934,7 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 	    lba |= 0x40000000;	// signal "can't SYNC CACHE"
 	}
     write_failed:
+	mark_transport_abort_if_needed(cmd, errcode);
 #ifdef _WIN32
 	if (busy_active)
 	{   DWORD saved_gle = GetLastError();
@@ -1558,11 +1626,76 @@ static int set_speed_BBh (Scsi_Command &cmd,unsigned char *page2A)
   return targetv;
 }
 
+static int64_t perform_opc_once (Scsi_Command &cmd, const char *setup_tag)
+{
+    int err;
+    int64_t elapsed_ms = 0;
+
+    cmd[0] = 0x54;	// SEND OPC INFORMATION
+    cmd[1] = 1;		// "Perform OPC"
+    cmd[9] = 0;
+    cmd.timeout(120);	// NEC units can be slooo...w
+#ifdef _WIN32
+    LARGE_INTEGER opc_t0, opc_t1;
+    win32_qpc_now(&opc_t0);
+    err = cmd.transport();
+    win32_qpc_now(&opc_t1);
+    win32_log_setup_cmd(setup_tag, cmd, NULL, 0, err, opc_t0, opc_t1);
+    elapsed_ms = win32_qpc_delta_ms(opc_t0, opc_t1);
+#else
+    (void)setup_tag;
+    err = cmd.transport();
+#endif
+    if (err) do
+    {   if (err==0x20407 || err==0x20408)
+	{   if ((err = wait_for_unit (cmd)))
+	    {   mark_transport_abort_if_needed(cmd, err);
+		exit(FATAL_START(errno ? (int)errno : ENXIO));
+	    }
+#ifdef _WIN32
+	    win32_qpc_now(&opc_t1);
+	    elapsed_ms = win32_qpc_delta_ms(opc_t0, opc_t1);
+#endif
+	    break;
+	}
+	if (err==0x17301)	// "POWER CALIBRATION AREA ALMOST FULL"
+	{   fprintf (stderr,":-! WARNING: Power Calibration Area "
+			    "is almost full\n");
+	    break;
+	}
+	{ int opc_err = errno ? (int)errno : ENXIO;
+	  sperror ("PERFORM OPC",err);
+	  errno = opc_err;
+	}
+	mark_transport_abort_if_needed(cmd, err);
+#ifdef _WIN32
+	if (!cmd.last_io_ok())
+	    exit(FATAL_START(errno ? (int)errno : ENXIO));
+#endif
+	if ((err > 0 && ((err & 0xF0000) == 0x60000 || (err & 0xF0000) == 0x30000)) ||
+	    ((err&0x0FF00)==0x07300 && (err&0xF0000)!=0x10000))
+	    exit(FATAL_START(errno ? (int)errno : ENXIO));
+	/*
+	 * The rest of errors are ignored, most notably observed:
+	 * 0x52000, "INVALID COMMAND"		Panasonic LD-F321
+	 * 0x52700, "WRITE PROTECTED"		Plextor PX-712A
+	 * 0x52C00, "COMMAND SEQUENCE ERROR"	Plextor PX-716UF
+	 * 0x53002, "MEDIA NOT SUPPORTED"	Toshiba TS-H542A
+	 */
+	return (err == 0x52C00) ? 0 : -1;
+    } while (0);
+
+    return elapsed_ms;
+}
+
 static int plusminus_pages_setup (Scsi_Command &cmd,int profile)
 { unsigned int   plen,hlen,dvddash=0,dvdplus=0;
   unsigned char  header[16],p32;
   int            err;
   class autofree page2A;
+
+    opc_ran_before_reserve = 0;
+    opc_before_reserve_ms = -1;
 
     switch (profile)
     {	case 0x1A:	// DVD+RW
@@ -1744,53 +1877,13 @@ after_speed:
     {	/* Discratcher Win64 patch 2026-12-06: log OPC phase and wait if drive reports busy/in-progress */
 	fprintf (stderr,"%s: performing OPC...\n",ioctl_device);
 	fflush (stderr);
-	cmd[0] = 0x54;	// SEND OPC INFORMATION
-	cmd[1] = 1;	// "Perform OPC"
-	cmd[9] = 0;
-	cmd.timeout(120);	// NEC units can be slooo...w
-#ifdef _WIN32
-	{ LARGE_INTEGER opc_t0, opc_t1;
-	  win32_qpc_now(&opc_t0);
-	  err = cmd.transport();
-	  win32_qpc_now(&opc_t1);
-	  win32_log_setup_cmd("SEND_OPC",cmd,NULL,0,err,opc_t0,opc_t1);
-	}
-	if (err) do
-#else
-	if ((err=cmd.transport())) do
-#endif
-	{   if (err==0x20407 || err==0x20408)
-	    {	if ((err = wait_for_unit (cmd)))
-		    exit(FATAL_START(errno ? (int)errno : ENXIO));
-		break;
-	    }
-	    if (err==0x17301)	// "POWER CALIBRATION AREA ALMOST FULL"
-	    {	fprintf (stderr,":-! WARNING: Power Calibration Area "
-	    			    "is almost full\n");
-		break;
-	    }
-	    { int opc_err = errno ? (int)errno : ENXIO;
-	      sperror ("PERFORM OPC",err);
-	      errno = opc_err;
-	    }
-#ifdef _WIN32
-	    if (!cmd.last_io_ok())
-		exit(FATAL_START(errno ? (int)errno : ENXIO));
-#endif
-	    if ((err > 0 && ((err & 0xF0000) == 0x60000 || (err & 0xF0000) == 0x30000)) ||
-		((err&0x0FF00)==0x07300 && (err&0xF0000)!=0x10000))
-		exit(FATAL_START(errno ? (int)errno : ENXIO));
-	    /*
-	     * The rest of errors are ignored, most notably observed:
-	     * 0x52000, "INVALID COMMAND"		Panasonic LD-F321
-	     * 0x52700, "WRITE PROTECTED"		Plextor PX-712A
-	     * 0x52C00, "COMMAND SEQUENCE ERROR"	Plextor PX-716UF
-	     * 0x53002, "MEDIA NOT SUPPORTED"		Toshiba TS-H542A
-	     */
-	} while (0);
+	opc_before_reserve_ms = perform_opc_once(cmd, "SEND_OPC");
+	if (opc_before_reserve_ms >= 0)
+	    opc_ran_before_reserve = 1;
     }
 
-    handle_events(cmd);
+    if (!dvddash)
+	handle_events(cmd);
 
   return 0;
 }
@@ -1960,13 +2053,15 @@ static int flush_cache (Scsi_Command &cmd, int even_sync=1)
     cmd[9] = 0;
     if (!(err=cmd.transport()))
     {	if ((err = wait_for_unit (cmd)))
-	{   if (!errno) errno = ENXIO;
+	{   mark_transport_abort_if_needed(cmd, err);
+	    if (!errno) errno = ENXIO;
 	    return err;
 	}
     }
     else
     {	int saved_err = errno ? (int)errno : ENXIO;
 	sperror ("FLUSH CACHE",err);
+	mark_transport_abort_if_needed(cmd, err);
 	errno = saved_err;
 	if (!even_sync)
 	    return err;
@@ -1986,6 +2081,7 @@ static int flush_cache (Scsi_Command &cmd, int even_sync=1)
 	if ((err=cmd.transport()))
 	{   int saved_err = errno ? (int)errno : ENXIO;
 	    sperror ("SYNCHRONOUS FLUSH CACHE",err);
+	    mark_transport_abort_if_needed(cmd, err);
 	    errno = saved_err;
 	    return err;
 	}
@@ -2011,6 +2107,7 @@ void no_r_finalize ()
 	errno = EINTR;
     }
     if (media_written && !errno) errno = ENXIO;
+    ensure_door_unlocked();
 #ifdef _WIN32
     win32_finalize_release_locks();
 #endif
@@ -2060,6 +2157,7 @@ void plus_rw_finalize ()
 	errno = saved_errno;
     }
     if (media_written && !errno) errno = ENXIO;
+    ensure_door_unlocked();
 #ifdef _WIN32
     win32_finalize_release_locks();
 #endif
@@ -2086,6 +2184,7 @@ void bd_re_finalize ()
 	errno = saved_errno;
     }
     if (media_written && !errno) errno = ENXIO;
+    ensure_door_unlocked();
 #ifdef _WIN32
     win32_finalize_release_locks();
 #endif
@@ -2151,6 +2250,7 @@ void plus_r_finalize ()
 	errno = saved_errno;
     }
     if (media_written && !errno) errno = ENXIO;
+    ensure_door_unlocked();
 #ifdef _WIN32
     win32_finalize_release_locks();
 #endif
@@ -2195,6 +2295,7 @@ void minus_rw_finalize ()
 	errno = saved_errno;
     }
     if (media_written && !errno) errno = ENXIO;
+    ensure_door_unlocked();
 #ifdef _WIN32
     win32_finalize_release_locks();
 #endif
@@ -2256,6 +2357,7 @@ void minus_r_finalize ()
 	errno = saved_errno;
     }
     if (media_written && !errno) errno = ENXIO;
+    ensure_door_unlocked();
 #ifdef _WIN32
     win32_finalize_release_locks();
 #endif
@@ -2314,6 +2416,7 @@ void bd_r_finalize ()
 	errno = saved_errno;
     }
     if (media_written && !errno) errno = ENXIO;
+    ensure_door_unlocked();
 #ifdef _WIN32
     win32_finalize_release_locks();
 #endif
@@ -2325,6 +2428,7 @@ void ram_reload ()
 { int saved_errno = errno;
     sigs_mask(SIGS_BLOCK);
     if (media_written && do_reload) media_reload();
+    ensure_door_unlocked();
 #ifdef _WIN32
     win32_finalize_release_locks();
 #endif
@@ -2352,6 +2456,16 @@ pwrite64_t poor_mans_setup (void *fd,off64_t leadout)
     if ((err=cmd.transport ()))
 	sperror ("PREVENT MEDIA REMOVAL",err),
 	exit (FATAL_START(errno));
+    door_locked = 1;
+    atexit (early_exit_unlock_atexit);
+    atsignals (early_signal_unlock);
+
+    // Best-effort initial SYNCHRONIZE CACHE (0x35) to clear stale drive pipeline
+    // state right after locking, matching ImgBurn and NativeScsi.
+    cmd[0] = 0x35;  // SYNCHRONIZE CACHE
+    cmd[9] = 0;
+    cmd.timeout(30);
+    (void)cmd.transport();
 
     handle_events(cmd);
 
@@ -2433,7 +2547,25 @@ pwrite64_t poor_mans_setup (void *fd,off64_t leadout)
 		    exit(FATAL_START(EMEDIUMTYPE)); 
 	    }
 	    if (is_dao && leadout)
-		minus_r_reserve_track(cmd,leadout);
+	    {	int res_err = minus_r_reserve_track(cmd,leadout);
+		if (res_err == 0)
+		{   if (opc_ran_before_reserve &&
+			opc_before_reserve_ms >= 0 &&
+			opc_before_reserve_ms < 1000)
+			(void)perform_opc_once(cmd, "SEND_OPC_POST_RESERVE");
+
+		    if ((err = wait_for_unit(cmd)))
+		    {   mark_transport_abort_if_needed(cmd, err);
+			exit(FATAL_START(errno ? (int)errno : ENXIO));
+		    }
+
+		    unsigned char init_bcap[12];
+		    cmd[0] = 0x5C;	// READ BUFFER CAPACITY
+		    cmd[8] = sizeof(init_bcap);
+		    cmd[9] = 0;
+		    (void)cmd.transport(READ, init_bcap, sizeof(init_bcap));
+		}
+	    }
 	    atexit (minus_r_finalize);
 	    if (next_wr_addr)
 	    {	atsignals (no_r_finalize);
