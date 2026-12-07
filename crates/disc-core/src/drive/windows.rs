@@ -2586,9 +2586,9 @@ fn finalize_post_sync_close<D: ScsiTransport>(
     run_close_cdb(d, &mmc::close_track(true, 1), cancel, true, poll_sleep, report_finalize)?;
     if query_disc_status_strict(d)? != Some(2) {
         run_close_cdb(d, &mmc::close_session(true), cancel, true, poll_sleep, report_finalize)?;
-    }
-    if query_disc_status_strict(d)? != Some(2) {
-        run_close_cdb(d, &mmc::finalize_disc(true), cancel, true, poll_sleep, report_finalize)?;
+        if query_disc_status_strict(d)? != Some(2) {
+            run_close_cdb(d, &mmc::finalize_disc(true), cancel, true, poll_sleep, report_finalize)?;
+        }
     }
     Ok(())
 }
