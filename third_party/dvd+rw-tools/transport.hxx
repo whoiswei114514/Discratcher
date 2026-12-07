@@ -20,6 +20,9 @@
 //   reject short DATA_OUT transfers on WRITE CDBs (0x2A/0xAA/0x2E).
 // - Reset Mode Page 0x05 via best-effort MODE SENSE(10) PC=10b (0x85) -> MODE SELECT(10)
 //   before applying DAO/Incremental Write Parameters, and emit opt-in [SETUP] hex traces.
+// - Discratcher Win64 patch (2026-12-07): make wait_for_unit() fail immediately on Win32
+//   transport failure (!cmd.last_io_ok(), e.g. Win32 121), SK=06 (UNIT ATTENTION bus reset),
+//   or SK=03 (MEDIUM ERROR, e.g. deferred 71 00 03 0C 00 during OPC / Lead-Out flush).
 //
 
 #if defined(__unix) || defined(__unix__)
@@ -2486,12 +2489,28 @@ static int wait_for_unit (Scsi_Command &cmd,volatile int *progress=NULL)
 	cmd[0] = 0;	// TEST UNIT READY
 	cmd[5] = 0;
 	if (!(err=cmd.transport ())) break;
+#ifdef _WIN32
+	if (!cmd.last_io_ok())
+	{   int saved_err = errno ? (int)errno : ENXIO;
+	    perror (":-( unable to TEST UNIT READY");
+	    errno = saved_err;
+	    return -1;
+	}
+#endif
 	// I wish I could test just for sense.valid, but (at least)
 	// hp dvd100i returns 0 in valid bit at this point:-( So I
 	// check for all bits...
 	if ((sense[0]&0x70)==0)
-	{   perror (":-( unable to TEST UNIT READY");
+	{   int saved_err = errno ? (int)errno : EIO;
+	    perror (":-( unable to TEST UNIT READY");
+	    errno = saved_err;
 	    return -1;
+	}
+	else if (err > 0 && ((err & 0xF0000) == 0x60000 || (err & 0xF0000) == 0x30000))
+	{   int saved_err = errno ? (int)errno : ENXIO;
+	    sperror ("TEST UNIT READY",err);
+	    errno = saved_err;
+	    return err;
 	}
 	else if (sense[12]==0x3A) // doesn't get any further than "no media"
 	    return err;

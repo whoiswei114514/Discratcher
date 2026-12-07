@@ -403,6 +403,11 @@
  *   and CDROM interface exclusive access) via win32_lock_and_isolate().
  * - Suppress periodic 0x5C READ BUFFER CAPACITY during Lead-In (LBA < 672) and
  *   honor DISCRATCHER_GROWISOFS_MAX_SECTORS strictly when test_write != 0.
+ *
+ * Discratcher Win64 patches (2026-12-07):
+ * - Preserve full ISO tracksize for RESERVE TRACK when DISCRATCHER_GROWISOFS_MAX_SECTORS
+ *   truncates Test Write, and disarm media_written on truncated completion so atexit
+ *   skips SYNC CACHE cleanly before handing off to tray reload.
  */
 #define PRINT_VERSION(cmd)	do {			\
     char *s=strrchr((cmd),'/');				\
@@ -567,6 +572,7 @@ int        win32_lock_and_isolate (void **p_ioctl_handle, int vol_crt_fd, int en
 off64_t    get_capacity		(void *fd);
 int        poor_man_rewritable	(void *fd,void *buf);
 float      get_buffer_stats	(void *fd);
+void       disarm_media_written	(void);
 
 /* simplified */
 struct iso_primary_descriptor {
@@ -2543,15 +2549,19 @@ int builtin_dd (int infd,int outfd,off64_t outoff)
     { unsigned int max_sec = parse_test_max_sectors_c ();
 	if (max_sec > 0)
 	{   off64_t max_bytes = (off64_t)max_sec * CD_BLOCK;
-	    if (tracksize == 0 || tracksize > max_bytes)
-		tracksize = max_bytes;
-	    progress.final = outoff + tracksize;
-	    max_ecc_blocks = (unsigned int)((tracksize + DVD_BLOCK - 1) / DVD_BLOCK);
+	    off64_t cap_bytes = (tracksize > 0 && tracksize < max_bytes) ? tracksize : max_bytes;
+	    /*
+	     * Keep tracksize at the full ISO length so poor_mans_setup / minus_r_reserve_track
+	     * reserves the full legal DAO track (>= 380,000 sectors, MMC-5 §4.3.5.2.3),
+	     * while capping progress.final and builtin_dd's write loop at max_ecc_blocks.
+	     */
+	    progress.final = outoff + cap_bytes;
+	    max_ecc_blocks = (unsigned int)((cap_bytes + DVD_BLOCK - 1) / DVD_BLOCK);
 	    { const char *tenv = getenv ("DISCRATCHER_GROWISOFS_TRACE");
 		if (tenv != NULL && tenv[0] != '\0' && strcmp (tenv, "0") != 0)
 		{   fprintf (stderr,
-			     "[SETUP] TEST_WRITE_CAP max_sectors=%u tracksize_bytes=%" LLD " max_ecc_blocks=%u\n",
-			     max_sec, tracksize, max_ecc_blocks);
+			     "[SETUP] TEST_WRITE_CAP max_sectors=%u reserve_bytes=%" LLD " cap_bytes=%" LLD " max_ecc_blocks=%u\n",
+			     max_sec, tracksize, cap_bytes, max_ecc_blocks);
 		    fflush (stderr);
 		}
 	    }
@@ -2783,7 +2793,10 @@ int builtin_dd (int infd,int outfd,off64_t outoff)
 	progress.current=outoff;
     }
     if (max_ecc_blocks > 0 && off >= max_ecc_blocks)
-	n = (reader_exit==0 || reader_exit==(unsigned int)-1)?0:(set_errno(reader_exit),-1);
+    {	n = (reader_exit==0 || reader_exit==(unsigned int)-1)?0:(set_errno(reader_exit),-1);
+	if (n == 0 && test_write)
+	    disarm_media_written ();
+    }
     else
 	n = (reader_exit==(unsigned int)-1)?0:(set_errno(reader_exit),-1);
 

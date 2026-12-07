@@ -13,6 +13,17 @@
  *   before Mode Page 0x05 setup and OPC.
  * - Replace 40 Hz 0x20408 WRITE+0x5C+0x4A storm with quiet 250ms 6-byte
  *   TEST UNIT READY polling and emit [SETUP] hex traces + test_write max_sectors.
+ *
+ * Discratcher Win64 patches (2026-12-07):
+ * - Drop redundant 0x00 TEST UNIT READY from poor_mans_pwrite64() 0x20408 loop
+ *   (sleep 250ms and directly retry WRITE(10) at 4 Hz, matching ImgBurn).
+ * - Clear media_written = 0 on ALL fatal WRITE failures so atexit finalize never
+ *   sends FLUSH CACHE (0x35) after a failed WRITE(10) (e.g. 03/0C/00).
+ * - Propagate strict wait_for_unit() / flush_cache() / OPC errors so mid-flush
+ *   transport timeouts, SK=06 resets, or deferred SK=03 errors exit non-zero.
+ * - Reserve full ISO track blocks in minus_r_reserve_track() even when
+ *   DISCRATCHER_GROWISOFS_MAX_SECTORS truncates Test Write, and expose
+ *   disarm_media_written() so truncated Test Write skips SYNC CACHE cleanly.
  */
 #ifndef _LARGEFILE_SOURCE
 #define _LARGEFILE_SOURCE
@@ -112,23 +123,23 @@ static inline int win32_env_flag(const char *name)
 }
 #endif
 
-static unsigned int parse_test_max_sectors(void)
+extern "C"
+void disarm_media_written (void)
 {
-    if (!test_write)
-	return 0;
-    const char *m_env = getenv("DISCRATCHER_GROWISOFS_MAX_SECTORS");
-    if (m_env == NULL || m_env[0] == '\0')
-	return 0;
-    char *endp = NULL;
-    unsigned long long v = strtoull(m_env, &endp, 10);
-    if (endp == m_env || *endp != '\0' || v == 0ULL)
-	return 0;
-    if (v < 16ULL)
-	v = 16ULL;
-    v = (v + 15ULL) & ~15ULL;
-    if (v > 0x7FFFFF00ULL)
-	v = 0x7FFFFF00ULL;
-    return (unsigned int)v;
+#ifdef _WIN32
+    if (media_written && win32_trace_mode() > 0)
+    {	DWORD saved_gle = GetLastError();
+	int saved_c_errno = *_errno();
+	LARGE_INTEGER qt;
+	win32_qpc_now(&qt);
+	fprintf (stderr, "[SETUP] +%" PRId64 "ms TEST_WRITE_MAX_SECTORS_DISARM_FLUSH\n",
+		 win32_qpc_since_epoch_ms(qt));
+	fflush (stderr);
+	*_errno() = saved_c_errno;
+	SetLastError(saved_gle);
+    }
+#endif
+    media_written = 0;
 }
 
 extern "C"
@@ -549,7 +560,7 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
   const unsigned char  *buff=(const unsigned char *)_buff;
   unsigned int		lba,nbl;
   int			retries=0,errcode;
-  int			busy_active=0,busy_tur_polls=0;
+  int			busy_active=0;
 #ifdef _WIN32
   LARGE_INTEGER		busy_qpc_t0 = { { 0, 0 } };
 #else
@@ -558,7 +569,9 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
   static int		leadin_drain=-1;
 
     if (foff&0x7FFF || size&0x7FFF)	// 32K block size
+    {	media_written = 0;
 	return (errno=EINVAL,-1);
+    }
 
     lba = (unsigned int)(foff/2048);
     nbl = (unsigned int)(size/2048);
@@ -736,8 +749,8 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 		int64_t since_ms = win32_qpc_since_epoch_ms(busy_qpc_t1);
 		int64_t busy_ms = win32_qpc_delta_ms(busy_qpc_t0, busy_qpc_t1);
 		fprintf (stderr,
-			 "[QPC +%" PRId64 "ms] BUSY_0x20408 LBA=%u(0x%x) waited=%" PRId64 "ms tur_polls=%d write_retries=%d\n",
-			 since_ms, lba, lba, busy_ms, busy_tur_polls, retries);
+			 "[QPC +%" PRId64 "ms] BUSY_0x20408 LBA=%u(0x%x) waited=%" PRId64 "ms tur_polls=0 write_retries=%d\n",
+			 since_ms, lba, lba, busy_ms, retries);
 		fflush (stderr);
 		*_errno() = saved_c_errno;
 		SetLastError(saved_gle);
@@ -749,8 +762,8 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 	{   if (busy_active)
 	    {	long busy_ms = (long)(getmsecs() - busy_start_ms);
 		fprintf (stderr,
-			 "[QPC] BUSY_0x20408 LBA=%u(0x%x) waited=%ldms tur_polls=%d write_retries=%d\n",
-			 lba, lba, busy_ms, busy_tur_polls, retries);
+			 "[QPC] BUSY_0x20408 LBA=%u(0x%x) waited=%ldms tur_polls=0 write_retries=%d\n",
+			 lba, lba, busy_ms, retries);
 		fflush (stderr);
 	    }
 	    break;
@@ -793,10 +806,10 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 #endif
 
 	if (errcode==0x20408)		// "LONG WRITE IN PROGRESS"
-	{   // Discratcher patch (2026-12-06): instead of re-sending 32 KB
-	    // WRITE(10) + 0x5C + 0x4A at ~40 Hz during Lead-In / WOPC busy
-	    // states, poll lightweight 6-byte TEST UNIT READY (0x00) every
-	    // 250ms and retry WRITE(10) only once TUR clears 0x20408/0x20407.
+	{   // Discratcher patch (2026-12-07): sleep 250ms (4 Hz) and directly
+	    // retry WRITE(10) without sending 0x00 TEST UNIT READY, 0x5C, or
+	    // 0x4A (MT1882N answers TUR with GOOD in 0.5ms even while WRITE(10)
+	    // is busy in 02/04/08, and ImgBurn retries WRITE(10) directly).
 	    if (!busy_active)
 	    {	busy_active = 1;
 #ifdef _WIN32
@@ -808,46 +821,9 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 	    if (leadin_drain > 0)
 		leadin_drain = -1;
 
-	    while (1)
-	    {	poll (NULL, 0, 250);
-		cmd[0] = 0;	// TEST UNIT READY (6-byte CDB)
-		cmd[5] = 0;	// Ensure CdbLength == 6!
-		cmd.timeout(60);
-		int tur_err = cmd.transport ();
-		busy_tur_polls++;
-#ifdef _WIN32
-		if (!cmd.last_io_ok() || (tur_err > 0 && (tur_err & 0xF0000) == 0x60000))
-		{   DWORD tur_gle = GetLastError();
-		    int tur_errno = *_errno();
-		    sperror ("TEST UNIT READY", tur_err);
-		    *_errno() = tur_errno;
-		    SetLastError (tur_gle);
-		    media_written = 0;
-		    return -1;
-		}
-#else
-		if (tur_err > 0 && (tur_err & 0xF0000) == 0x60000)
-		{   sperror ("TEST UNIT READY", tur_err);
-		    media_written = 0;
-		    return -1;
-		}
-#endif
-		if (tur_err == 0x20408 || tur_err == 0x20407 || tur_err == 0x20401)
-		{   if (busy_tur_polls >= 2400) // 600s safety bound
-		    {	errcode = tur_err;
-			goto write_failed;
-		    }
-		    continue;
-		}
-		if (tur_err != 0)
-		{   errcode = tur_err;
-		    goto write_failed;
-		}
-		break;
-	    }
-
-	    if (++retries > 2400)
+	    if (++retries > 2400) // 600s safety bound at 250ms cadence
 		goto write_failed;
+	    poll (NULL, 0, 250);
 	    continue;
 	}
 	else if (lba==0 && errcode==0x20401)	// "IN PROCESS OF BECOMING READY"
@@ -900,8 +876,8 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 	    int64_t since_ms = win32_qpc_since_epoch_ms(busy_qpc_t1);
 	    int64_t busy_ms = win32_qpc_delta_ms(busy_qpc_t0, busy_qpc_t1);
 	    fprintf (stderr,
-		     "[QPC +%" PRId64 "ms] BUSY_0x20408_FAIL LBA=%u(0x%x) waited=%" PRId64 "ms tur_polls=%d write_retries=%d err=0x%x\n",
-		     since_ms, lba, lba, busy_ms, busy_tur_polls, retries, (unsigned int)errcode);
+		     "[QPC +%" PRId64 "ms] BUSY_0x20408_FAIL LBA=%u(0x%x) waited=%" PRId64 "ms tur_polls=0 write_retries=%d err=0x%x\n",
+		     since_ms, lba, lba, busy_ms, retries, (unsigned int)errcode);
 	    fflush (stderr);
 	    *_errno() = saved_c_errno;
 	    SetLastError(saved_gle);
@@ -922,15 +898,10 @@ ssize_t poor_mans_pwrite64 (int fd,const void *_buff,size_t size,off64_t foff)
 #if 1	// safety net: leave DL sessions open and resumable...
 	if ((mmc_profile&0xFFFF)==0x2B && errcode!=0x52100) media_written=0;
 #endif
-	// Never issue automatic atexit FLUSH CACHE / CLOSE after a host
-	// transport error (e.g. Win32 121), short WRITE, or SK=06 UA reset.
-#ifdef _WIN32
-	if (!cmd.last_io_ok() || cmd.last_short_write() || (errcode > 0 && (errcode & 0xF0000) == 0x60000))
-	    media_written = 0;
-#else
-	if (errcode > 0 && (errcode & 0xF0000) == 0x60000)
-	    media_written = 0;
-#endif
+	// Never issue automatic atexit FLUSH CACHE / CLOSE after ANY fatal
+	// WRITE failure (including 03/0C/00 Medium Error, Win32 121 timeout,
+	// short WRITE, or SK=06 UA reset).
+	media_written = 0;
 	return -1;
     }
 
@@ -1789,7 +1760,8 @@ after_speed:
 	if ((err=cmd.transport())) do
 #endif
 	{   if (err==0x20407 || err==0x20408)
-	    {	wait_for_unit (cmd);
+	    {	if ((err = wait_for_unit (cmd)))
+		    exit(FATAL_START(errno ? (int)errno : ENXIO));
 		break;
 	    }
 	    if (err==0x17301)	// "POWER CALIBRATION AREA ALMOST FULL"
@@ -1797,9 +1769,17 @@ after_speed:
 	    			    "is almost full\n");
 		break;
 	    }
-	    sperror ("PERFORM OPC",err);
-	    if ((err&0x0FF00)==0x07300 && (err&0xF0000)!=0x10000)
-		exit(FATAL_START(errno));
+	    { int opc_err = errno ? (int)errno : ENXIO;
+	      sperror ("PERFORM OPC",err);
+	      errno = opc_err;
+	    }
+#ifdef _WIN32
+	    if (!cmd.last_io_ok())
+		exit(FATAL_START(errno ? (int)errno : ENXIO));
+#endif
+	    if ((err > 0 && ((err & 0xF0000) == 0x60000 || (err & 0xF0000) == 0x30000)) ||
+		((err&0x0FF00)==0x07300 && (err&0xF0000)!=0x10000))
+		exit(FATAL_START(errno ? (int)errno : ENXIO));
 	    /*
 	     * The rest of errors are ignored, most notably observed:
 	     * 0x52000, "INVALID COMMAND"		Panasonic LD-F321
@@ -1877,12 +1857,9 @@ static int minus_rw_quickgrow (Scsi_Command &cmd,off64_t size)
 
 static int minus_r_reserve_track (Scsi_Command &cmd,off64_t size)
 { int          err;
-  unsigned int blocks, max_sec;
+  unsigned int blocks;
 
     blocks = (unsigned int)(size/2048);
-    max_sec = parse_test_max_sectors();
-    if (max_sec > 0 && blocks > max_sec)
-	blocks = max_sec;
     if (is_dao)	dao_blocks = blocks;
     else	blocks += 15, blocks &= ~15;
 
@@ -1982,9 +1959,24 @@ static int flush_cache (Scsi_Command &cmd, int even_sync=1)
     cmd[1] = 0x02;		// "IMMED"
     cmd[9] = 0;
     if (!(err=cmd.transport()))
-	wait_for_unit (cmd);
+    {	if ((err = wait_for_unit (cmd)))
+	{   if (!errno) errno = ENXIO;
+	    return err;
+	}
+    }
     else
+    {	int saved_err = errno ? (int)errno : ENXIO;
 	sperror ("FLUSH CACHE",err);
+	errno = saved_err;
+	if (!even_sync)
+	    return err;
+#ifdef _WIN32
+	if (!cmd.last_io_ok())
+	    return err;
+#endif
+	if (err > 0 && ((err & 0xF0000) == 0x60000 || (err & 0xF0000) == 0x30000))
+	    return err;
+    }
 
     if (even_sync)		// Pioneer apparently needs this,
     {				// non-IMMED FLUSH that is...
@@ -1992,7 +1984,9 @@ static int flush_cache (Scsi_Command &cmd, int even_sync=1)
 	cmd[9] = 0;
 	if (is_dao) cmd.timeout (15*60);
 	if ((err=cmd.transport()))
-	{   sperror ("SYNCHRONOUS FLUSH CACHE",err);
+	{   int saved_err = errno ? (int)errno : ENXIO;
+	    sperror ("SYNCHRONOUS FLUSH CACHE",err);
+	    errno = saved_err;
 	    return err;
 	}
     }
@@ -2016,6 +2010,7 @@ void no_r_finalize ()
 	media_written = 0;
 	errno = EINTR;
     }
+    if (media_written && !errno) errno = ENXIO;
 #ifdef _WIN32
     win32_finalize_release_locks();
 #endif
@@ -2064,6 +2059,7 @@ void plus_rw_finalize ()
 
 	errno = saved_errno;
     }
+    if (media_written && !errno) errno = ENXIO;
 #ifdef _WIN32
     win32_finalize_release_locks();
 #endif
@@ -2089,6 +2085,7 @@ void bd_re_finalize ()
 
 	errno = saved_errno;
     }
+    if (media_written && !errno) errno = ENXIO;
 #ifdef _WIN32
     win32_finalize_release_locks();
 #endif
@@ -2153,6 +2150,7 @@ void plus_r_finalize ()
 
 	errno = saved_errno;
     }
+    if (media_written && !errno) errno = ENXIO;
 #ifdef _WIN32
     win32_finalize_release_locks();
 #endif
@@ -2196,6 +2194,7 @@ void minus_rw_finalize ()
 
 	errno = saved_errno;
     }
+    if (media_written && !errno) errno = ENXIO;
 #ifdef _WIN32
     win32_finalize_release_locks();
 #endif
@@ -2256,6 +2255,7 @@ void minus_r_finalize ()
 
 	errno = saved_errno;
     }
+    if (media_written && !errno) errno = ENXIO;
 #ifdef _WIN32
     win32_finalize_release_locks();
 #endif
@@ -2313,6 +2313,7 @@ void bd_r_finalize ()
 
 	errno = saved_errno;
     }
+    if (media_written && !errno) errno = ENXIO;
 #ifdef _WIN32
     win32_finalize_release_locks();
 #endif
