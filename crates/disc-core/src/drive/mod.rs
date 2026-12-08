@@ -278,7 +278,16 @@ fn decorate(mut v: Vec<OpticalDriveInfo>) -> Vec<OpticalDriveInfo> {
             }
         }
         d.image_sectors = match Media::of_type(&d.media_type) {
-            Some(m) if d.disc.burnable() => image_sectors_for(m, d.total_sectors),
+            Some(m) if d.disc.burnable() => {
+                let raw = image_sectors_for(m, d.total_sectors);
+                // Keep blank DVD-R images within the universal 2,295,104-sector safe margin
+                // (well inside GET PERFORMANCE end_lba and away from the extreme outer rim).
+                if d.media_type.trim() == "DVD-R" {
+                    raw.min(Media::Dvd.nominal_room())
+                } else {
+                    raw
+                }
+            }
             _ => 0,
         };
     }
@@ -567,9 +576,63 @@ pub mod mmc {
         [0x5A, 0, page & 0x3F, 0, 0, 0, 0, l[0], l[1], 0]
     }
 
+    /// MODE SENSE(10) requesting Page Control = 10b (factory default parameters).
+    pub fn mode_sense_10_defaults(page: u8, len: u16) -> [u8; 10] {
+        let l = len.to_be_bytes();
+        [0x5A, 0, 0x80 | (page & 0x3F), 0, 0, 0, 0, l[0], l[1], 0]
+    }
+
     pub fn mode_select_10(len: u16) -> [u8; 10] {
         let l = len.to_be_bytes();
         [0x55, 0x10, 0, 0, 0, 0, 0, l[0], l[1], 0]
+    }
+
+    pub fn get_configuration_feature(feature: u16, len: u16) -> [u8; 10] {
+        let f = feature.to_be_bytes();
+        let l = len.to_be_bytes();
+        [0x46, 0x02, f[0], f[1], 0, 0, 0, l[0], l[1], 0]
+    }
+
+    pub fn feature_0021_has_link_16(buf: &[u8]) -> bool {
+        if buf.len() < 16 || buf[8] != 0x00 || buf[9] != 0x21 {
+            return false;
+        }
+        let num_links = buf[15] as usize;
+        buf.get(16..16 + num_links).is_some_and(|links| links.contains(&16))
+    }
+
+    pub fn read_buffer_capacity() -> [u8; 10] {
+        [0x5C, 0, 0, 0, 0, 0, 0, 0, 12, 0]
+    }
+
+    pub fn parse_buffer_capacity(buf: &[u8]) -> Option<(u32, u32)> {
+        if buf.len() < 12 {
+            return None;
+        }
+        let total = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let blank = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        (total > 0).then_some((total, blank))
+    }
+
+    /// Rebuilds Mode Page 0x05 from a MODE SENSE(10) PC=10b defaults reply with a
+    /// zeroed 8-byte Mode Parameter Header so MODE SELECT(10) resets write parameters cleanly.
+    pub fn build_mode_page_05_reset(mode_sense_reply: &[u8]) -> Option<Vec<u8>> {
+        if mode_sense_reply.len() < 8 {
+            return None;
+        }
+        let bdl = u16::from_be_bytes([mode_sense_reply[6], mode_sense_reply[7]]) as usize;
+        let p = 8usize.checked_add(bdl)?;
+        if p + 2 > mode_sense_reply.len() || (mode_sense_reply[p] & 0x3F) != 0x05 {
+            return None;
+        }
+        let page_len = mode_sense_reply[p + 1] as usize;
+        if page_len < 6 || p + 2 + page_len > mode_sense_reply.len() {
+            return None;
+        }
+        let mut out = vec![0u8; 8 + 2 + page_len];
+        out[8..].copy_from_slice(&mode_sense_reply[p..p + 2 + page_len]);
+        out[8] = 0x05;
+        Some(out)
     }
 
     /// Rebuilds Mode Page 0x05 (Write Parameters) from a MODE SENSE(10) reply for
@@ -1023,6 +1086,27 @@ pub mod mmc {
             assert_eq!(sd[0], 0x08);
             assert_eq!(&sd[8..12], &2_297_887u32.to_be_bytes());
             assert_eq!(&sd[20..28], &[0, 0, 0x2B, 0x48, 0, 0, 0x03, 0xE8]);
+
+            assert_eq!(mode_sense_10_defaults(0x05, 64), [0x5A, 0, 0x85, 0, 0, 0, 0, 0, 64, 0]);
+            let mut reply_85 = vec![0u8; 64];
+            reply_85[8] = 0x85;
+            reply_85[9] = 0x32;
+            reply_85[10] = 0x41;
+            reply_85[11] = 0xC4;
+            reply_85[12] = 0x08;
+            let reset = build_mode_page_05_reset(&reply_85).unwrap();
+            assert_eq!(reset.len(), 60);
+            assert_eq!(&reset[0..8], &[0u8; 8]);
+            assert_eq!(&reset[8..13], &[0x05, 0x32, 0x41, 0xC4, 0x08]);
+
+            assert_eq!(get_configuration_feature(0x0021, 64), [0x46, 0x02, 0x00, 0x21, 0, 0, 0, 0, 64, 0]);
+            let feat_21 = [0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x11, 0x00, 0x21, 0x0D, 0x08, 0x01, 0x00, 0x07, 0x02, 0x01, 0x10];
+            assert!(feature_0021_has_link_16(&feat_21));
+            assert!(!feature_0021_has_link_16(&feat_21[..17]));
+
+            assert_eq!(read_buffer_capacity(), [0x5C, 0, 0, 0, 0, 0, 0, 0, 12, 0]);
+            let cap_reply = [0x00, 0x0A, 0x00, 0x00, 0x00, 0x0F, 0xF8, 0x00, 0x00, 0x0E, 0x78, 0x00];
+            assert_eq!(parse_buffer_capacity(&cap_reply), Some((1_046_528, 948_224)));
         }
     }
 }
@@ -1168,5 +1252,18 @@ mod tests {
         assert_eq!(d.disc, DiscUse::None);
         assert!(!d.disc.burnable());
         assert!(!d.rewritable);
+    }
+
+    #[test]
+    fn blank_dvdr_caps_image_sectors_at_safe_nominal_margin() {
+        let v = decorate(vec![OpticalDriveInfo {
+            media_present: true,
+            media_type: "DVD-R".into(),
+            is_blank: true,
+            total_sectors: 2_298_496,
+            ..Default::default()
+        }]);
+        assert_eq!(v[0].image_sectors, 2_295_104);
+        assert!(image_fits(v[0].image_sectors as u64, v[0].total_sectors as u64).is_ok());
     }
 }
