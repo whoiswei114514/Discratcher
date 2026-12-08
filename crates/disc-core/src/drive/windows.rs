@@ -7,9 +7,12 @@
 //! command macOS sends over IOKit.
 
 use super::{mmc, OpticalDriveInfo, TimedDrive, TimedRead};
+use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::ops::{Deref, DerefMut};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,8 +37,138 @@ const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
 /// Asks whether the medium changed, without reading the medium: the commands that do
 /// read it spin the drive up, and the page asks every three seconds.
 const IOCTL_STORAGE_CHECK_VERIFY: u32 = 0x002D_0801;
+const IOCTL_STORAGE_MCN_CONTROL: u32 = 0x002D_0944;
+const IOCTL_CDROM_EXCLUSIVE_ACCESS: u32 = 0x0002_C05C;
 const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
+const FSCTL_UNLOCK_VOLUME: u32 = 0x0009_001C;
 const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const EXCLUSIVE_ACCESS_LOCK_DEVICE: u32 = 1;
+const EXCLUSIVE_ACCESS_UNLOCK_DEVICE: u32 = 2;
+const CDROM_LOCK_IGNORE_VOLUME: u32 = 1;
+const CDROM_EXCLUSIVE_CALLER: &[u8] = b"Discratcher";
+
+#[repr(C)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const GUID_DEVINTERFACE_CDROM: Guid = Guid {
+    data1: 0x53f5_6308,
+    data2: 0xb6bf,
+    data3: 0x11d0,
+    data4: [0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b],
+};
+
+#[repr(C)]
+struct CdromExclusiveAccess {
+    request_type: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+struct CdromExclusiveLock {
+    access: CdromExclusiveAccess,
+    caller_name: [u8; 64],
+}
+
+#[link(name = "cfgmgr32")]
+extern "system" {
+    fn CM_Get_Device_Interface_List_SizeW(
+        pul_len: *mut u32,
+        interface_class_guid: *const Guid,
+        device_id: *const u16,
+        flags: u32,
+    ) -> u32;
+    fn CM_Get_Device_Interface_ListW(
+        interface_class_guid: *const Guid,
+        device_id: *const u16,
+        buffer: *mut u16,
+        buffer_len: u32,
+        flags: u32,
+    ) -> u32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentThread() -> HANDLE;
+    fn GetThreadPriority(thread: HANDLE) -> i32;
+    fn SetThreadPriority(thread: HANDLE, priority: i32) -> i32;
+}
+
+/// 4 KiB page-aligned heap buffer so `IOCTL_SCSI_PASS_THROUGH_DIRECT` never trips
+/// unaligned USB-BOT / Storport DMA bounce checks.
+struct AlignedBuffer {
+    ptr: *mut u8,
+    len: usize,
+    layout: Layout,
+}
+
+unsafe impl Send for AlignedBuffer {}
+
+impl AlignedBuffer {
+    fn new_zeroed(len: usize) -> Self {
+        let alloc_len = len.max(4096);
+        let layout = Layout::from_size_align(alloc_len, 4096).expect("valid aligned buffer layout");
+        let ptr = unsafe { alloc_zeroed(layout) };
+        if ptr.is_null() {
+            handle_alloc_error(layout);
+        }
+        Self { ptr, len, layout }
+    }
+
+    fn from_slice(src: &[u8]) -> Self {
+        let mut buf = Self::new_zeroed(src.len());
+        buf.as_mut_slice().copy_from_slice(src);
+        buf
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for AlignedBuffer {
+    fn drop(&mut self) {
+        unsafe { dealloc(self.ptr, self.layout) };
+    }
+}
+
+struct BurnThreadPriority {
+    thread: HANDLE,
+    previous: i32,
+    changed: bool,
+}
+
+impl BurnThreadPriority {
+    fn raise() -> Self {
+        const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+        const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+        let thread = unsafe { GetCurrentThread() };
+        let previous = unsafe { GetThreadPriority(thread) };
+        let changed = previous != THREAD_PRIORITY_ERROR_RETURN
+            && previous < THREAD_PRIORITY_ABOVE_NORMAL
+            && unsafe { SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL) } != 0;
+        Self { thread, previous, changed }
+    }
+}
+
+impl Drop for BurnThreadPriority {
+    fn drop(&mut self) {
+        if self.changed {
+            unsafe {
+                let _ = SetThreadPriority(self.thread, self.previous);
+            }
+        }
+    }
+}
 const SCSI_IOCTL_DATA_OUT: u8 = 0;
 const SCSI_IOCTL_DATA_IN: u8 = 1;
 const SCSI_IOCTL_DATA_UNSPECIFIED: u8 = 2;
@@ -154,6 +287,7 @@ fn command_name(op: u8) -> &'static str {
         0x55 => "MODE SELECT(10)",
         0x5A => "MODE SENSE(10)",
         0x5B => "CLOSE TRACK/SESSION",
+        0x5C => "READ BUFFER CAPACITY",
         0xA8 => "READ(12)",
         0xAC => "GET PERFORMANCE",
         0xB6 => "SET STREAMING",
@@ -693,7 +827,7 @@ enum DaoBurnError {
     Failed(String),
 }
 
-struct DaoTrayLock<'a>(&'a mut WinDrive);
+struct DaoTrayLock<'a>(&'a mut BurnHandle);
 
 impl Drop for DaoTrayLock<'_> {
     fn drop(&mut self) {
@@ -701,7 +835,180 @@ impl Drop for DaoTrayLock<'_> {
     }
 }
 
-fn open_locked_for_burn(drive_id: &str) -> Result<WinDrive, String> {
+fn cdrom_device_interface_path(drive_id: &str) -> Option<String> {
+    let target = device_number(drive_id)?;
+    let mut len = 0u32;
+    let cr = unsafe { CM_Get_Device_Interface_List_SizeW(&mut len, &GUID_DEVINTERFACE_CDROM, std::ptr::null(), 0) };
+    if cr != 0 || len <= 1 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    let cr = unsafe { CM_Get_Device_Interface_ListW(&GUID_DEVINTERFACE_CDROM, std::ptr::null(), buf.as_mut_ptr(), len, 0) };
+    if cr != 0 {
+        return None;
+    }
+    for slice in buf.split(|&c| c == 0) {
+        if slice.is_empty() {
+            continue;
+        }
+        let path = String::from_utf16_lossy(slice);
+        if device_number(&path) == Some(target) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn lock_cdrom_exclusive(h: HANDLE) -> bool {
+    let mut lock = CdromExclusiveLock {
+        access: CdromExclusiveAccess { request_type: EXCLUSIVE_ACCESS_LOCK_DEVICE, flags: 0 },
+        caller_name: [0u8; 64],
+    };
+    let n = CDROM_EXCLUSIVE_CALLER.len().min(lock.caller_name.len());
+    lock.caller_name[..n].copy_from_slice(&CDROM_EXCLUSIVE_CALLER[..n]);
+    for flags in [0u32, CDROM_LOCK_IGNORE_VOLUME] {
+        lock.access.flags = flags;
+        let mut got = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_CDROM_EXCLUSIVE_ACCESS,
+                &lock as *const CdromExclusiveLock as *const c_void,
+                std::mem::size_of::<CdromExclusiveLock>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut got,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn unlock_cdrom_exclusive(h: HANDLE) {
+    let unlock = CdromExclusiveAccess { request_type: EXCLUSIVE_ACCESS_UNLOCK_DEVICE, flags: 0 };
+    let mut got = 0u32;
+    let _ = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_CDROM_EXCLUSIVE_ACCESS,
+            &unlock as *const CdromExclusiveAccess as *const c_void,
+            std::mem::size_of::<CdromExclusiveAccess>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+}
+
+fn set_mcn_disable(h: HANDLE, disable: bool) -> bool {
+    let flag_u32 = u32::from(disable);
+    let mut got = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_MCN_CONTROL,
+            &flag_u32 as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        return true;
+    }
+    let flag_u8 = u8::from(disable);
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_MCN_CONTROL,
+            &flag_u8 as *const u8 as *const c_void,
+            std::mem::size_of::<u8>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    ok != 0
+}
+
+fn unlock_volume(h: HANDLE) {
+    let mut got = 0u32;
+    let _ = unsafe {
+        DeviceIoControl(
+            h,
+            FSCTL_UNLOCK_VOLUME,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+}
+
+/// Three-handle Windows burn lock matching ImgBurn: PnP interface (`IOCTL_CDROM_EXCLUSIVE_ACCESS`),
+/// MCN suppression handle (`IOCTL_STORAGE_MCN_CONTROL`), and volume lock/dismount (`\\.\G:`).
+struct BurnHandle {
+    drive: Option<WinDrive>,
+    _mcn_lock: Option<WinDrive>,
+    _vol_lock: Option<WinDrive>,
+    vol_locked: bool,
+    mcn_disabled: bool,
+    exclusive_locked: bool,
+    drive_owns_vol_lock: bool,
+}
+
+impl Deref for BurnHandle {
+    type Target = WinDrive;
+    fn deref(&self) -> &Self::Target {
+        self.drive.as_ref().expect("burn drive handle active")
+    }
+}
+
+impl DerefMut for BurnHandle {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.drive.as_mut().expect("burn drive handle active")
+    }
+}
+
+impl Drop for BurnHandle {
+    fn drop(&mut self) {
+        if let Some(vol) = self._vol_lock.take() {
+            if self.vol_locked {
+                unlock_volume(vol.h);
+            }
+            drop(vol);
+        }
+        if let Some(drive) = self.drive.take() {
+            if self.drive_owns_vol_lock && self.vol_locked {
+                unlock_volume(drive.h);
+            }
+            if self.exclusive_locked {
+                unlock_cdrom_exclusive(drive.h);
+            }
+            drop(drive);
+        }
+        if let Some(mcn) = self._mcn_lock.take() {
+            if self.mcn_disabled {
+                let _ = set_mcn_disable(mcn.h, false);
+            }
+            drop(mcn);
+        }
+    }
+}
+
+fn open_locked_for_burn(drive_id: &str) -> Result<BurnHandle, String> {
+    let mut vol_handle: Option<WinDrive> = None;
+    let mut vol_locked = false;
     if let Some(letter) = drive_letter(drive_id) {
         if let Ok(vol) = open_handle(&format!(r"\\.\{letter}"), DEVICE_ACCESS) {
             let mut got = 0u32;
@@ -719,28 +1026,76 @@ fn open_locked_for_burn(drive_id: &str) -> Result<WinDrive, String> {
                     )
                 };
                 if locked != 0 {
+                    vol_locked = true;
                     break;
                 }
                 if attempt < 2 {
                     std::thread::sleep(Duration::from_millis(200));
                 }
             }
-            unsafe {
-                DeviceIoControl(
-                    vol.h,
-                    FSCTL_DISMOUNT_VOLUME,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut got,
-                    std::ptr::null_mut(),
-                );
+            if vol_locked {
+                unsafe {
+                    DeviceIoControl(
+                        vol.h,
+                        FSCTL_DISMOUNT_VOLUME,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut got,
+                        std::ptr::null_mut(),
+                    );
+                }
             }
-            return Ok(vol);
+            vol_handle = Some(vol);
         }
     }
-    open_rw(drive_id)
+
+    let iface_path = cdrom_device_interface_path(drive_id);
+    let mut mcn_lock = iface_path
+        .as_deref()
+        .and_then(|p| open_handle(p, FILE_READ_ATTRIBUTES).ok());
+    let mcn_disabled = mcn_lock.as_ref().is_some_and(|m| set_mcn_disable(m.h, true));
+    if !mcn_disabled {
+        mcn_lock = None;
+    }
+
+    if let Some(iface) = iface_path.as_deref().and_then(|p| open_handle(p, DEVICE_ACCESS).ok()) {
+        let exclusive_locked = lock_cdrom_exclusive(iface.h);
+        return Ok(BurnHandle {
+            drive: Some(iface),
+            _mcn_lock: mcn_lock,
+            _vol_lock: vol_handle,
+            vol_locked,
+            mcn_disabled,
+            exclusive_locked,
+            drive_owns_vol_lock: false,
+        });
+    }
+
+    if let Some(vol) = vol_handle {
+        return Ok(BurnHandle {
+            drive: Some(vol),
+            _mcn_lock: mcn_lock,
+            _vol_lock: None,
+            vol_locked,
+            mcn_disabled,
+            exclusive_locked: false,
+            drive_owns_vol_lock: true,
+        });
+    }
+
+    let raw = open_rw(drive_id)?;
+    let exclusive_locked = lock_cdrom_exclusive(raw.h);
+    Ok(BurnHandle {
+        drive: Some(raw),
+        _mcn_lock: mcn_lock,
+        _vol_lock: None,
+        vol_locked: false,
+        mcn_disabled,
+        exclusive_locked,
+        drive_owns_vol_lock: false,
+    })
 }
 
 fn pick_dao_speed(d: &mut WinDrive, speed: u8, nominal_end_lba: u32) -> (u8, u32, u32, u32) {
@@ -799,6 +1154,67 @@ fn verify_written_spots(
     Ok(())
 }
 
+fn sleep_cancellable(cancel: &AtomicBool, dur: Duration) -> Result<(), DaoBurnError> {
+    let end = Instant::now() + dur;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DaoBurnError::Failed("已取消".into()));
+        }
+        let now = Instant::now();
+        if now >= end {
+            return Ok(());
+        }
+        std::thread::sleep((end - now).min(Duration::from_millis(50)));
+    }
+}
+
+/// Backs off during Lead-In or WOPC pauses without flooding USB-BOT with 200 Hz
+/// 64 KiB `WRITE(10)` retries; prefers `READ BUFFER CAPACITY (0x5C)` when active
+/// and `TEST UNIT READY` whenever `WRITE(10)` reported `02/04/08`.
+fn wait_for_write_buffer_ready(
+    d: &mut WinDrive,
+    buf_cap_live: bool,
+    force_tur: bool,
+    needed_bytes: u32,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<(), DaoBurnError> {
+    sleep_cancellable(cancel, Duration::from_millis(120))?;
+    let mut cap_buf = AlignedBuffer::new_zeroed(12);
+    let mut use_tur = force_tur || !buf_cap_live;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DaoBurnError::Failed("已取消".into()));
+        }
+        if Instant::now() >= deadline {
+            return Err(DaoBurnError::Failed("等待光驱写入缓冲区超时 (02/04/08)".into()));
+        }
+        if !use_tur {
+            match d.exec_with_timeout(&mmc::read_buffer_capacity(), Some(cap_buf.as_mut_slice()), 5) {
+                Ok(()) => {
+                    if let Some((_, blank)) = mmc::parse_buffer_capacity(cap_buf.as_slice()) {
+                        if blank >= needed_bytes {
+                            return Ok(());
+                        }
+                    }
+                    sleep_cancellable(cancel, Duration::from_millis(200))?;
+                }
+                Err(f) if f.in_progress() => sleep_cancellable(cancel, Duration::from_millis(250))?,
+                Err(_) => use_tur = true,
+            }
+        } else {
+            match d.exec_with_timeout(&TEST_UNIT_READY, None, 5) {
+                Ok(()) => return Ok(()),
+                Err(f) if f.in_progress() => sleep_cancellable(cancel, Duration::from_millis(250))?,
+                Err(_) => {
+                    sleep_cancellable(cancel, Duration::from_millis(200))?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
 /// Burns a blank single-layer `DVD-R` via direct SCSI MMC-5 Disc-at-Once (DAO).
 /// Returns `DaoBurnError::Unsupported` only before sending any `WRITE(10)` so callers can fall
 /// back to IMAPI2 safely.
@@ -811,7 +1227,11 @@ fn burn_dvdr_dao(
     on_progress: &(dyn Fn(f64, &str) + Send + Sync),
 ) -> Result<(), DaoBurnError> {
     const DAO_CHUNK_SECTORS: u32 = 32;
-    const WRITE_TIMEOUT_S: u32 = 180;
+    const WRITE_TIMEOUT_S: u32 = 300;
+    const POOL_COUNT: usize = 512;
+    const PREFILL_CHUNKS: usize = 128;
+    const LEADIN_GATE_SECTORS: u32 = 1024;
+    const FINALIZE_WAIT: Duration = Duration::from_secs(600);
 
     {
         let mut probe = open_rw(drive_id).map_err(DaoBurnError::Failed)?;
@@ -845,28 +1265,47 @@ fn burn_dvdr_dao(
         }
     }
 
-    let lock = DaoTrayLock(&mut d);
+    let mut lock = DaoTrayLock(&mut d);
     let _ = lock.0.exec(&mmc::prevent_medium_removal(true), None);
     let _ = lock.0.exec(&mmc::sync_cache(false), None);
 
     let (wrc, end_lba, read_kbps, write_kbps) = pick_dao_speed(lock.0, speed, reserve_sectors.saturating_sub(1));
-    let mut stream_desc = mmc::set_streaming_descriptor(wrc, end_lba, read_kbps, write_kbps);
-    if lock.0.exec_out(&mmc::set_streaming_cdb(stream_desc.len() as u16), &mut stream_desc, TIMEOUT_S).is_err() {
+    let mut stream_desc = AlignedBuffer::from_slice(&mmc::set_streaming_descriptor(wrc, end_lba, read_kbps, write_kbps));
+    if lock.0.exec_out(&mmc::set_streaming_cdb(28), stream_desc.as_mut_slice(), TIMEOUT_S).is_err() {
         let _ = lock.0.exec(&mmc::set_speed(write_kbps.min(u16::MAX as u32) as u16), None);
     }
     on_progress(0.0, &format!("写入速度 {}x", (write_kbps as f64 / 138.5).round() / 10.0));
 
-    let mut mp_buf = vec![0u8; 64];
+    let mut def_buf = AlignedBuffer::new_zeroed(64);
+    if lock.0.exec(&mmc::mode_sense_10_defaults(0x05, 64), Some(def_buf.as_mut_slice())).is_ok() {
+        if let Some(reset_vec) = mmc::build_mode_page_05_reset(def_buf.as_slice()) {
+            let mut reset_aligned = AlignedBuffer::from_slice(&reset_vec);
+            if let Ok(len) = u16::try_from(reset_vec.len()) {
+                let _ = lock.0.exec_out(&mmc::mode_select_10(len), reset_aligned.as_mut_slice(), TIMEOUT_S);
+            }
+        }
+    }
+
+    let mut feat_buf = AlignedBuffer::new_zeroed(64);
+    let has_link_16 = lock
+        .0
+        .exec(&mmc::get_configuration_feature(0x0021, 64), Some(feat_buf.as_mut_slice()))
+        .is_ok()
+        && mmc::feature_0021_has_link_16(feat_buf.as_slice());
+    let link_order = if has_link_16 { [true, false] } else { [false, true] };
+
+    let mut mp_buf = AlignedBuffer::new_zeroed(64);
     lock.0
-        .exec(&mmc::mode_sense_10(0x05, mp_buf.len() as u16), Some(&mut mp_buf[..]))
+        .exec(&mmc::mode_sense_10(0x05, 64), Some(mp_buf.as_mut_slice()))
         .map_err(|_| DaoBurnError::Unsupported)?;
     let mut dao_applied = false;
-    for with_link_size in [true, false] {
-        let Some(mut dao_page) = mmc::build_mode_page_05_dao(&mp_buf, with_link_size) else {
+    for with_link_size in link_order {
+        let Some(dao_page) = mmc::build_mode_page_05_dao(mp_buf.as_slice(), with_link_size) else {
             return Err(DaoBurnError::Unsupported);
         };
         let page_len = u16::try_from(dao_page.len()).map_err(|_| DaoBurnError::Unsupported)?;
-        if lock.0.exec_out(&mmc::mode_select_10(page_len), &mut dao_page, TIMEOUT_S).is_ok() {
+        let mut aligned_page = AlignedBuffer::from_slice(&dao_page);
+        if lock.0.exec_out(&mmc::mode_select_10(page_len), aligned_page.as_mut_slice(), TIMEOUT_S).is_ok() {
             dao_applied = true;
             break;
         }
@@ -875,13 +1314,14 @@ fn burn_dvdr_dao(
         return Err(DaoBurnError::Unsupported);
     }
 
-    let mut check_buf = vec![0u8; 64];
+    let mut check_buf = AlignedBuffer::new_zeroed(64);
     lock.0
-        .exec(&mmc::mode_sense_10(0x05, check_buf.len() as u16), Some(&mut check_buf[..]))
+        .exec(&mmc::mode_sense_10(0x05, 64), Some(check_buf.as_mut_slice()))
         .map_err(|_| DaoBurnError::Unsupported)?;
-    let bdl = u16::from_be_bytes([check_buf[6], check_buf[7]]) as usize;
+    let check_slice = check_buf.as_slice();
+    let bdl = u16::from_be_bytes([check_slice[6], check_slice[7]]) as usize;
     let p = 8 + bdl;
-    let dao_ok = check_buf
+    let dao_ok = check_slice
         .get(p + 2)
         .is_some_and(|v| (v & 0x10) == 0 && (v & 0x0F) == 2);
     if !dao_ok {
@@ -904,8 +1344,17 @@ fn burn_dvdr_dao(
         Err(f) => return Err(DaoBurnError::Failed(f.text(0x53))),
     }
 
+    let mut init_cap = AlignedBuffer::new_zeroed(12);
+    let _ = lock.0.exec_with_timeout(&mmc::read_buffer_capacity(), Some(init_cap.as_mut_slice()), 5);
+
     on_progress(0.0, "写入数据");
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, Vec<u8>), String>>(256);
+    let chunk_cap = DAO_CHUNK_SECTORS as usize * 2048;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, usize, AlignedBuffer), String>>(POOL_COUNT);
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<AlignedBuffer>(POOL_COUNT);
+    for _ in 0..POOL_COUNT {
+        let _ = recycle_tx.send(AlignedBuffer::new_zeroed(chunk_cap));
+    }
+
     let reader_stop = Arc::new(AtomicBool::new(false));
     let reader_thread = {
         let reader_stop = reader_stop.clone();
@@ -913,12 +1362,15 @@ fn burn_dvdr_dao(
             let mut reader = BufReader::with_capacity(4 << 20, file);
             let mut lba = 0u32;
             while lba < reserve_sectors && !reader_stop.load(Ordering::Relaxed) {
+                let Ok(mut chunk) = recycle_rx.recv() else {
+                    return;
+                };
                 let blocks = DAO_CHUNK_SECTORS.min(reserve_sectors - lba);
                 let bytes = blocks as usize * 2048;
-                let mut chunk = vec![0u8; bytes];
+                let dst = &mut chunk.as_mut_slice()[..bytes];
                 let mut filled = 0usize;
                 while filled < bytes {
-                    match reader.read(&mut chunk[filled..bytes]) {
+                    match reader.read(&mut dst[filled..bytes]) {
                         Ok(0) => break,
                         Ok(n) => filled += n,
                         Err(e) => {
@@ -927,7 +1379,10 @@ fn burn_dvdr_dao(
                         }
                     }
                 }
-                if tx.send(Ok((blocks, chunk))).is_err() {
+                if filled < bytes {
+                    dst[filled..bytes].fill(0);
+                }
+                if tx.send(Ok((blocks, bytes, chunk))).is_err() {
                     return;
                 }
                 lba += blocks;
@@ -935,39 +1390,132 @@ fn burn_dvdr_dao(
         })
     };
 
-    let write_res: Result<(), DaoBurnError> = (|| {
+    let total_chunks = reserve_sectors.div_ceil(DAO_CHUNK_SECTORS) as usize;
+    let want_prefill = PREFILL_CHUNKS.min(total_chunks);
+    let mut prefill: VecDeque<(u32, usize, AlignedBuffer)> = VecDeque::with_capacity(want_prefill);
+    let mut prefill_err: Option<DaoBurnError> = None;
+    while prefill.len() < want_prefill {
+        if cancel.load(Ordering::Relaxed) {
+            prefill_err = Some(DaoBurnError::Failed("已取消".into()));
+            break;
+        }
+        match rx.recv() {
+            Ok(Ok(item)) => prefill.push_back(item),
+            Ok(Err(e)) => {
+                prefill_err = Some(DaoBurnError::Failed(e));
+                break;
+            }
+            Err(_) => {
+                prefill_err = Some(DaoBurnError::Failed("镜像读取线程意外结束".into()));
+                break;
+            }
+        }
+    }
+
+    let write_res: Result<(), DaoBurnError> = if let Some(err) = prefill_err {
+        Err(err)
+    } else {
+        let _prio = BurnThreadPriority::raise();
         let mut last_report = Instant::now() - Duration::from_secs(1);
         let mut lba = 0u32;
+        let mut buf_cap_live = false;
+        let mut cap_buf = AlignedBuffer::new_zeroed(12);
+        let mut loop_res: Result<(), DaoBurnError> = Ok(());
+
         while lba < reserve_sectors {
             if cancel.load(Ordering::Relaxed) {
                 let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
-                return Err(DaoBurnError::Failed("已取消".into()));
+                loop_res = Err(DaoBurnError::Failed("已取消".into()));
+                break;
             }
-            let (blocks, mut chunk) = match rx.recv() {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(e)) => return Err(DaoBurnError::Failed(e)),
-                Err(_) => return Err(DaoBurnError::Failed("镜像读取线程意外结束".into())),
+            let (blocks, bytes, mut chunk) = if let Some(item) = prefill.pop_front() {
+                item
+            } else {
+                match rx.recv() {
+                    Ok(Ok(item)) => item,
+                    Ok(Err(e)) => {
+                        loop_res = Err(DaoBurnError::Failed(e));
+                        break;
+                    }
+                    Err(_) => {
+                        loop_res = Err(DaoBurnError::Failed("镜像读取线程意外结束".into()));
+                        break;
+                    }
+                }
             };
+
             let cdb = mmc::write10(lba, blocks as u16);
             let retry_deadline = Instant::now() + Duration::from_secs(WRITE_TIMEOUT_S as u64);
+
+            if lba > 0 && lba < LEADIN_GATE_SECTORS && buf_cap_live {
+                match lock.0.exec_with_timeout(&mmc::read_buffer_capacity(), Some(cap_buf.as_mut_slice()), 5) {
+                    Ok(()) => {
+                        if let Some((_, blank)) = mmc::parse_buffer_capacity(cap_buf.as_slice()) {
+                            if blank < bytes as u32 {
+                                if let Err(e) = wait_for_write_buffer_ready(lock.0, true, false, bytes as u32, cancel, retry_deadline) {
+                                    loop_res = Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(f) if f.in_progress() => {
+                        if let Err(e) = wait_for_write_buffer_ready(lock.0, true, false, bytes as u32, cancel, retry_deadline) {
+                            loop_res = Err(e);
+                            break;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
-                    return Err(DaoBurnError::Failed("已取消".into()));
+                    loop_res = Err(DaoBurnError::Failed("已取消".into()));
+                    break;
                 }
                 // Sent once, never repeated on UNIT ATTENTION: after a bus reset or a disc
                 // change the drive may have dropped the track it was writing.
-                match lock.0.exec_dir_once(&cdb, SCSI_IOCTL_DATA_OUT, Some(&mut chunk), WRITE_TIMEOUT_S) {
+                match lock.0.exec_dir_once(&cdb, SCSI_IOCTL_DATA_OUT, Some(&mut chunk.as_mut_slice()[..bytes]), WRITE_TIMEOUT_S) {
                     Ok(()) => break,
                     Err(f) if f.in_progress() => {
                         if Instant::now() >= retry_deadline {
-                            return Err(DaoBurnError::Failed(f.text(0x2A)));
+                            loop_res = Err(DaoBurnError::Failed(format!(
+                                "{} (LBA {lba}/{reserve_sectors}, {:.1}%)",
+                                f.text(0x2A),
+                                (lba as f64 * 100.0 / reserve_sectors as f64).clamp(0.0, 100.0)
+                            )));
+                            break;
                         }
-                        std::thread::sleep(Duration::from_millis(5));
+                        if let Err(e) = wait_for_write_buffer_ready(lock.0, buf_cap_live, true, bytes as u32, cancel, retry_deadline) {
+                            loop_res = Err(e);
+                            break;
+                        }
                     }
-                    Err(f) => return Err(DaoBurnError::Failed(f.text(0x2A))),
+                    Err(f) => {
+                        loop_res = Err(DaoBurnError::Failed(format!(
+                            "{} (LBA {lba}/{reserve_sectors}, {:.1}%)",
+                            f.text(0x2A),
+                            (lba as f64 * 100.0 / reserve_sectors as f64).clamp(0.0, 100.0)
+                        )));
+                        break;
+                    }
                 }
             }
+            if loop_res.is_err() {
+                break;
+            }
+
+            if lba == 0
+                && lock.0.exec_with_timeout(&mmc::read_buffer_capacity(), Some(cap_buf.as_mut_slice()), 5).is_ok()
+            {
+                if let Some((total, blank)) = mmc::parse_buffer_capacity(cap_buf.as_slice()) {
+                    buf_cap_live = total > 0 && blank > 0 && blank <= total;
+                }
+            }
+
+            let _ = recycle_tx.send(chunk);
             lba += blocks;
             if last_report.elapsed() >= Duration::from_millis(500) || lba >= reserve_sectors {
                 last_report = Instant::now();
@@ -975,29 +1523,31 @@ fn burn_dvdr_dao(
                 on_progress(pct, "写入数据");
             }
         }
-        Ok(())
-    })();
+        loop_res
+    };
 
     reader_stop.store(true, Ordering::Relaxed);
+    drop(prefill);
+    drop(recycle_tx);
     drop(rx);
     let _ = reader_thread.join();
     write_res?;
 
     on_progress(99.0, "封盘");
     match lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 60) {
-        Ok(()) => lock.0.wait_ready(cancel, true, Duration::from_secs(300)).map_err(DaoBurnError::Failed)?,
+        Ok(()) => lock.0.wait_ready(cancel, true, FINALIZE_WAIT).map_err(DaoBurnError::Failed)?,
         Err(f) if f.is_invalid_command() => {
-            lock.0.exec_with_timeout(&mmc::sync_cache(false), None, 300)
+            lock.0.exec_with_timeout(&mmc::sync_cache(false), None, 600)
                 .map_err(|e| DaoBurnError::Failed(e.text(0x35)))?;
         }
-        Err(f) if f.in_progress() => lock.0.wait_ready(cancel, true, Duration::from_secs(300)).map_err(DaoBurnError::Failed)?,
+        Err(f) if f.in_progress() => lock.0.wait_ready(cancel, true, FINALIZE_WAIT).map_err(DaoBurnError::Failed)?,
         Err(f) => return Err(DaoBurnError::Failed(f.text(0x35))),
     }
 
     if lock.0.disc_status() != Some(2) {
         match lock.0.exec_with_timeout(&mmc::close_session(true), None, 60) {
-            Ok(()) => lock.0.wait_ready(cancel, true, Duration::from_secs(300)).map_err(DaoBurnError::Failed)?,
-            Err(f) if f.in_progress() => lock.0.wait_ready(cancel, true, Duration::from_secs(300)).map_err(DaoBurnError::Failed)?,
+            Ok(()) => lock.0.wait_ready(cancel, true, FINALIZE_WAIT).map_err(DaoBurnError::Failed)?,
+            Err(f) if f.in_progress() => lock.0.wait_ready(cancel, true, FINALIZE_WAIT).map_err(DaoBurnError::Failed)?,
             Err(f) if f.is_invalid_command() || (f.win32.is_none() && f.sense_key == 0x05 && matches!(f.asc, 0x2C | 0x72)) => {}
             Err(f) => return Err(DaoBurnError::Failed(f.text(0x5B))),
         }
