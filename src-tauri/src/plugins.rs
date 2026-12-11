@@ -930,10 +930,11 @@ fn extract_zip_to_staging(zip_path: &Path, stage_dir: &Path) -> Result<PathBuf, 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
         let Some(rel_path) = entry.enclosed_name() else {
-            return Err(format!(
-                "Plugin archive contains unsafe path: {}",
-                entry.name()
-            ));
+            let bad_name = entry
+                .name()
+                .map(|n| n.into_owned())
+                .unwrap_or_else(|_| format!("entry#{i}"));
+            return Err(format!("Plugin archive contains unsafe path: {bad_name}"));
         };
         total_uncompressed = total_uncompressed.saturating_add(entry.size());
         if total_uncompressed > MAX_ARCHIVE_BYTES {
