@@ -5,7 +5,7 @@
 //! `artwork`). That is the solve grid's frame too, so a picture on a position at 0° burns
 //! exactly as the same layer does on the carve page.
 
-use super::model3d::{Crop, CropMode, CropSide, Item, MaskChannel, Position, Scene};
+use super::model3d::{Crop, CropMode, CropSide, Item, MaskChannel, Position, Scene, SceneImage};
 use super::turntable::turn;
 use crate::artwork::{Composition, Layer, Picture as ArtworkPicture};
 use crate::preset::DiscGeometryPreset;
