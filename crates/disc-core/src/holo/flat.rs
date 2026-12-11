@@ -90,15 +90,24 @@ pub fn frame_targets(layer: &Layer, phi_rad: f64, n: usize, preset: &DiscGeometr
         .collect())
 }
 
+/// Load each frame of an animated `SceneImage` as an independent [`Composition`] preserving
+/// per-frame placement, toning, and ring geometry.
+pub fn load_frame_compositions(image: &SceneImage, max_edge: Option<u32>) -> Result<Vec<Composition>, String> {
+    image
+        .all_frames()
+        .map(|layer| Composition::load(std::slice::from_ref(layer), max_edge))
+        .collect()
+}
+
 /// Every position's pictures, read with their long edge cut to `max_edge` when given.
 pub fn pictures(positions: &[Position], max_edge: Option<u32>) -> Result<Vec<Picture>, String> {
     let mut out = vec![];
     for (at, pos) in positions.iter().enumerate() {
         for (rank, it) in pos.items.iter().enumerate() {
             // An animation is solved with the models (`turntable`), not carved flat; on a
-            // spinning position, which solves no animation, it is carved as its first frame.
+            // spinning position without advanced animation flags, it falls back to carving frame 0 flat.
             if let Item::Picture(p) = it {
-                if p.animated() && !pos.spin {
+                if p.animated() && (!pos.spin || p.uses_advanced_animation()) {
                     continue;
                 }
                 let picture = composition(std::slice::from_ref(&p.layer), max_edge)?;
@@ -367,7 +376,12 @@ mod tests {
     }
 
     fn image(path: &str) -> SceneImage {
-        SceneImage { id: "i".into(), name: "p".into(), width: 64, height: 64, colour: false, exposure: None, frames: vec![], tilt_deg: 0.0, layer: Layer { path: path.into(), size: 0.8, ..Layer::plain() } }
+        SceneImage {
+            id: "i".into(), name: "p".into(), width: 64, height: 64, colour: false, exposure: None, frames: vec![], tilt_deg: 0.0,
+            multiplex: Default::default(), strip_width_mm: None, suppression: None, spin: false,
+            colour_solver: Default::default(), dead_zone_fill: Default::default(), source_key: None,
+            layer: Layer { path: path.into(), size: 0.8, ..Layer::plain() },
+        }
     }
 
     fn solve(scene: &Scene) -> turntable::Solution {

@@ -28,6 +28,7 @@ import {
   AmbientLight,
   BufferGeometry,
   CircleGeometry,
+  ClampToEdgeWrapping,
   Color,
   type ColorSpace,
   Euler,
@@ -54,11 +55,14 @@ import {
   PerspectiveCamera,
   Plane,
   Raycaster,
+  RepeatWrapping,
   RingGeometry,
   Scene,
   ShaderMaterial,
   LinearSRGBColorSpace,
   ShadowMaterial,
+  SRGBColorSpace,
+  Texture,
   Uint32BufferAttribute,
   Vector2,
   Vector3,
@@ -180,6 +184,7 @@ const props = defineProps<{
   /** Draw the eye colour pictures are solved for, as a camera above the disc. */
   showEye: boolean
   distanceMm: number
+  eyeOffsetMm?: [number, number]
   previewT: number
   /** The flat positions' pictures, and their thumbnails by path. */
   images: Picture[]
@@ -193,6 +198,8 @@ const props = defineProps<{
   groupIds: string[]
   /** What the zones on the disc show. */
   zones: ZoneKind
+  /** Override whether the usability zone overlay uses full-angle spin rings. */
+  zonesSpin?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -267,6 +274,7 @@ let lastFrameMs = 0
 type ObjectEntry = { mesh: Mesh; ghost: Mesh; wrapper: Group; path: string }
 const objectMeshes = new Map<string, ObjectEntry>()
 const geometryCache = new Map<string, BufferGeometry>()
+const textureCache = new Map<string, Texture>()
 const matPos = new Matrix4()
 const matNeg = new Matrix4()
 const matT = new Matrix4()
@@ -506,12 +514,13 @@ function updateZones() {
   const u = (usabilityMesh?.material as ShaderMaterial | undefined)?.uniforms
   if (!u) return
   ;(u.lamp.value as Vector3).set(...props.lampMm)
+  ;(u.eyeOffset.value as Vector2).set(...(props.eyeOffsetMm ?? [0, 0]))
   u.distance.value = props.distanceMm
   u.kind.value = ZONE_KIND_VALUE[props.zones]
   u.inner.value = pictureInner()
   u.outer.value = props.outerRadiusMm
   const here = currentPosition()
-  u.spin.value = here?.spin ? 1 : 0
+  u.spin.value = (props.zonesSpin ?? here?.spin) ? 1 : 0
   u.lookRad.value = MathUtils.degToRad(spinLookDeg(props.lampMm))
   if (usabilityMesh) usabilityMesh.visible = true
   const left = turnLeft()
@@ -565,11 +574,54 @@ function getOrCreateGeometry(path: string, data: DisplayMeshData): BufferGeometr
   geo = new BufferGeometry()
   geo.setAttribute('position', new Float32BufferAttribute(data.positions, 3))
   geo.setAttribute('normal', new Float32BufferAttribute(data.normals, 3))
+  const vCount = data.positions.length / 3
+  if (data.uvs && data.uvs.length === vCount * 2) {
+    geo.setAttribute('uv', new Float32BufferAttribute(data.uvs, 2))
+  }
+  if (data.colors && data.colors.length === data.positions.length) {
+    geo.setAttribute('color', new Float32BufferAttribute(data.colors, 3))
+  }
   geo.setIndex(new Uint32BufferAttribute(data.indices, 1))
   geo.computeBoundingSphere()
   geo.computeBoundingBox()
   geometryCache.set(path, geo)
   return geo
+}
+
+function getOrCreateTexture(path: string, data: DisplayMeshData): Texture | null {
+  if (!data.atlasPng || data.atlasPng.byteLength === 0) return null
+  const existing = textureCache.get(path)
+  if (existing) return existing
+  const tex = new Texture()
+  tex.flipY = false
+  tex.colorSpace = SRGBColorSpace
+  tex.wrapS = tex.wrapT = data.singleTextureRepeat ? RepeatWrapping : ClampToEdgeWrapping
+  textureCache.set(path, tex)
+  const blob = new Blob([new Uint8Array(data.atlasPng)], { type: 'image/png' })
+  if (typeof createImageBitmap === 'function') {
+    void createImageBitmap(blob)
+      .then((bmp) => {
+        if (textureCache.get(path) !== tex) {
+          bmp.close()
+          return
+        }
+        tex.image = bmp
+        tex.needsUpdate = true
+      })
+      .catch(() => {})
+  } else {
+    const url = URL.createObjectURL(blob)
+    const img = new Image()
+    img.onload = () => {
+      URL.revokeObjectURL(url)
+      if (textureCache.get(path) !== tex) return
+      tex.image = img
+      tex.needsUpdate = true
+    }
+    img.onerror = () => URL.revokeObjectURL(url)
+    img.src = url
+  }
+  return tex
 }
 
 watch(themeTick, () => applyThemeColors())
@@ -596,20 +648,45 @@ function updateObjectMaterials() {
   for (const [id, entry] of objectMeshes) {
     const mat = entry.mesh.material as MeshStandardMaterial
     const selected = id === props.selectedId
+    const obj = props.objects.find((o) => o.id === id)
+    const data = obj ? props.meshes.get(obj.path) : undefined
     // Another position's objects are only there to be kept clear of.
-    const here = props.objects.find((o) => o.id === id)?.positionId === props.positionId
+    const here = obj?.positionId === props.positionId
     mat.transparent = !here
     mat.opacity = here ? 1 : 0.22
     mat.depthWrite = here
     entry.mesh.castShadow = here
-    if (selected) {
-      mat.color.setHex(themeColor('--oc-3d-model-selected'))
-      mat.emissive.setHex(themeColor('--oc-accent'))
-      mat.emissiveIntensity = 0.18
+
+    const useColor = !!data?.hasColor
+    const tex = useColor && data?.atlasPng ? getOrCreateTexture(entry.path, data) : null
+    const prevVertexColors = mat.vertexColors
+    const prevHasMap = !!mat.map
+    if (useColor) {
+      mat.vertexColors = !!data?.colors
+      mat.map = tex
+      mat.color.setHex(0xffffff)
+      if (selected) {
+        mat.emissive.setHex(themeColor('--oc-accent'))
+        mat.emissiveIntensity = 0.18
+      } else {
+        mat.emissive.setHex(0)
+        mat.emissiveIntensity = 0
+      }
     } else {
-      mat.color.setHex(themeColor('--oc-3d-model-rest'))
-      mat.emissive.setHex(0)
-      mat.emissiveIntensity = 0
+      mat.vertexColors = false
+      mat.map = null
+      if (selected) {
+        mat.color.setHex(themeColor('--oc-3d-model-selected'))
+        mat.emissive.setHex(themeColor('--oc-accent'))
+        mat.emissiveIntensity = 0.18
+      } else {
+        mat.color.setHex(themeColor('--oc-3d-model-rest'))
+        mat.emissive.setHex(0)
+        mat.emissiveIntensity = 0
+      }
+    }
+    if (mat.vertexColors !== prevVertexColors || !!mat.map !== prevHasMap) {
+      mat.needsUpdate = true
     }
   }
 }
@@ -727,6 +804,21 @@ function syncObjects() {
     if (!props.positions.some((p) => p.id === id)) {
       g.removeFromParent()
       positionGroups.delete(id)
+    }
+  }
+  const activePaths = new Set(props.objects.map((o) => o.path))
+  for (const [path, geo] of geometryCache) {
+    if (!activePaths.has(path)) {
+      geo.dispose()
+      geometryCache.delete(path)
+    }
+  }
+  for (const [path, tex] of textureCache) {
+    if (!activePaths.has(path)) {
+      const img = tex.image as { close?: () => void } | undefined
+      if (img && typeof img.close === 'function') img.close()
+      tex.dispose()
+      textureCache.delete(path)
     }
   }
   turnGroups()
@@ -1859,7 +1951,7 @@ onMounted(() => {
   eyeCamera = createEyeCamera()
   eyeFade = props.showEye ? 1 : 0
   eyeCamera.fade(eyeFade)
-  eyeCamera.place(props.distanceMm)
+  eyeCamera.place(props.distanceMm, props.eyeOffsetMm)
   scene!.add(eyeCamera.group)
   ensureDropIndicator()
   applyThemeColors()
@@ -1884,10 +1976,10 @@ watch(() => [props.positions, props.positionId, props.thumbnails], () => {
   updateZones()
   syncPictures()
 }, { deep: true })
-watch(() => [props.lampMm, props.distanceMm, props.zones], () => {
+watch(() => [props.lampMm, props.distanceMm, props.eyeOffsetMm, props.zones, props.zonesSpin], () => {
   updateZones()
   syncLamp()
-  eyeCamera?.place(props.distanceMm)
+  eyeCamera?.place(props.distanceMm, props.eyeOffsetMm)
 }, { deep: true })
 /** Shown, the eye's camera is brought into view when it is out of it: back and to the side, disc and camera together. */
 watch(() => props.showEye, (on) => {
@@ -1957,6 +2049,12 @@ onBeforeUnmount(() => {
     geo.dispose()
   }
   geometryCache.clear()
+  for (const tex of textureCache.values()) {
+    const img = tex.image as { close?: () => void } | undefined
+    if (img && typeof img.close === 'function') img.close()
+    tex.dispose()
+  }
+  textureCache.clear()
   ringLineMats.forEach((m) => m.dispose())
   discBaseMat?.dispose()
   shadowMat?.dispose()
@@ -2045,7 +2143,8 @@ function portraits(px: number, look: SimulatedLook | null): { design: HTMLCanvas
       sim.setTables(look.tables)
       sim.setRing(look.innerRadiusMm, look.outerRadiusMm)
       sim.group.rotation.set(0, 0, MathUtils.degToRad(look.turnDeg))
-      sim.aim([0, 0, look.distanceMm], look.lampMm)
+      const [ox, oy] = look.eyeOffsetMm ?? [0, 0]
+      sim.aim([ox, oy, look.distanceMm], look.lampMm)
       const stage = new Scene()
       stage.add(sim.group)
       simulated = shoot(stage)

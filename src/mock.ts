@@ -343,6 +343,20 @@ export async function call(cmd: string, a: Record<string, any>): Promise<unknown
       throw '这个文件夹不是设计'
     }
     case 'cache_iso_path': return `/cache/${a.name}`
+    case 'holo_sync_live_scene': return null
+    case 'bridge_status':
+      return {
+        running: false,
+        port: 47821,
+        bridgeUrl: 'http://127.0.0.1:47821',
+        mcpUrl: 'http://127.0.0.1:47821/mcp',
+        bridgeFile: null,
+        linkedKeys: [],
+        lastError: null,
+      }
+    case 'plugins_list':
+    case 'plugin_file_importers':
+      return []
     case 'burn_iso_to_drive':
       stop = false
       for (let p = 0; p <= 100; p += 4) {

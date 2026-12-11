@@ -6,6 +6,7 @@
     </div>
     <div v-if="models.length > 1" class="small muted">{{ t('holo.pickedModels', { n: models.length }) }}</div>
     <UiSegmented :model-value="model.mode" :options="modeOptions" @update:model-value="setMode($event as HoloMode)" />
+    <UiSegmented :model-value="model.colour ? 'colour' : 'mono'" :options="colourOptions" @update:model-value="setColour($event === 'colour')" />
     <!-- Kept per position: its models are solved together. -->
     <UiSlider
       :model-value="neutral"
@@ -173,10 +174,19 @@ const modeOptions = computed<UiSelectOption[]>(() => [
   { value: 'real', label: t('holo.calcModeReal') },
   { value: 'transform', label: t('holo.calcModeTransform') },
 ])
+const colourOptions = computed<UiSelectOption[]>(() => [
+  { value: 'mono', label: t('holo.pictureMono') },
+  { value: 'colour', label: t('holo.modelColour') },
+])
 function setMode(mode: HoloMode) {
   if (props.models.every((o) => o.mode === mode)) return
   emit('step')
   forAll((o) => (o.mode = mode))
+}
+function setColour(colour: boolean) {
+  if (props.models.every((o) => o.colour === colour)) return
+  emit('step')
+  forAll((o) => (o.colour = colour))
 }
 
 // ---- Exact numbers ----

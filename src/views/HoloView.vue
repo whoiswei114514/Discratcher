@@ -243,7 +243,7 @@
               <button v-if="!position.spin" type="button" class="half model" :disabled="loadingMesh || !!s.job" @click="addModelFromPicker">
                 <UiIcon :path="mdiCubeOutline" :size="24" />
                 <span class="title">{{ t('holo.addModel') }}</span>
-                <span class="formats small muted">OBJ / GLB / glTF</span>
+                <span class="formats small muted">{{ modelDropFormats }}</span>
               </button>
               <button type="button" class="half picture" :disabled="!!s.job" @click="addImage">
                 <UiIcon :path="mdiImagePlusOutline" :size="24" />
@@ -257,21 +257,122 @@
               <div v-if="pickedPictures.length > 1" class="small muted">{{ t('holo.pickedPictures', { n: pickedPictures.length }) }}</div>
               <section v-if="isAnimation(selectedImage)" class="section">
                 <div class="title">{{ selectedFrame === null ? t('holo.animation') : t('holo.frameN', { n: selectedFrame + 1 }) }}</div>
-                <div v-if="position.spin" class="notice warn">
+                <div v-if="position.spin && !selectedImage.spin && !isAdvancedAnimation(selectedImage)" class="notice warn">
                   <UiIcon :path="mdiAlertOutline" />
                   <div class="grow">{{ t('holo.animationSpin') }}</div>
                 </div>
                 <template v-if="selectedFrame === null">
                   <p class="small muted">{{ t('holo.framesHint') }}</p>
-                  <HoloTiltSlider v-if="!position.spin" :tilt-deg="selectedImage.tiltDeg" @pointerdown="beginControlEdit" @change="selectedImage.tiltDeg = $event" />
+                  <HoloTiltSlider v-if="!position.spin && selectedImage.multiplex !== 'sectors'" :tilt-deg="selectedImage.tiltDeg" @pointerdown="beginControlEdit" @change="selectedImage.tiltDeg = $event" />
+                  <div class="field">
+                    <div class="row">
+                      <span class="grow small muted">{{ t('holo.seqMultiplex') }}</span>
+                      <span
+                        class="muted info-tip"
+                        tabindex="0"
+                        :aria-label="t(sequenceMultiplexHints[selectedImage.multiplex ?? 'angle'])"
+                        :data-tooltip="t(sequenceMultiplexHints[selectedImage.multiplex ?? 'angle'])"
+                      >
+                        <UiIcon :path="mdiInformationOutline" :size="15" />
+                      </span>
+                    </div>
+                    <UiSelect
+                      :model-value="selectedImage.multiplex ?? 'angle'"
+                      :label="t('holo.seqMultiplex')"
+                      :options="sequenceMultiplexOptions"
+                      @update:model-value="setSelectedImageMultiplex($event as SequenceMultiplex)"
+                    />
+                    <p
+                      v-if="selectedImage.colour && framesOf(selectedImage).length > 3 && (selectedImage.multiplex ?? 'angle') === 'angle'"
+                      class="small muted"
+                    >
+                      {{ t('holo.seqColourFrameBudget') }}
+                    </p>
+                  </div>
+                  <UiSlider
+                    v-if="selectedImage.multiplex === 'radialStrips' || selectedImage.multiplex === 'hogelGrid'"
+                    :model-value="selectedImage.stripWidthMm ?? DEFAULT_SEQUENCE_STRIP_MM"
+                    :label="t('holo.stripWidthMm')"
+                    :min="0.2"
+                    :max="4.0"
+                    :step="0.05"
+                    :format="mm1"
+                    @pointerdown="beginControlEdit"
+                    @update:model-value="setSelectedImageStripWidth"
+                  />
+                  <UiSlider
+                    v-if="(selectedImage.multiplex ?? 'angle') === 'angle'"
+                    :model-value="selectedImage.suppression ?? DEFAULT_SEQUENCE_SUPPRESSION"
+                    :label="t('holo.suppression')"
+                    :min="0"
+                    :max="3.0"
+                    :step="0.05"
+                    @pointerdown="beginControlEdit"
+                    @update:model-value="setSelectedImageSuppression"
+                  />
+                  <UiSwitch :model-value="!!selectedImage.spin" @update:model-value="setSelectedImageSpin">{{ t('holo.spin360') }}</UiSwitch>
+                  <div v-if="selectedImage.colour && !selectedImage.spin && !position.spin" class="field">
+                    <div class="row">
+                      <span class="grow small muted">{{ t('holo.deadZoneFill') }}</span>
+                      <span
+                        class="muted info-tip"
+                        tabindex="0"
+                        :aria-label="t('holo.deadZoneFillHint')"
+                        :data-tooltip="t('holo.deadZoneFillHint')"
+                      >
+                        <UiIcon :path="mdiInformationOutline" :size="15" />
+                      </span>
+                    </div>
+                    <UiSegmented
+                      :model-value="selectedImage.deadZoneFill ?? 'background'"
+                      :options="deadZoneFillOptions"
+                      @update:model-value="setSelectedImageDeadZoneFill($event as DeadZoneFill)"
+                    />
+                  </div>
                 </template>
               </section>
               <UiSegmented
-                v-if="!isAnimation(selectedImage)"
                 :model-value="selectedImage.colour ? 'colour' : 'mono'"
                 :options="pictureColourOptions"
                 @update:model-value="setSelectedImageColour($event === 'colour')"
               />
+              <div v-if="!isAnimation(selectedImage) && selectedImage.colour" class="field">
+                <div class="row">
+                  <span class="grow small muted">{{ t('holo.pictureSolver') }}</span>
+                  <span
+                    class="muted info-tip"
+                    tabindex="0"
+                    :aria-label="t(pictureSolverHints[selectedImage.colourSolver ?? 'enhanced'])"
+                    :data-tooltip="t(pictureSolverHints[selectedImage.colourSolver ?? 'enhanced'])"
+                  >
+                    <UiIcon :path="mdiInformationOutline" :size="15" />
+                  </span>
+                </div>
+                <UiSelect
+                  :model-value="selectedImage.colourSolver ?? 'enhanced'"
+                  :label="t('holo.pictureSolver')"
+                  :options="pictureSolverOptions"
+                  @update:model-value="setSelectedImageSolver($event as PictureColourSolver)"
+                />
+              </div>
+              <div v-if="!isAnimation(selectedImage) && selectedImage.colour && (selectedImage.colourSolver ?? 'enhanced') === 'enhanced' && !position.spin" class="field">
+                <div class="row">
+                  <span class="grow small muted">{{ t('holo.deadZoneFill') }}</span>
+                  <span
+                    class="muted info-tip"
+                    tabindex="0"
+                    :aria-label="t('holo.deadZoneFillHint')"
+                    :data-tooltip="t('holo.deadZoneFillHint')"
+                  >
+                    <UiIcon :path="mdiInformationOutline" :size="15" />
+                  </span>
+                </div>
+                <UiSegmented
+                  :model-value="selectedImage.deadZoneFill ?? 'background'"
+                  :options="deadZoneFillOptions"
+                  @update:model-value="setSelectedImageDeadZoneFill($event as DeadZoneFill)"
+                />
+              </div>
               <UiSlider
                 v-if="selectedImage.colour"
                 :model-value="selectedImage.exposure ?? DEFAULT_PICTURE_EXPOSURE"
@@ -381,6 +482,7 @@
               @update:model-value="setDistance"
             />
             <UiSwitch v-model="showEye">{{ t('holo.showEye') }}</UiSwitch>
+            <UiSwitch :model-value="opts.fiducial" @update:model-value="setFiducial">{{ t('holo.fiducial') }}</UiSwitch>
           </UiSection>
 
         </UiAccordion>
@@ -544,6 +646,7 @@
           :show-light="openGroup === 'lighting' || selectedId === LAMP_ID"
           :show-eye="showEye"
           :distance-mm="opts.distanceMm"
+          :eye-offset-mm="opts.eyeOffsetMm"
           :preview-t="previewT"
           :images="drawnPictures"
           :thumbnails="thumbnails"
@@ -551,6 +654,7 @@
           :selected-crop-id="selectedCropId"
           :isolate="isolate"
           :zones="zones"
+          :zones-spin="zonesSpin"
           @select="selectObject"
           @select-image="choosePicture"
           @image-transform="onImageTransform"
@@ -595,7 +699,7 @@
       <!-- Preview: drag round the disc to turn it, move across it to tilt it -->
       <Transition name="stage">
       <div v-show="shownTab === 'preview'" class="stage-body">
-        <HoloPreview v-if="previewVisited" v-model:turn="lookTurn" v-model:preview-t="previewT" :mode="previewMode.mode" :active="tab === 'preview' && hasPreviewSource" :weights="weights" :tables="tables" :inner-radius-mm="radii.inner" :outer-radius-mm="radii.outer" :lamp-mm="opts.lampMm" :distance-mm="opts.distanceMm" :tilt-deg="previewMode.tiltDeg" />
+        <HoloPreview v-if="previewVisited" v-model:turn="lookTurn" v-model:preview-t="previewT" :mode="previewMode.mode" :active="tab === 'preview' && hasPreviewSource" :weights="weights" :tables="tables" :inner-radius-mm="radii.inner" :outer-radius-mm="radii.outer" :lamp-mm="opts.lampMm" :distance-mm="opts.distanceMm" :eye-offset-mm="opts.eyeOffsetMm" :tilt-deg="previewMode.tiltDeg" />
         <div v-if="!hasPreviewSource" class="hint">{{ t('holo.previewEmpty') }}</div>
         <div v-if="previewBusy" class="float small muted">{{ t('holo.previewSolve') }}</div>
         <div v-if="hasPreviewSource" class="float left small muted gestures">
@@ -644,7 +748,7 @@
 <script setup lang="ts">
 import { composeThumb, THUMB_DISC } from '../holo/designThumb'
 import { thanksScene } from '../holo/thanksDisc'
-import { mdiAlertOctagonOutline, mdiAlertOutline, mdiAxisArrow, mdiChevronDown, mdiClose, mdiCloseBoxOutline, mdiContentCopy, mdiContentCut, mdiContentSaveOutline, mdiCrosshairsGps, mdiCubeOutline, mdiCursorDefaultOutline, mdiCursorMove, mdiEarthArrowUp, mdiEyeOffOutline, mdiEyeOutline, mdiFire, mdiFolderOpenOutline, mdiFilePlusOutline, mdiFileOutline, mdiFolderPlusOutline, mdiGrid, mdiHarddisk, mdiImageFilterCenterFocus, mdiImageOutline, mdiImagePlusOutline, mdiLayersOutline, mdiLightbulbOutline, mdiMouse, mdiMouseLeftClickOutline, mdiMouseRightClickOutline, mdiMouseScrollWheel, mdiPencilOutline, mdiPlus, mdiRedo, mdiResize, mdiRestore, mdiRotateOrbit, mdiShapePlusOutline, mdiTrashCanOutline, mdiUndo } from '@mdi/js'
+import { mdiAlertOctagonOutline, mdiAlertOutline, mdiAxisArrow, mdiChevronDown, mdiClose, mdiCloseBoxOutline, mdiContentCopy, mdiContentCut, mdiContentSaveOutline, mdiCrosshairsGps, mdiCubeOutline, mdiCursorDefaultOutline, mdiCursorMove, mdiEarthArrowUp, mdiEyeOffOutline, mdiEyeOutline, mdiFire, mdiFolderOpenOutline, mdiFilePlusOutline, mdiFileOutline, mdiFolderPlusOutline, mdiGrid, mdiHarddisk, mdiImageFilterCenterFocus, mdiImageOutline, mdiImagePlusOutline, mdiInformationOutline, mdiLayersOutline, mdiLightbulbOutline, mdiMouse, mdiMouseLeftClickOutline, mdiMouseRightClickOutline, mdiMouseScrollWheel, mdiPencilOutline, mdiPlus, mdiRedo, mdiResize, mdiRestore, mdiRotateOrbit, mdiShapePlusOutline, mdiTrashCanOutline, mdiUndo } from '@mdi/js'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { call, on, defaultDesignLocation, pickDesign, pickImage, pickImages, pickModel, pickSavePath, revealPath, openInBrowser } from '../api'
 import { discImageFor } from '../disc'
@@ -672,6 +776,8 @@ import {
   cylindricalToLampMm,
   DEFAULT_DISTANCE_MM,
   DEFAULT_PICTURE_EXPOSURE,
+  EYE_OFFSET_FLASH_MM,
+  FLASH_DISTANCE_MM,
   LAMP_HELD_MM,
   LAMP_PRESETS,
   LAMP_ID,
@@ -689,11 +795,14 @@ import {
   type LampPresetId,
   type Vec3,
 } from '../holo/constants'
-import { defaultMotion } from '../holo/motion'
+import { defaultMotion, IDENTITY_MATRIX_STRINGS, makeMotion, readMotion, VAR_NAME, type HoloMotion, type MotionVar } from '../holo/motion'
 import { decodeDisplayMesh, type DisplayMeshData } from '../holo/sampleMesh'
 import {
   cloneCrop,
   cloneScene,
+  CROP_MODES,
+  CROP_SIDES,
+  DEFAULT_CROP_DEG,
   defaultInkStyle,
   defaultObjectPlacement,
   discRadiiMm,
@@ -701,6 +810,7 @@ import {
   fileBaseName,
   filesIn,
   freePhi,
+  isAdvancedAnimation,
   makeCircleCrop,
   makeCropId,
   makeMaskCrop,
@@ -708,10 +818,13 @@ import {
   makePolygonCrop,
   makePosition,
   makeSectorCrop,
+  MAX_CROP_OFFSET_DEG,
   wrapDeg,
   round1,
   sceneDiscSize,
   validateScene,
+  type CropSide,
+  type DeadZoneFill,
   type HoloCrop,
   type HoloImage,
   DEFAULT_PARALLAX,
@@ -730,6 +843,8 @@ import {
   removeItem,
   type HoloScene,
   type HoloSceneObject,
+  type PictureColourSolver,
+  type SequenceMultiplex,
 } from '../holo/scene'
 import { hasActiveCrop } from '../holo/cropGlsl'
 import { issueOf, sizeCm } from '../catalog'
@@ -737,7 +852,7 @@ import { t } from '../i18n'
 import { notifyError, notifySuccess } from '../notices'
 import { useProcess, type DiscPicture, type StepContext, type ViewingSetup } from '../stores/process'
 import { COMPOSE_SECONDS } from '../etaModel'
-import { useStudio } from '../stores/studio'
+import { useStudio, type BridgeImportPayload, type BridgeSceneCommand } from '../stores/studio'
 import type { ArtworkAnalysis, Layer } from '../types'
 import { fileName, makeLayer, nudge, resetPlacement } from '../layers'
 import { placedGroup, useListDrag } from '../holo/listDrag'
@@ -830,6 +945,39 @@ const viewportRef = ref<InstanceType<typeof HoloViewport3D> | null>(null)
 // Cached decoded meshes keyed by model path
 const meshCache = shallowReactive(new Map<string, DisplayMeshData>())
 
+const DEFAULT_SEQUENCE_STRIP_MM = 0.25
+const DEFAULT_SEQUENCE_SUPPRESSION = 0.25
+
+interface PluginFileImporterView {
+  pluginId: string
+  pluginName: string
+  extensions: string[]
+  label: string
+  labelZh?: string
+}
+
+const pluginImporters = ref<PluginFileImporterView[]>([])
+async function loadPluginImporters() {
+  try {
+    pluginImporters.value = await call<PluginFileImporterView[]>('plugin_file_importers')
+  } catch {
+    pluginImporters.value = []
+  }
+}
+const pluginImportExtensions = computed(() => {
+  const seen = new Set<string>()
+  for (const imp of pluginImporters.value) {
+    for (const raw of imp.extensions) {
+      const ext = raw.replace(/^\./, '').trim().toLowerCase()
+      if (ext) seen.add(ext)
+    }
+  }
+  return [...seen]
+})
+const modelDropFormats = computed(() =>
+  ['OBJ', 'GLB', 'glTF', ...pluginImportExtensions.value.map((e) => e.toUpperCase())].join(' / '),
+)
+
 // Shared hologram optical parameters
 const opts = reactive<{
   lampPreset: string
@@ -837,6 +985,8 @@ const opts = reactive<{
   lampAzimuthDeg: number
   lampRadiusMm: number
   distanceMm: number
+  eyeOffsetMm: [number, number]
+  fiducial: boolean
   chromaWeight: number
   exposure: number
 }>({
@@ -845,6 +995,8 @@ const opts = reactive<{
   lampAzimuthDeg: 90,
   lampRadiusMm: LAMP_RIGHT_MM,
   distanceMm: DEFAULT_DISTANCE_MM,
+  eyeOffsetMm: [0, 0],
+  fiducial: false,
   chromaWeight: 1,
   exposure: 0.6,
 })
@@ -861,14 +1013,22 @@ const matrixOpen = ref(false)
  */
 function lookOf(q: HoloPosition): { mode: HoloMode; tiltDeg: number } {
   const mine = q.items.filter((o): o is HoloSceneObject => isModel(o) && o.visible)
-  const animations = q.spin ? [] : q.items.filter((i): i is HoloImage => isPicture(i) && isAnimation(i))
+  const animations = q.items.filter((i): i is HoloImage => isPicture(i) && isAnimation(i) && (!q.spin || !!i.spin))
   const model = mine.find((o) => o.id === selectedId.value)
   if (model) return { mode: model.mode, tiltDeg: tiltOrDefault(model.tiltDeg) }
   const animation = animations.find((i) => i.id === selectedImageId.value)
-  if (animation) return { mode: 'transform', tiltDeg: tiltOrDefault(animation.tiltDeg) }
+  if (animation) {
+    return animation.multiplex === 'sectors'
+      ? { mode: 'real', tiltDeg: DEFAULT_TRANSFORM_TILT_DEG }
+      : { mode: 'transform', tiltDeg: tiltOrDefault(animation.tiltDeg) }
+  }
   const moving = mine.find((o) => o.mode === 'transform')
   if (moving) return { mode: 'transform', tiltDeg: tiltOrDefault(moving.tiltDeg) }
-  if (animations.length) return { mode: 'transform', tiltDeg: tiltOrDefault(animations[0].tiltDeg) }
+  if (animations.length) {
+    return animations[0].multiplex === 'sectors'
+      ? { mode: 'real', tiltDeg: DEFAULT_TRANSFORM_TILT_DEG }
+      : { mode: 'transform', tiltDeg: tiltOrDefault(animations[0].tiltDeg) }
+  }
   return { mode: 'real', tiltDeg: DEFAULT_TRANSFORM_TILT_DEG }
 }
 /** The frame of an animation that is drawn: the one picked in the list, to be placed, else the one the preview is tilted to. */
@@ -926,6 +1086,7 @@ const lampPresetOptions = computed<UiSelectOption[]>(() => [
   { value: 'far', label: t('holo.lampFar') },
   { value: 'held', label: t('holo.lampHeld') },
   { value: 'farRight', label: t('holo.lampFarRight') },
+  { value: 'flash', label: t('holo.lampFlash') },
   ...userLamps.value.map((l) => ({ value: l.id, label: l.name })),
   ...(opts.lampPreset === 'custom' ? [{ value: 'custom', label: t('holo.lampCustom') }] : []),
 ])
@@ -933,6 +1094,30 @@ const pictureColourOptions = computed(() => [
   { value: 'colour', label: t('holo.pictureColour') },
   { value: 'mono', label: t('holo.pictureMono') },
 ])
+const pictureSolverOptions = computed<UiSelectOption[]>(() => [
+  { value: 'enhanced', label: t('holo.pictureSolverEnhanced') },
+  { value: 'original', label: t('holo.pictureSolverOriginal') },
+])
+const pictureSolverHints: Record<PictureColourSolver, string> = {
+  enhanced: 'holo.pictureSolverHintEnhanced',
+  original: 'holo.pictureSolverHintOriginal',
+}
+const deadZoneFillOptions = computed(() => [
+  { value: 'background', label: t('holo.deadZoneBackground') },
+  { value: 'spinFill', label: t('holo.deadZoneSpinFill') },
+])
+const sequenceMultiplexOptions = computed<UiSelectOption[]>(() => [
+  { value: 'angle', label: t('holo.multiplexAngle') },
+  { value: 'sectors', label: t('holo.multiplexSectors') },
+  { value: 'hogelGrid', label: t('holo.multiplexHogelGrid') },
+  { value: 'radialStrips', label: t('holo.multiplexRadialStrips') },
+])
+const sequenceMultiplexHints: Record<SequenceMultiplex, string> = {
+  angle: 'holo.multiplexHintAngle',
+  radialStrips: 'holo.multiplexHintRadialStrips',
+  hogelGrid: 'holo.multiplexHintHogelGrid',
+  sectors: 'holo.multiplexHintSectors',
+}
 const deg = (x: number) => `${x.toFixed(1)}°`
 const degInt = (x: number) => `${Math.round(x)}°`
 const mm = (x: number) => t('holo.distanceUnit', { n: Math.round(x) })
@@ -1033,9 +1218,33 @@ async function addModelPath(path: string, displayName?: string) {
   }
 }
 
+async function importViaPlugin(path: string) {
+  loadingMesh.value = true
+  loadError.value = ''
+  try {
+    await call('plugin_import_file', { filePath: path })
+    await drainBridgeImports()
+  } catch (e) {
+    const msg = String(e)
+    loadError.value = msg
+    notifyError(msg)
+  } finally {
+    loadingMesh.value = false
+  }
+}
+
+function isPluginImporterPath(path: string): boolean {
+  const ext = path.split('.').pop()?.toLowerCase() ?? ''
+  return !!ext && pluginImportExtensions.value.includes(ext) && !MODEL_EXT_RE.test(path) && !IMAGE_EXT_RE.test(path)
+}
+
 async function addModelFromPicker() {
-  const path = await pickModel()
+  const path = await pickModel(pluginImportExtensions.value)
   if (!path) return
+  if (isPluginImporterPath(path)) {
+    await importViaPlugin(path)
+    return
+  }
   await addModelPath(path)
 }
 
@@ -1409,6 +1618,7 @@ const zones = computed<ZoneKind>(() => {
   if (selectedObj.value) return 'depth'
   return turnShowsColour.value ? 'colour' : 'depth'
 })
+const zonesSpin = computed(() => !!position.value.spin || !!selectedImage.value?.spin)
 const isCropped = computed(() => hasActiveCrop(position.value))
 /** Thumbnails and tone hints, by path. */
 const pictures = ref<Record<string, ArtworkAnalysis>>({})
@@ -1514,11 +1724,66 @@ function invertSelectedImage() {
 }
 
 function setSelectedImageColour(colour: boolean) {
-  // An animation picked with them stays grey.
-  const imgs = pickedPictures.value.filter((i) => !isAnimation(i))
+  const imgs = pickedPictures.value
   if (imgs.every((i) => i.colour === colour)) return
   pushHistory()
   for (const i of imgs) i.colour = colour
+}
+
+function setSelectedImageMultiplex(mode: SequenceMultiplex) {
+  const imgs = pickedPictures.value.filter(isAnimation)
+  if (imgs.every((i) => (i.multiplex ?? 'angle') === mode)) return
+  pushHistory()
+  for (const i of imgs) {
+    if (mode === 'angle') delete i.multiplex
+    else i.multiplex = mode
+  }
+}
+
+function setSelectedImageStripWidth(v: number) {
+  const next = Math.round(Math.min(4, Math.max(0.2, v)) * 20) / 20
+  for (const i of pickedPictures.value.filter(isAnimation)) {
+    if (next === DEFAULT_SEQUENCE_STRIP_MM) delete i.stripWidthMm
+    else i.stripWidthMm = next
+  }
+}
+
+function setSelectedImageSuppression(v: number) {
+  const next = Math.round(Math.min(3, Math.max(0, v)) * 20) / 20
+  for (const i of pickedPictures.value.filter(isAnimation)) {
+    if (next === DEFAULT_SEQUENCE_SUPPRESSION) delete i.suppression
+    else i.suppression = next
+  }
+}
+
+function setSelectedImageSpin(spin: boolean) {
+  const imgs = pickedPictures.value.filter(isAnimation)
+  if (imgs.every((i) => !!i.spin === spin)) return
+  pushHistory()
+  for (const i of imgs) {
+    if (spin) i.spin = true
+    else delete i.spin
+  }
+}
+
+function setSelectedImageSolver(solver: PictureColourSolver) {
+  const imgs = pickedPictures.value.filter((i) => !isAnimation(i))
+  if (imgs.every((i) => (i.colourSolver ?? 'enhanced') === solver)) return
+  pushHistory()
+  for (const img of imgs) {
+    if (solver === 'enhanced') delete img.colourSolver
+    else img.colourSolver = solver
+  }
+}
+
+function setSelectedImageDeadZoneFill(fill: DeadZoneFill) {
+  const imgs = pickedPictures.value
+  if (imgs.every((i) => (i.deadZoneFill ?? 'background') === fill)) return
+  pushHistory()
+  for (const img of imgs) {
+    if (fill === 'background') delete img.deadZoneFill
+    else img.deadZoneFill = fill
+  }
 }
 
 /** What the place and tone controls change: the picked frame, the whole animation, or the picture. */
@@ -1685,24 +1950,49 @@ const nameLamp = () => (opts.lampPreset = lampPresetOf(opts))
 function setLampPreset(preset: string) {
   const own = userLamps.value.find((l) => l.id === preset)
   if (own) {
-    if (String(own.lampMm) !== String(opts.lampMm) || own.distanceMm !== opts.distanceMm) pushHistory()
+    if (
+      String(own.lampMm) !== String(opts.lampMm) ||
+      own.distanceMm !== opts.distanceMm ||
+      opts.eyeOffsetMm[0] !== 0 ||
+      opts.eyeOffsetMm[1] !== 0
+    ) pushHistory()
     opts.lampMm = [...own.lampMm]
     syncCylindricalFromLampMm(opts.lampMm)
     opts.distanceMm = own.distanceMm
+    opts.eyeOffsetMm = [0, 0]
     opts.lampPreset = own.id
     return
   }
   if (!(preset in LAMP_PRESETS)) return
-  if (String(LAMP_PRESETS[preset as LampPresetId]) !== String(opts.lampMm)) pushHistory()
+  const nextDist = preset === 'flash' ? FLASH_DISTANCE_MM : DEFAULT_DISTANCE_MM
+  const nextEye: [number, number] = preset === 'flash' ? EYE_OFFSET_FLASH_MM : [0, 0]
+  if (
+    String(LAMP_PRESETS[preset as LampPresetId]) !== String(opts.lampMm) ||
+    opts.distanceMm !== nextDist ||
+    opts.eyeOffsetMm[0] !== nextEye[0] ||
+    opts.eyeOffsetMm[1] !== nextEye[1]
+  ) pushHistory()
   applyLampPreset(preset as LampPresetId)
 }
 
-/** Puts the lamp at `preset` and the eye at the usual distance, without an undo step. */
+/** Puts the lamp at `preset` and the eye at the preset's distance and offset, without an undo step. */
 function applyLampPreset(preset: LampPresetId) {
   opts.lampPreset = preset
   opts.lampMm = [...LAMP_PRESETS[preset]]
   syncCylindricalFromLampMm(opts.lampMm)
-  opts.distanceMm = DEFAULT_DISTANCE_MM
+  if (preset === 'flash') {
+    opts.distanceMm = FLASH_DISTANCE_MM
+    opts.eyeOffsetMm = [...EYE_OFFSET_FLASH_MM]
+  } else {
+    opts.distanceMm = DEFAULT_DISTANCE_MM
+    opts.eyeOffsetMm = [0, 0]
+  }
+}
+
+function setFiducial(v: boolean) {
+  if (opts.fiducial === v) return
+  pushHistory()
+  opts.fiducial = v
 }
 
 const lampNaming = ref(false)
@@ -1753,13 +2043,26 @@ function setDistance(v: number) {
 
 const cm = (x: number) => t('holo.cm', { n: Math.round(Math.abs(x) / 5) / 2 })
 
-// The lamp and the eye's distance belong to the scene, so they are saved, opened and undone with
+// The lamp, eye offset, fiducial, and distance belong to the scene, so they are saved, opened and undone with
 // it; a preset's name is only read off them.
+const sameEyeOffset = (a?: [number, number], b?: [number, number]) =>
+  (a?.[0] ?? 0) === (b?.[0] ?? 0) && (a?.[1] ?? 0) === (b?.[1] ?? 0)
 watch(() => [...opts.lampMm], (v) => {
   if (String(v) !== String(scene.value.lampMm)) scene.value.lampMm = [...v] as Vec3
 }, { immediate: true })
 watch(() => opts.distanceMm, (v) => {
   if (scene.value.distanceMm !== v) scene.value.distanceMm = v
+}, { immediate: true })
+watch(() => [...opts.eyeOffsetMm], (v) => {
+  const next = v as [number, number]
+  if (sameEyeOffset(next, scene.value.eyeOffsetMm)) return
+  if (next[0] !== 0 || next[1] !== 0) scene.value.eyeOffsetMm = [...next] as [number, number]
+  else delete scene.value.eyeOffsetMm
+}, { immediate: true })
+watch(() => opts.fiducial, (v) => {
+  if (Boolean(scene.value.fiducial) === v) return
+  if (v) scene.value.fiducial = true
+  else delete scene.value.fiducial
 }, { immediate: true })
 watch(() => scene.value, (sc) => {
   if (sc.distanceMm == null) sc.distanceMm = opts.distanceMm
@@ -1769,6 +2072,10 @@ watch(() => scene.value, (sc) => {
     opts.lampMm = [...sc.lampMm]
     syncCylindricalFromLampMm(sc.lampMm)
   }
+  const scEye: [number, number] = sc.eyeOffsetMm ? [...sc.eyeOffsetMm] : [0, 0]
+  if (!sameEyeOffset(scEye, opts.eyeOffsetMm)) opts.eyeOffsetMm = scEye
+  const scFid = Boolean(sc.fiducial)
+  if (scFid !== opts.fiducial) opts.fiducial = scFid
   nameLamp()
 })
 
@@ -2039,7 +2346,7 @@ async function designShots(px: number) {
   const solved = await settledWeights()
   const q = position.value
   const look = solved && tables.value
-    ? { weights: solved, tables: tables.value, innerRadiusMm: radii.value.inner, outerRadiusMm: radii.value.outer, turnDeg: q.spin ? 0 : q.phiDeg, lampMm: opts.lampMm, distanceMm: opts.distanceMm }
+    ? { weights: solved, tables: tables.value, innerRadiusMm: radii.value.inner, outerRadiusMm: radii.value.outer, turnDeg: q.spin ? 0 : q.phiDeg, lampMm: opts.lampMm, distanceMm: opts.distanceMm, eyeOffsetMm: opts.eyeOffsetMm }
     : null
   return viewportRef.value?.portraits(px, look) ?? null
 }
@@ -2056,7 +2363,7 @@ async function keepThumb(dir: string) {
     // As seen: from the solve of this very design, already done or done soon; else it waits for the next save.
     const solved = solvedVersion === version ? weights.value : await Promise.race([settledWeights(), wait(SEEN_WAIT_MS).then(() => null)])
     const look = solved && tables.value && sceneVersion === version
-      ? { weights: solved, tables: tables.value, innerRadiusMm: radii.value.inner, outerRadiusMm: radii.value.outer, turnDeg, lampMm: opts.lampMm, distanceMm: opts.distanceMm }
+      ? { weights: solved, tables: tables.value, innerRadiusMm: radii.value.inner, outerRadiusMm: radii.value.outer, turnDeg, lampMm: opts.lampMm, distanceMm: opts.distanceMm, eyeOffsetMm: opts.eyeOffsetMm }
       : null
     const seen = look ? viewportRef.value?.portraits(THUMB_PX, look)?.simulated : null
     await call('design_thumb_save', { dir, png: now.design.toDataURL('image/png'), seen: seen?.toDataURL('image/png') ?? null })
@@ -2240,7 +2547,10 @@ const MODEL_EXT_RE = /\.(obj|glb|gltf)$/i
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|bmp|tiff?)$/i
 /** Dropped files go in as models or pictures by their extensions, the pictures together; anything else is ignored. */
 async function addDropped(files: { path: string; name?: string }[]) {
-  for (const f of files) if (MODEL_EXT_RE.test(f.path)) await addModelPath(f.path, f.name)
+  for (const f of files) {
+    if (MODEL_EXT_RE.test(f.path)) await addModelPath(f.path, f.name)
+    else if (isPluginImporterPath(f.path)) await importViaPlugin(f.path)
+  }
   const images = files.map((f) => f.path).filter((p) => IMAGE_EXT_RE.test(p)).sort(byName)
   if (images.length) await addImagePaths(images)
 }
@@ -2281,6 +2591,7 @@ async function setupTauriFileDrop() {
 // ---- Preview & Burn pipeline ----
 const sceneOptions = () => ({
   distanceMm: opts.distanceMm,
+  eyeOffsetMm: opts.eyeOffsetMm,
   chromaWeight: opts.chromaWeight,
   exposure: opts.exposure,
   grid: GRID,
@@ -2373,9 +2684,846 @@ function discImage() {
 /** How the burn page shows the disc being looked at, from `guidePos`. */
 function viewingOf(guidePos: HoloPosition | null): ViewingSetup | undefined {
   return guidePos
-    ? { ...lookOf(guidePos), lampMm: [...opts.lampMm] as Vec3, distanceMm: opts.distanceMm, discOuterMm: physicalOuterOfSize(designSize.value) }
+    ? { ...lookOf(guidePos), lampMm: [...opts.lampMm] as Vec3, distanceMm: opts.distanceMm, eyeOffsetMm: opts.eyeOffsetMm, discOuterMm: physicalOuterOfSize(designSize.value) }
     : undefined
 }
+
+// ---- External Bridge & MCP automation ----
+function ensureOpenSceneForAutomation(discSizeCm?: DiscSizeCm, name?: string) {
+  if (!home.value) return
+  const defaultSize: DiscSizeCm = discSizeCm ?? (s.preset && s.preset.media !== 'cd' ? sizeCm(s.preset) : 12)
+  const fresh = emptyScene(defaultSize)
+  fresh.lampMm = [...LAMP_HELD_MM] as Vec3
+  fresh.distanceMm = DEFAULT_DISTANCE_MM
+  scene.value = fresh
+  positionId.value = fresh.positions[0].id
+  lookTurn.value = fresh.positions[0].phiDeg
+  pickedRaw.value = []
+  selectedId.value = null
+  selectedImageId.value = null
+  selectedCropId.value = null
+  designDir.value = null
+  draftName.value = name ?? ''
+  editing.value = null
+  missingFiles.value = []
+  clearHistory()
+  markSaved()
+  enterDesign()
+}
+
+function findBySourceKey<K extends HoloItem['kind']>(
+  kind: K,
+  sourceKey: string | undefined,
+): { pos: HoloPosition; item: Extract<HoloItem, { kind: K }> } | null {
+  if (!sourceKey) return null
+  for (const pos of scene.value.positions) {
+    for (const item of pos.items) {
+      if (item.kind === kind && item.sourceKey === sourceKey) {
+        return { pos, item: item as Extract<HoloItem, { kind: K }> }
+      }
+    }
+  }
+  return null
+}
+
+function evictUnusedModelCache(oldPath: string) {
+  if (!sceneModels.value.some((m) => m.path === oldPath)) {
+    meshCache.delete(oldPath)
+  }
+}
+
+function evictUnusedPictureCache(oldPath: string) {
+  const stillUsed = filesIn(scene.value.positions).pictures.some((p) => p.path === oldPath)
+  if (!stillUsed) {
+    delete pictures.value[oldPath]
+  }
+}
+
+async function addAnimationFrames(
+  rawFrames: string[],
+  optsArg?: {
+    name?: string
+    colour?: boolean
+    tiltDeg?: number
+    exposure?: number
+    multiplex?: SequenceMultiplex
+    stripWidthMm?: number
+    suppression?: number
+    spin?: boolean
+    deadZoneFill?: DeadZoneFill
+    firstAnalysis?: ArtworkAnalysis
+    sourceKey?: string
+  },
+) {
+  const frames = rawFrames.filter((f) => typeof f === 'string' && f.trim().length > 0).slice(0, MAX_ANIMATION_FRAMES)
+  if (!frames.length) return
+  try {
+    const first = frames[0]
+    const a0 = optsArg?.firstAnalysis ?? pictures.value[first] ?? (await call<ArtworkAnalysis>('analyze_artwork', { imagePath: first }))
+    pictures.value[first] = a0
+    const tailReads = await Promise.all(
+      frames.slice(1).map(async (f) => {
+        const a = pictures.value[f] ?? (await call<ArtworkAnalysis>('analyze_artwork', { imagePath: f }))
+        pictures.value[f] = a
+        return { path: f, a }
+      }),
+    )
+    pushHistory()
+    const fill = positionImages.value.length === 0
+    const base = makeLayer(first, a0, fill)
+    const rest: Layer[] = tailReads.map(({ path, a }) => makeLayer(path, a, fill))
+    const animated: HoloImage = {
+      ...base,
+      invert: false,
+      kind: 'picture',
+      name: optsArg?.name || (frames.length > 1 ? `${fileBaseName(first)} (${frames.length}f)` : base.name),
+      colour: optsArg?.colour ?? true,
+      ...(typeof optsArg?.exposure === 'number' && Number.isFinite(optsArg.exposure)
+        ? { exposure: Math.min(1.5, Math.max(0.3, optsArg.exposure)) }
+        : {}),
+      ...(rest.length ? { frames: rest, frameId: crypto.randomUUID() } : {}),
+      ...(typeof optsArg?.tiltDeg === 'number' && Number.isFinite(optsArg.tiltDeg)
+        ? { tiltDeg: Math.min(30, Math.max(1, optsArg.tiltDeg)) }
+        : rest.length ? { tiltDeg: 5 } : {}),
+      ...(optsArg?.multiplex && optsArg.multiplex !== 'angle' ? { multiplex: optsArg.multiplex } : {}),
+      ...(typeof optsArg?.stripWidthMm === 'number' && Number.isFinite(optsArg.stripWidthMm)
+        ? { stripWidthMm: Math.min(4, Math.max(0.2, optsArg.stripWidthMm)) }
+        : {}),
+      ...(typeof optsArg?.suppression === 'number' && Number.isFinite(optsArg.suppression)
+        ? { suppression: Math.min(3, Math.max(0, optsArg.suppression)) }
+        : {}),
+      ...(optsArg?.spin === true ? { spin: true } : {}),
+      ...(optsArg?.deadZoneFill === 'spinFill' ? { deadZoneFill: 'spinFill' as const } : {}),
+      ...(optsArg?.sourceKey ? { sourceKey: optsArg.sourceKey } : {}),
+    }
+    position.value.items.unshift(animated)
+    previewT.value = 0
+    choosePicture(animated.id)
+    if (rest.length) expandedId.value = animated.id
+    openPositionPart('contents')
+    tab.value = 'edit'
+  } catch (e) {
+    notifyError(String(e))
+  }
+}
+
+function buildMotionPatch(raw: Record<string, unknown>): HoloMotion {
+  const preset = typeof raw.preset === 'string' ? raw.preset : 'none'
+  if (preset !== 'custom' && !Array.isArray(raw.matrix)) {
+    const vars: MotionVar[] = []
+    if (typeof raw.angle === 'number' && Number.isFinite(raw.angle)) vars.push({ name: 'angle', value: raw.angle })
+    if (typeof raw.distance === 'number' && Number.isFinite(raw.distance)) vars.push({ name: 'distance', value: raw.distance })
+    if (typeof raw.start === 'number' && Number.isFinite(raw.start)) vars.push({ name: 'start', value: raw.start })
+    if (Array.isArray(raw.vars)) {
+      for (const v of raw.vars) {
+        const x = v as Record<string, unknown> | null
+        if (x && typeof x.name === 'string' && VAR_NAME.test(x.name) && typeof x.value === 'number' && Number.isFinite(x.value)) {
+          if (!vars.some((e) => e.name === x.name)) vars.push({ name: x.name, value: x.value })
+        }
+      }
+    }
+    const built = makeMotion(preset, [], vars)
+    if (built) return built
+  }
+  const matrix = Array.isArray(raw.matrix) && raw.matrix.length === 16 && raw.matrix.every((v) => typeof v === 'string')
+    ? [...(raw.matrix as string[])]
+    : [...IDENTITY_MATRIX_STRINGS]
+  const vars: MotionVar[] = Array.isArray(raw.vars)
+    ? (raw.vars as unknown[]).flatMap((v) => {
+        const x = v as Record<string, unknown> | null
+        return x && typeof x.name === 'string' && VAR_NAME.test(x.name) && typeof x.value === 'number' && Number.isFinite(x.value)
+          ? [{ name: x.name, value: x.value }]
+          : []
+      })
+    : []
+  return readMotion(preset, matrix, vars) ?? defaultMotion()
+}
+
+async function handleBridgeImport(payload: BridgeImportPayload) {
+  ensureOpenSceneForAutomation()
+  const isLive = !!payload.liveUpdate && !!payload.sourceKey
+
+  if (payload.kind === 'model') {
+    const linked = isLive ? findBySourceKey('model', payload.sourceKey) : null
+    if (linked) {
+      loadingMesh.value = true
+      loadError.value = ''
+      try {
+        await loadMeshForPath(payload.path)
+        const oldPath = linked.item.path
+        linked.item.path = payload.path
+        if (payload.motion && typeof payload.motion === 'object') {
+          linked.item.motion = buildMotionPatch(payload.motion)
+        }
+        if (oldPath !== payload.path) evictUnusedModelCache(oldPath)
+      } catch (e) {
+        const msg = String(e)
+        loadError.value = msg
+        if (!payload.liveUpdate) notifyError(msg)
+      } finally {
+        loadingMesh.value = false
+      }
+      return
+    }
+
+    if (position.value.spin) {
+      const nonSpin = scene.value.positions.find((q) => !q.spin)
+      if (nonSpin) {
+        goToPosition(nonSpin.id)
+      } else {
+        const q = makePosition(freePhi(scene.value.positions))
+        scene.value.positions.push(q)
+        goToPosition(q.id)
+      }
+    }
+    loadingMesh.value = true
+    loadError.value = ''
+    try {
+      await loadMeshForPath(payload.path)
+      pushHistory()
+      const place = defaultObjectPlacement(s.preset, positionObjects.value.length, designSize.value)
+      const obj: HoloSceneObject = {
+        kind: 'model',
+        id: makeObjectId(),
+        path: payload.path,
+        name: payload.name || fileBaseName(payload.path),
+        visible: true,
+        style: defaultInkStyle(),
+        motion: payload.motion ? buildMotionPatch(payload.motion) : defaultMotion(),
+        mode: payload.mode === 'transform' ? 'transform' : 'real',
+        parallax: DEFAULT_PARALLAX,
+        tiltDeg: typeof payload.tiltDeg === 'number' && Number.isFinite(payload.tiltDeg) ? Math.min(30, Math.max(0, payload.tiltDeg)) : 0,
+        ...(payload.colour ? { colour: true } : {}),
+        ...(payload.sourceKey ? { sourceKey: payload.sourceKey } : {}),
+        positionMm: payload.positionMm ?? place.positionMm,
+        rotationDeg: payload.rotationDeg ?? place.rotationDeg,
+        scaleMm: payload.scaleMm ?? place.scaleMm,
+      }
+      position.value.items.unshift(obj)
+      chooseModel(obj.id)
+      openPositionPart('contents')
+      tab.value = 'edit'
+    } catch (e) {
+      const msg = String(e)
+      loadError.value = msg
+      notifyError(msg)
+    } finally {
+      loadingMesh.value = false
+    }
+    return
+  }
+
+  if (payload.kind === 'picture') {
+    try {
+      const a = payload.analysis ?? (await call<ArtworkAnalysis>('analyze_artwork', { imagePath: payload.path }))
+      pictures.value[payload.path] = a
+      const linked = isLive ? findBySourceKey('picture', payload.sourceKey) : null
+      if (linked) {
+        const oldPath = linked.item.path
+        linked.item.path = payload.path
+        linked.item.width = a.width
+        linked.item.height = a.height
+        if (payload.colourSolver === 'enhanced') delete linked.item.colourSolver
+        else if (payload.colourSolver === 'original') linked.item.colourSolver = 'original'
+        if (payload.deadZoneFill === 'background') delete linked.item.deadZoneFill
+        else if (payload.deadZoneFill === 'spinFill') linked.item.deadZoneFill = 'spinFill'
+        if (oldPath !== payload.path) evictUnusedPictureCache(oldPath)
+        return
+      }
+      pushHistory()
+      const l = makeLayer(payload.path, a, positionImages.value.length === 0)
+      if (payload.name) l.name = payload.name
+      position.value.items.unshift({
+        ...l,
+        invert: false,
+        kind: 'picture',
+        colour: payload.colour ?? true,
+        ...(typeof payload.exposure === 'number' && Number.isFinite(payload.exposure)
+          ? { exposure: Math.min(1.5, Math.max(0.3, payload.exposure)) }
+          : {}),
+        ...(payload.colourSolver === 'original' ? { colourSolver: 'original' as const } : {}),
+        ...(payload.deadZoneFill === 'spinFill' ? { deadZoneFill: 'spinFill' as const } : {}),
+        ...(payload.sourceKey ? { sourceKey: payload.sourceKey } : {}),
+      })
+      choosePicture(l.id)
+      openPositionPart('contents')
+      tab.value = 'edit'
+    } catch (e) {
+      if (!payload.liveUpdate) notifyError(String(e))
+    }
+    return
+  }
+
+  if (payload.kind === 'sequence') {
+    const frames = payload.frames.filter((f) => typeof f === 'string' && f.trim().length > 0).slice(0, MAX_ANIMATION_FRAMES)
+    if (!frames.length) return
+    const linked = isLive ? findBySourceKey('picture', payload.sourceKey) : null
+    if (linked) {
+      try {
+        const oldRows = frameRows(linked.item)
+        const oldPaths = oldRows.map((r) => r.path)
+        const analyses = await Promise.all(
+          frames.map(async (f, idx) => {
+            const a = (idx === 0 ? payload.analysis : undefined) ?? pictures.value[f] ?? (await call<ArtworkAnalysis>('analyze_artwork', { imagePath: f }))
+            pictures.value[f] = a
+            return { path: f, a }
+          }),
+        )
+        const fallbackTemplate = oldRows[0] ?? makeLayer(frames[0], analyses[0].a, positionImages.value.length === 0)
+        const nextRows: Layer[] = analyses.map(({ path, a }, idx) => {
+          const prev = oldRows[idx] ?? fallbackTemplate
+          return {
+            ...prev,
+            id: oldRows[idx]?.id ?? crypto.randomUUID(),
+            path,
+            name: fileName(path),
+            width: a.width,
+            height: a.height,
+          }
+        })
+        setFrames(linked.item, nextRows)
+        if (typeof payload.colour === 'boolean') linked.item.colour = payload.colour
+        if (typeof payload.tiltDeg === 'number' && Number.isFinite(payload.tiltDeg)) {
+          linked.item.tiltDeg = Math.min(30, Math.max(1, payload.tiltDeg))
+        }
+        if (typeof payload.exposure === 'number' && Number.isFinite(payload.exposure)) {
+          linked.item.exposure = Math.min(1.5, Math.max(0.3, payload.exposure))
+        }
+        if (payload.multiplex === 'angle') delete linked.item.multiplex
+        else if (payload.multiplex) linked.item.multiplex = payload.multiplex
+        if (typeof payload.stripWidthMm === 'number' && Number.isFinite(payload.stripWidthMm)) {
+          linked.item.stripWidthMm = Math.min(4, Math.max(0.2, payload.stripWidthMm))
+        }
+        if (typeof payload.suppression === 'number' && Number.isFinite(payload.suppression)) {
+          linked.item.suppression = Math.min(3, Math.max(0, payload.suppression))
+        }
+        if (payload.spin === true) linked.item.spin = true
+        else if (payload.spin === false) delete linked.item.spin
+        if (payload.deadZoneFill === 'background') delete linked.item.deadZoneFill
+        else if (payload.deadZoneFill === 'spinFill') linked.item.deadZoneFill = 'spinFill'
+        for (const oldP of oldPaths) {
+          if (!frames.includes(oldP)) evictUnusedPictureCache(oldP)
+        }
+      } catch (e) {
+        if (!payload.liveUpdate) notifyError(String(e))
+      }
+      return
+    }
+
+    await addAnimationFrames(frames, {
+      name: payload.name,
+      colour: payload.colour,
+      tiltDeg: payload.tiltDeg,
+      exposure: payload.exposure,
+      multiplex: payload.multiplex,
+      stripWidthMm: payload.stripWidthMm,
+      suppression: payload.suppression,
+      spin: payload.spin,
+      deadZoneFill: payload.deadZoneFill,
+      firstAnalysis: payload.analysis,
+      sourceKey: payload.sourceKey,
+    })
+  }
+}
+
+function locateItem(id: string): { pos: HoloPosition; idx: number; item: HoloItem } | null {
+  for (const pos of scene.value.positions) {
+    const idx = pos.items.findIndex((i) => i.id === id)
+    if (idx >= 0) return { pos, idx, item: pos.items[idx] }
+  }
+  return null
+}
+
+function moveItemToPosition(loc: { pos: HoloPosition; idx: number; item: HoloItem }, targetPosId?: string, index?: number) {
+  const dest = targetPosId ? scene.value.positions.find((q) => q.id === targetPosId) : loc.pos
+  if (!dest) return
+  if (dest.spin && loc.item.kind === 'model') return
+  const [moved] = loc.pos.items.splice(loc.idx, 1)
+  const insertAt = typeof index === 'number' && Number.isFinite(index)
+    ? Math.max(0, Math.min(dest.items.length, Math.round(index)))
+    : dest.id === loc.pos.id
+      ? Math.max(0, Math.min(dest.items.length, loc.idx))
+      : 0
+  dest.items.splice(insertAt, 0, moved)
+}
+
+function applyLightingCommand(cmd: Record<string, unknown>) {
+  if (Array.isArray(cmd.lampMm) && cmd.lampMm.length === 3 && cmd.lampMm.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+    opts.lampMm = [...cmd.lampMm] as Vec3
+    syncCylindricalFromLampMm(opts.lampMm)
+  }
+  if (typeof cmd.distanceMm === 'number' && Number.isFinite(cmd.distanceMm)) {
+    opts.distanceMm = Math.round(Math.min(1200, Math.max(120, cmd.distanceMm)))
+  }
+  if (cmd.eyeOffsetMm === null) {
+    opts.eyeOffsetMm = [0, 0]
+  } else if (
+    Array.isArray(cmd.eyeOffsetMm) &&
+    cmd.eyeOffsetMm.length >= 2 &&
+    typeof cmd.eyeOffsetMm[0] === 'number' &&
+    typeof cmd.eyeOffsetMm[1] === 'number' &&
+    Number.isFinite(cmd.eyeOffsetMm[0]) &&
+    Number.isFinite(cmd.eyeOffsetMm[1])
+  ) {
+    opts.eyeOffsetMm = [
+      Math.round(Math.min(300, Math.max(-300, cmd.eyeOffsetMm[0])) * 10) / 10,
+      Math.round(Math.min(300, Math.max(-300, cmd.eyeOffsetMm[1])) * 10) / 10,
+    ]
+  }
+  if (typeof cmd.fiducial === 'boolean') {
+    opts.fiducial = cmd.fiducial
+  }
+  if (typeof cmd.chromaWeight === 'number' && Number.isFinite(cmd.chromaWeight)) {
+    opts.chromaWeight = Math.min(10, Math.max(0, cmd.chromaWeight))
+  }
+  if (typeof cmd.exposure === 'number' && Number.isFinite(cmd.exposure)) {
+    opts.exposure = Math.min(3, Math.max(0.05, cmd.exposure))
+  }
+  nameLamp()
+}
+
+async function handleSceneCommand(cmd: BridgeSceneCommand) {
+  if (cmd.op === 'open_design') {
+    await openDesignAt(cmd.path)
+    return
+  }
+
+  if (cmd.op === 'new_design') {
+    const size: DiscSizeCm = cmd.discSizeCm === 8 ? 8 : 12
+    const fresh = emptyScene(size)
+    fresh.lampMm = [...LAMP_HELD_MM] as Vec3
+    fresh.distanceMm = DEFAULT_DISTANCE_MM
+    fresh.fiducial = true
+    scene.value = fresh
+    positionId.value = fresh.positions[0].id
+    lookTurn.value = fresh.positions[0].phiDeg
+    pickedRaw.value = []
+    selectedId.value = null
+    selectedImageId.value = null
+    selectedCropId.value = null
+    designDir.value = null
+    draftName.value = cmd.name ?? ''
+    editing.value = null
+    missingFiles.value = []
+    clearHistory()
+    markSaved()
+    enterDesign()
+    return
+  }
+
+  if (home.value) ensureOpenSceneForAutomation()
+
+  if (cmd.op === 'save_design') {
+    const dir = typeof cmd.dir === 'string' && cmd.dir.trim() ? cmd.dir.trim() : null
+    if (dir) {
+      await commitSaveDesign(dir)
+    } else if (designDir.value) {
+      await commitSaveDesign(designDir.value)
+    } else {
+      await saveDesign(false)
+    }
+    return
+  }
+
+  if (cmd.op === 'set_params') {
+    pushHistory()
+    if (typeof cmd.lampPreset === 'string' && cmd.lampPreset in LAMP_PRESETS) {
+      applyLampPreset(cmd.lampPreset as LampPresetId)
+    }
+    applyLightingCommand(cmd)
+    if (cmd.discSizeCm === 8 || cmd.discSizeCm === 12) {
+      scene.value.discSizeCm = cmd.discSizeCm
+    }
+    if (typeof cmd.description === 'string') {
+      scene.value.description = cmd.description.trim() || undefined
+    }
+    if (typeof cmd.presetId === 'string' && s.presets.some((p) => p.id === cmd.presetId)) {
+      s.presetId = cmd.presetId
+    }
+    if (cmd.burnSafety && typeof cmd.burnSafety === 'object') {
+      const bs = cmd.burnSafety as Record<string, unknown>
+      if (typeof bs.servoSafeDither === 'boolean') s.config.servoSafeDither = bs.servoSafeDither
+      if (typeof bs.maxDarkDutyCycle === 'number' && Number.isFinite(bs.maxDarkDutyCycle)) {
+        s.config.maxDarkDutyCycle = Math.min(0.85, Math.max(0.5, Math.round(bs.maxDarkDutyCycle * 100) / 100))
+      }
+    }
+    if (cmd.dataArea && typeof cmd.dataArea === 'object') {
+      const da = cmd.dataArea as Record<string, unknown>
+      const sources = Array.isArray(da.sources)
+        ? da.sources.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((path) => ({ path }))
+        : dataSources.value
+      const outerMm = da.outerMm === null ? undefined : typeof da.outerMm === 'number' && Number.isFinite(da.outerMm) ? da.outerMm : scene.value.data?.outerMm
+      scene.value.data = sources.length || outerMm != null ? { sources, ...(outerMm != null ? { outerMm } : {}) } : undefined
+    }
+    if (cmd.previewTab === 'scene' || cmd.previewTab === 'edit') tab.value = 'edit'
+    else if (cmd.previewTab === 'preview') tab.value = 'preview'
+    if (typeof cmd.previewT === 'number' && Number.isFinite(cmd.previewT)) {
+      previewT.value = Math.min(1, Math.max(0, cmd.previewT))
+    }
+    if (typeof cmd.lookTurn === 'number' && Number.isFinite(cmd.lookTurn)) {
+      lookTurn.value = cmd.lookTurn
+    }
+    return
+  }
+
+  if (cmd.op === 'manage_position') {
+    const action = cmd.action
+    if (action === 'select') {
+      const target = typeof cmd.id === 'string' ? scene.value.positions.find((q) => q.id === cmd.id) : null
+      if (target) goToPosition(target.id)
+      return
+    }
+    if (action === 'add') {
+      if (scene.value.positions.length >= MAX_POSITIONS) return
+      pushHistory()
+      const phi = typeof cmd.phiDeg === 'number' && Number.isFinite(cmd.phiDeg) ? wrapDeg(cmd.phiDeg) : freePhi(scene.value.positions)
+      const q = makePosition(cmd.spin === true ? 0 : phi)
+      if (typeof cmd.name === 'string') q.name = cmd.name
+      if (typeof cmd.neutral === 'number' && Number.isFinite(cmd.neutral)) q.neutral = Math.max(0, cmd.neutral)
+      if (cmd.spin === true) q.spin = true
+      const idx = typeof cmd.index === 'number' && Number.isFinite(cmd.index)
+        ? Math.max(0, Math.min(scene.value.positions.length, Math.round(cmd.index)))
+        : scene.value.positions.length
+      scene.value.positions.splice(idx, 0, q)
+      goToPosition(q.id)
+      return
+    }
+    if (action === 'duplicate') {
+      if (scene.value.positions.length >= MAX_POSITIONS) return
+      const src = (typeof cmd.id === 'string' ? scene.value.positions.find((q) => q.id === cmd.id) : null) ?? position.value
+      pushHistory()
+      const copy: HoloPosition = JSON.parse(JSON.stringify(src))
+      copy.id = makeObjectId()
+      copy.name = typeof cmd.name === 'string' ? cmd.name : src.name ? `${src.name} copy` : ''
+      if (typeof cmd.phiDeg === 'number' && Number.isFinite(cmd.phiDeg)) {
+        copy.phiDeg = copy.spin ? 0 : wrapDeg(cmd.phiDeg)
+      } else if (!copy.spin) {
+        copy.phiDeg = freePhi(scene.value.positions)
+      }
+      copy.crops = copy.crops.map((c) => cloneCrop(c, true))
+      copy.items = copy.items.map(itemUnderNewIds)
+      const at = scene.value.positions.indexOf(src)
+      scene.value.positions.splice(at + 1, 0, copy)
+      goToPosition(copy.id)
+      return
+    }
+    if (action === 'update') {
+      const target = (typeof cmd.id === 'string' ? scene.value.positions.find((q) => q.id === cmd.id) : null) ?? position.value
+      pushHistory()
+      if (typeof cmd.name === 'string') target.name = cmd.name
+      if (typeof cmd.spin === 'boolean') {
+        if (cmd.spin) {
+          if (!target.items.some((i) => i.kind === 'model')) {
+            target.spin = true
+            target.phiDeg = 0
+          }
+        } else {
+          delete target.spin
+        }
+      }
+      if (typeof cmd.phiDeg === 'number' && Number.isFinite(cmd.phiDeg) && !target.spin) {
+        target.phiDeg = wrapDeg(cmd.phiDeg)
+        if (target.id === position.value.id) lookTurn.value = target.phiDeg
+      }
+      if (cmd.neutral === null) {
+        delete target.neutral
+      } else if (typeof cmd.neutral === 'number' && Number.isFinite(cmd.neutral)) {
+        target.neutral = Math.max(0, cmd.neutral)
+      }
+      return
+    }
+    if (action === 'remove') {
+      if (scene.value.positions.length < 2) return
+      const target = (typeof cmd.id === 'string' ? scene.value.positions.find((q) => q.id === cmd.id) : null) ?? position.value
+      const at = scene.value.positions.indexOf(target)
+      pushHistory()
+      scene.value.positions = scene.value.positions.filter((q) => q.id !== target.id)
+      if (positionId.value === target.id) {
+        goToPosition(scene.value.positions[Math.max(0, at - 1)].id)
+      }
+      return
+    }
+    if (action === 'reorder') {
+      const target = typeof cmd.id === 'string' ? scene.value.positions.find((q) => q.id === cmd.id) : position.value
+      if (!target || typeof cmd.index !== 'number' || !Number.isFinite(cmd.index)) return
+      const from = scene.value.positions.indexOf(target)
+      if (from < 0) return
+      pushHistory()
+      scene.value.positions.splice(from, 1)
+      const to = Math.max(0, Math.min(scene.value.positions.length, Math.round(cmd.index)))
+      scene.value.positions.splice(to, 0, target)
+      return
+    }
+    return
+  }
+
+  if (cmd.op === 'manage_crop') {
+    const targetPos = (typeof cmd.positionId === 'string' ? scene.value.positions.find((q) => q.id === cmd.positionId) : null) ?? position.value
+    const action = cmd.action
+    const applyCropPatch = (crop: HoloCrop, src: Record<string, unknown>) => {
+      if (typeof src.name === 'string') crop.name = src.name
+      if (typeof src.visible === 'boolean') crop.visible = src.visible
+      if (typeof src.mode === 'string' && (CROP_MODES as readonly string[]).includes(src.mode)) crop.mode = src.mode as HoloCrop['mode']
+      if (crop.kind === 'sector') {
+        if (typeof src.side === 'string' && (CROP_SIDES as readonly string[]).includes(src.side)) crop.side = src.side as CropSide
+        if (typeof src.deg === 'number' && Number.isFinite(src.deg)) {
+          crop.deg = Math.min(crop.side === 'both' ? 90 : 180, Math.max(5, src.deg))
+        }
+        if (typeof src.offsetDeg === 'number' && Number.isFinite(src.offsetDeg)) {
+          crop.offsetDeg = Math.min(MAX_CROP_OFFSET_DEG, Math.max(-MAX_CROP_OFFSET_DEG, src.offsetDeg))
+        }
+      } else {
+        for (const k of ['x', 'y', 'size', 'stretchX', 'stretchY', 'rotationDeg'] as const) {
+          if (typeof src[k] === 'number' && Number.isFinite(src[k])) crop[k] = src[k] as number
+        }
+        if (crop.kind === 'polygon' && typeof src.sides === 'number' && Number.isFinite(src.sides)) {
+          crop.sides = Math.min(12, Math.max(3, Math.round(src.sides)))
+        }
+        if (crop.kind === 'mask' && (src.channel === 'luma' || src.channel === 'alpha')) {
+          crop.channel = src.channel
+        }
+      }
+    }
+
+    if (action === 'clear') {
+      pushHistory()
+      targetPos.crops = []
+      if (targetPos.id === position.value.id) selectedCropId.value = null
+      return
+    }
+    if (action === 'add') {
+      const kind = typeof cmd.kind === 'string' ? cmd.kind : 'sector'
+      let created: HoloCrop
+      if (kind === 'circle') {
+        created = makeCircleCrop()
+      } else if (kind === 'polygon') {
+        created = makePolygonCrop(typeof cmd.sides === 'number' ? cmd.sides : 6)
+      } else if (kind === 'mask' && typeof cmd.path === 'string' && cmd.path.trim()) {
+        const a = pictures.value[cmd.path] ?? (await call<ArtworkAnalysis>('analyze_artwork', { imagePath: cmd.path }))
+        pictures.value[cmd.path] = a
+        created = makeMaskCrop(cmd.path, a)
+      } else {
+        const side: CropSide = cmd.side === 'up' || cmd.side === 'down' || cmd.side === 'both' ? cmd.side : 'both'
+        const deg = typeof cmd.deg === 'number' && Number.isFinite(cmd.deg) ? cmd.deg : DEFAULT_CROP_DEG
+        const offsetDeg = typeof cmd.offsetDeg === 'number' && Number.isFinite(cmd.offsetDeg) ? cmd.offsetDeg : 0
+        created = makeSectorCrop(deg, side, offsetDeg)
+      }
+      applyCropPatch(created, cmd as Record<string, unknown>)
+      pushHistory()
+      const idx = typeof cmd.index === 'number' && Number.isFinite(cmd.index)
+        ? Math.max(0, Math.min(targetPos.crops.length, Math.round(cmd.index)))
+        : targetPos.crops.length
+      targetPos.crops.splice(idx, 0, created)
+      if (targetPos.id === position.value.id) {
+        chooseCrop(created.id)
+        openPositionPart('crops')
+      }
+      return
+    }
+    const cropId = typeof cmd.cropId === 'string' ? cmd.cropId : ''
+    const idx = targetPos.crops.findIndex((c) => c.id === cropId)
+    if (idx < 0) return
+    if (action === 'update') {
+      pushHistory()
+      applyCropPatch(targetPos.crops[idx], cmd as Record<string, unknown>)
+      return
+    }
+    if (action === 'remove') {
+      pushHistory()
+      targetPos.crops.splice(idx, 1)
+      if (selectedCropId.value === cropId) selectedCropId.value = null
+      return
+    }
+    if (action === 'reorder' && typeof cmd.index === 'number' && Number.isFinite(cmd.index)) {
+      pushHistory()
+      const [moved] = targetPos.crops.splice(idx, 1)
+      const to = Math.max(0, Math.min(targetPos.crops.length, Math.round(cmd.index)))
+      targetPos.crops.splice(to, 0, moved)
+      return
+    }
+    return
+  }
+
+  if (cmd.op === 'reorder_item') {
+    const loc = locateItem(cmd.id)
+    if (!loc) return
+    pushHistory()
+    moveItemToPosition(loc, typeof cmd.positionId === 'string' ? cmd.positionId : undefined, typeof cmd.index === 'number' ? cmd.index : undefined)
+    return
+  }
+
+  if (cmd.op === 'update_item') {
+    const loc = locateItem(cmd.id)
+    if (!loc) return
+    const { item: target } = loc
+    const patch = cmd.patch
+    pushHistory()
+    if (typeof patch.name === 'string') target.name = patch.name
+    if (isModel(target)) {
+      if (typeof patch.visible === 'boolean') target.visible = patch.visible
+      if (Array.isArray(patch.positionMm) && patch.positionMm.length === 3) target.positionMm = [...patch.positionMm] as Vec3
+      if (Array.isArray(patch.rotationDeg) && patch.rotationDeg.length === 3) target.rotationDeg = [...patch.rotationDeg] as Vec3
+      if (Array.isArray(patch.scaleMm) && patch.scaleMm.length === 3) target.scaleMm = [...patch.scaleMm] as Vec3
+      if (patch.mode === 'real' || patch.mode === 'transform') target.mode = patch.mode
+      if (typeof patch.parallax === 'number' && Number.isFinite(patch.parallax)) target.parallax = Math.min(6, Math.max(1, round1(patch.parallax)))
+      if (typeof patch.tiltDeg === 'number' && Number.isFinite(patch.tiltDeg)) target.tiltDeg = Math.min(30, Math.max(0, patch.tiltDeg))
+      if (typeof patch.colour === 'boolean') {
+        if (patch.colour) target.colour = true
+        else delete target.colour
+      }
+      if (patch.style && typeof patch.style === 'object') {
+        const st = patch.style as Record<string, unknown>
+        for (const k of ['lines', 'shading', 'texture'] as const) {
+          if (typeof st[k] === 'number' && Number.isFinite(st[k])) target.style[k] = Math.min(1, Math.max(0, st[k] as number))
+        }
+      }
+      if (patch.motion && typeof patch.motion === 'object') {
+        target.motion = buildMotionPatch(patch.motion as Record<string, unknown>)
+      }
+    } else {
+      for (const k of ['x', 'y', 'size', 'stretchX', 'stretchY', 'rotationDeg', 'contrast', 'brightness', 'repeatDensity', 'repeatAngle', 'repeatStagger'] as const) {
+        if (typeof patch[k] === 'number' && Number.isFinite(patch[k])) target[k] = patch[k] as number
+      }
+      for (const k of ['invert', 'pixelated', 'repeat', 'ring', 'colour'] as const) {
+        if (typeof patch[k] === 'boolean') target[k] = patch[k] as boolean
+      }
+      if (typeof patch.exposure === 'number' && Number.isFinite(patch.exposure)) {
+        target.exposure = Math.min(2, Math.max(0.1, patch.exposure))
+      }
+      if (patch.deadZoneFill === 'background') delete target.deadZoneFill
+      else if (patch.deadZoneFill === 'spinFill') target.deadZoneFill = 'spinFill'
+      if (patch.colourSolver === 'enhanced') delete target.colourSolver
+      else if (patch.colourSolver === 'original') target.colourSolver = 'original'
+      if (isAnimation(target)) {
+        if (typeof patch.tiltDeg === 'number' && Number.isFinite(patch.tiltDeg)) target.tiltDeg = Math.min(30, Math.max(1, patch.tiltDeg))
+        if (patch.multiplex === 'angle') delete target.multiplex
+        else if (patch.multiplex === 'radialStrips' || patch.multiplex === 'hogelGrid' || patch.multiplex === 'sectors') {
+          target.multiplex = patch.multiplex
+        }
+        if (typeof patch.stripWidthMm === 'number' && Number.isFinite(patch.stripWidthMm)) {
+          target.stripWidthMm = Math.min(4, Math.max(0.2, patch.stripWidthMm))
+        }
+        if (typeof patch.suppression === 'number' && Number.isFinite(patch.suppression)) {
+          target.suppression = Math.min(3, Math.max(0, patch.suppression))
+        }
+        if (typeof patch.spin === 'boolean') {
+          if (patch.spin) target.spin = true
+          else delete target.spin
+        }
+      }
+    }
+    if (typeof patch.positionId === 'string' || typeof patch.index === 'number') {
+      const updatedLoc = locateItem(cmd.id)
+      if (updatedLoc) {
+        moveItemToPosition(
+          updatedLoc,
+          typeof patch.positionId === 'string' ? patch.positionId : undefined,
+          typeof patch.index === 'number' ? patch.index : undefined,
+        )
+      }
+    }
+    return
+  }
+
+  if (cmd.op === 'remove_item') {
+    pushHistory()
+    removeItem(scene.value, cmd.id)
+    if (selectedId.value === cmd.id) selectedId.value = null
+    if (selectedImageId.value === cmd.id) selectedImageId.value = null
+    return
+  }
+
+  if (cmd.op === 'set_lighting') {
+    pushHistory()
+    applyLightingCommand(cmd)
+  }
+}
+
+let drainingImports = false
+async function drainBridgeImports() {
+  if (drainingImports) return
+  drainingImports = true
+  try {
+    while (s.pendingBridgeImports.length > 0) {
+      const next = s.pendingBridgeImports.shift()!
+      await handleBridgeImport(next)
+    }
+  } finally {
+    drainingImports = false
+  }
+}
+
+let drainingCommands = false
+async function drainSceneCommands() {
+  if (drainingCommands) return
+  drainingCommands = true
+  try {
+    while (s.pendingSceneCommands.length > 0) {
+      const next = s.pendingSceneCommands.shift()!
+      await handleSceneCommand(next)
+    }
+  } finally {
+    drainingCommands = false
+  }
+}
+
+watch(() => s.pendingBridgeImports.length, () => void drainBridgeImports(), { immediate: true })
+watch(() => s.pendingSceneCommands.length, () => void drainSceneCommands(), { immediate: true })
+
+let liveSyncTimer = 0
+function scheduleLiveSync() {
+  window.clearTimeout(liveSyncTimer)
+  liveSyncTimer = window.setTimeout(() => {
+    const syncedScene = home.value
+      ? null
+      : {
+          ...cloneScene(scene.value),
+          lampMm: [...opts.lampMm] as Vec3,
+          distanceMm: opts.distanceMm,
+          ...(opts.eyeOffsetMm[0] !== 0 || opts.eyeOffsetMm[1] !== 0 ? { eyeOffsetMm: [...opts.eyeOffsetMm] as [number, number] } : {}),
+          ...(opts.fiducial ? { fiducial: true } : {}),
+        }
+    void call('holo_sync_live_scene', {
+      scene: syncedScene,
+      designDir: home.value ? null : designDir.value,
+      presetId: s.preset?.id ?? null,
+      options: home.value
+        ? null
+        : {
+            chromaWeight: opts.chromaWeight,
+            exposure: opts.exposure,
+            servoSafeDither: s.config.servoSafeDither,
+            maxDarkDutyCycle: s.config.maxDarkDutyCycle,
+            activePositionId: position.value.id,
+            tab: tab.value === 'edit' ? 'scene' : 'preview',
+            previewT: previewT.value,
+            lookTurn: lookTurn.value,
+          },
+    }).catch(() => {})
+  }, 150)
+}
+watch(
+  [
+    scene,
+    designDir,
+    () => s.preset?.id,
+    home,
+    () => opts.lampMm,
+    () => opts.distanceMm,
+    () => opts.eyeOffsetMm,
+    () => opts.fiducial,
+    () => opts.chromaWeight,
+    () => opts.exposure,
+    () => s.config.servoSafeDither,
+    () => s.config.maxDarkDutyCycle,
+    positionId,
+    tab,
+    previewT,
+    lookTurn,
+  ],
+  scheduleLiveSync,
+  { deep: true, immediate: true },
+)
 
 /** The design face on, as the editor shows it, for the burn page's disc. */
 function designPicture(): DiscPicture | undefined {
@@ -2537,6 +3685,8 @@ onMounted(async () => {
   }
   window.addEventListener('keydown', onKeyDown)
   void setupTauriFileDrop()
+  void loadPluginImporters()
+  watch(() => s.view, (v) => { if (v === 'holo') void loadPluginImporters() })
 
   void loadRecents()
 })
@@ -2546,6 +3696,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeyDown)
   unlistenQuit?.()
   clearTimeout(previewTimer)
+  window.clearTimeout(liveSyncTimer)
   unlistenTauriDrop?.()
 })
 </script>
@@ -2609,6 +3760,7 @@ img.thumb { object-fit: cover; }
 .positions .pos { touch-action: none; }
 .positions .pos.dragging { position: relative; z-index: 1; cursor: grabbing; box-shadow: inset 0 0 0 1px var(--oc-accent), var(--oc-shadow-md); }
 .field { display: flex; flex-direction: column; gap: var(--oc-space-2xs); }
+.info-tip { display: inline-flex; align-items: center; cursor: help; }
 .data-facts { display: flex; flex-direction: column; gap: var(--oc-space-xs); }
 .fact-row { display: flex; justify-content: space-between; gap: var(--oc-space-sm); }
 /* How full the ring set by hand is, drawn like a slider's rail. */

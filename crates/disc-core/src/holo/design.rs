@@ -277,9 +277,13 @@ pub fn plain_spectrum(bit_um: f64) -> Spectrum {
     optics::spectrum(&efm_plus::transitions(&e.codes), 1024 * 16, bit_um, 0.0)
 }
 
-pub fn entry_spectrum(bytes: &[u8], bit_um: f64) -> Spectrum {
+pub fn entry_spectrum_with_f_min(bytes: &[u8], bit_um: f64, f_min: f64) -> Spectrum {
     let e = efm_plus::encode_after_sync(&bytes[..CORE_BYTES]);
-    optics::spectrum(&efm_plus::transitions(&e.codes), CORE_BYTES as u32 * 16, bit_um, 0.0)
+    optics::spectrum_with_f_min(&efm_plus::transitions(&e.codes), CORE_BYTES as u32 * 16, bit_um, 0.0, f_min)
+}
+
+pub fn entry_spectrum(bytes: &[u8], bit_um: f64) -> Spectrum {
+    entry_spectrum_with_f_min(bytes, bit_um, optics::F_MIN)
 }
 
 /// Build responses for `cb` + plain data, normalising luminance to the peak of the first
@@ -291,7 +295,14 @@ pub fn responses_with_ref_peak(
     source_blur: f64,
     sigma_r: f64,
 ) -> Responses {
-    let mut specs: Vec<Spectrum> = cb.entries.iter().map(|e| entry_spectrum(&e.bytes, bit_um)).collect();
+    let mut specs: Vec<Spectrum> = cb
+        .entries
+        .iter()
+        .map(|e| {
+            let f_min = if e.f0 < 0.29 { optics::F_MIN_LFC } else { optics::F_MIN };
+            entry_spectrum_with_f_min(&e.bytes, bit_um, f_min)
+        })
+        .collect();
     specs.push(plain_spectrum(bit_um));
     let cmf = optics::cmf_table();
     let lams: Vec<f64> = (0..cmf.len()).map(|i| (optics::NM_FIRST + i as f64 * optics::NM_STEP) * 1e-3).collect();

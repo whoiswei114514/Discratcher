@@ -29,6 +29,8 @@ pub const BINS: usize = 1000;
 /// Below this the along-track spectrum is the run's mean level, which every track shares and
 /// which therefore only feeds the groove's own orders: left out.
 pub const F_MIN: f64 = 0.12;
+/// Lower along-track floor for sub-fundamental low-frequency carriers (above cross-track coherence).
+pub const F_MIN_LFC: f64 = 0.05;
 
 impl Spectrum {
     /// Power at `f` (sign ignored: the waveform is real), linear between bins.
@@ -68,8 +70,9 @@ impl Spectrum {
 }
 
 /// Power spectrum of a run whose level changes at `transitions` (channel bits) over
-/// `len_bits`, with bits `bit_um` long and edges blurred by a Gaussian of `edge_um`.
-pub fn spectrum(transitions: &[u32], len_bits: u32, bit_um: f64, edge_um: f64) -> Spectrum {
+/// `len_bits`, with bits `bit_um` long and edges blurred by a Gaussian of `edge_um`,
+/// suppressing spatial frequencies below `f_min` cycles/µm.
+pub fn spectrum_with_f_min(transitions: &[u32], len_bits: u32, bit_um: f64, edge_um: f64, f_min: f64) -> Spectrum {
     let df = F_MAX / BINS as f64;
     let len_um = len_bits as f64 * bit_um;
     // Phasor recurrence along the frequency grid: one complex multiply per edge per bin.
@@ -92,11 +95,17 @@ pub fn spectrum(transitions: &[u32], len_bits: u32, bit_um: f64, edge_um: f64) -
             let st = step[i];
             *c = (c.0 * st.0 - c.1 * st.1, c.0 * st.1 + c.1 * st.0);
         }
-        let p = if f < F_MIN { 0.0 } else { (re * re + im * im) / (TAU * f).powi(2) / len_um };
+        let p = if f < f_min { 0.0 } else { (re * re + im * im) / (TAU * f).powi(2) / len_um };
         let mtf = (-(TAU * f * edge_um).powi(2)).exp();
         s.push((p * mtf) as f32);
     }
     Spectrum { df, s }
+}
+
+/// Power spectrum of a run whose level changes at `transitions` (channel bits) over
+/// `len_bits`, with bits `bit_um` long and edges blurred by a Gaussian of `edge_um`.
+pub fn spectrum(transitions: &[u32], len_bits: u32, bit_um: f64, edge_um: f64) -> Spectrum {
+    spectrum_with_f_min(transitions, len_bits, bit_um, edge_um, F_MIN)
 }
 
 /// CIE 1931 2° matching functions, multi-lobe fit of Wyman, Sloan and Shirley (2013).

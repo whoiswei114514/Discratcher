@@ -1,7 +1,11 @@
 //! Tauri shell: thin commands over disc-core. Long jobs run on blocking threads and report
 //! through events, so the window stays live.
 
+#![recursion_limit = "256"]
+
+mod bridge;
 mod community;
+mod plugins;
 
 use disc_core::artwork::{self, ArtworkAnalysis, Composition, Picture};
 use disc_core::composition;
@@ -20,12 +24,37 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Default)]
-struct Studio {
+pub(crate) struct Studio {
     cancel: Arc<AtomicBool>,
     /// Jobs holding a drive exclusively. Quitting waits for them to let go.
     holding: Arc<AtomicUsize>,
     /// Pictures decoded for the fallback preview, by path.
     pictures: Mutex<std::collections::HashMap<String, Arc<Picture>>>,
+    pub(crate) live_scene: Mutex<Option<serde_json::Value>>,
+    pub(crate) live_options: Mutex<Option<serde_json::Value>>,
+    pub(crate) live_design_dir: Mutex<Option<String>>,
+    pub(crate) live_preset_id: Mutex<Option<String>>,
+    pub(crate) bridge: std::sync::OnceLock<Arc<bridge::BridgeState>>,
+}
+
+impl Studio {
+    pub(crate) fn bridge(&self) -> &Arc<bridge::BridgeState> {
+        self.bridge
+            .get_or_init(|| Arc::new(bridge::BridgeState::default()))
+    }
+
+    pub(crate) fn is_holding(&self) -> bool {
+        self.holding.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) fn fresh_cancel(&self) -> Arc<AtomicBool> {
+        self.cancel.store(false, Ordering::Relaxed);
+        self.cancel.clone()
+    }
+
+    pub(crate) fn hold(&self) -> Holding {
+        Holding::acquire(&self.holding)
+    }
 }
 
 /// Long edge of the pictures the previews work from.
@@ -42,13 +71,13 @@ fn presets_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 /// Temp file then rename: a crash mid-write must not cost hours of measuring.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-fn user_presets(app: &AppHandle) -> Result<Vec<DiscGeometryPreset>, String> {
+pub(crate) fn user_presets(app: &AppHandle) -> Result<Vec<DiscGeometryPreset>, String> {
     match std::fs::read(presets_path(app)?) {
         Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("预设文件已损坏：{e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -85,7 +114,10 @@ fn add_calibration_record(app: AppHandle, record: serde_json::Value) -> Result<(
 /// Probing a drive costs tens of milliseconds, and the page asks every three
 /// seconds, so it runs on a blocking thread rather than the UI one.
 #[tauri::command]
-async fn list_optical_drives(fresh: Option<bool>) -> Result<Vec<OpticalDriveInfo>, String> {
+async fn list_optical_drives(state: State<'_, Studio>, fresh: Option<bool>) -> Result<Vec<OpticalDriveInfo>, String> {
+    if state.is_holding() {
+        return Err("busy".into());
+    }
     blocking(move || {
         // A disc the drive struggles to read answers drutil in seconds, so a poll reads the
         // one already known; only a user's refresh or the end of a job asks the drive again.
@@ -205,12 +237,16 @@ fn fresh_cancel(state: &State<Studio>) -> Arc<AtomicBool> {
 
 /// Counts a job as holding the drive for as long as it lives. Declared before the drive, so
 /// it is dropped after it: the count falls only once the drive is released and remounted.
-struct Holding(Arc<AtomicUsize>);
+pub(crate) struct Holding(Arc<AtomicUsize>);
 
 impl Holding {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter.clone())
+    }
+
     fn new(state: &State<Studio>) -> Self {
-        state.holding.fetch_add(1, Ordering::SeqCst);
-        Self(state.holding.clone())
+        Self::acquire(&state.holding)
     }
 }
 
@@ -249,6 +285,13 @@ fn set_unsaved(unsaved: bool) {
 #[tauri::command]
 fn quit_app(app: AppHandle) {
     UNSAVED.store(false, Ordering::SeqCst);
+    bridge::cleanup_bridge_file_if_owner(&app);
+    app.exit(0);
+}
+
+pub(crate) fn force_quit_for_takeover(app: &AppHandle) {
+    UNSAVED.store(false, Ordering::SeqCst);
+    bridge::cleanup_bridge_file_if_owner(app);
     app.exit(0);
 }
 
@@ -278,7 +321,7 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, St
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
-fn iso_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn iso_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("burn");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
@@ -567,7 +610,7 @@ async fn holo_load_mesh(path: String) -> Result<tauri::ipc::Response, String> {
     .map(tauri::ipc::Response::new)
 }
 
-fn solved_scene(
+pub(crate) fn solved_scene(
     scene: &disc_core::holo::model3d::Scene,
     options: &disc_core::holo::turntable::Options,
     preset: &DiscGeometryPreset,
@@ -919,14 +962,239 @@ async fn burn_iso_to_drive(
     .await
 }
 
+#[tauri::command]
+fn holo_sync_live_scene(
+    state: State<'_, Studio>,
+    scene: Option<serde_json::Value>,
+    design_dir: Option<String>,
+    preset_id: Option<String>,
+    options: Option<serde_json::Value>,
+) {
+    *state.live_scene.lock().unwrap() = scene.filter(|v| !v.is_null());
+    *state.live_design_dir.lock().unwrap() = design_dir;
+    *state.live_preset_id.lock().unwrap() = preset_id;
+    *state.live_options.lock().unwrap() = options.filter(|v| !v.is_null());
+}
+
+#[tauri::command]
+fn holo_advise(
+    scene: Option<disc_core::holo::model3d::Scene>,
+    preset: DiscGeometryPreset,
+    lamp_mm: [f64; 3],
+    distance_mm: f64,
+    goal: Option<String>,
+    view_count: Option<usize>,
+    frame_count: Option<usize>,
+) -> disc_core::holo::advisor::OpticalReport {
+    disc_core::holo::advisor::analyze_scene_optics(
+        scene.as_ref(),
+        &preset,
+        lamp_mm,
+        distance_mm,
+        goal.as_deref(),
+        view_count,
+        frame_count,
+    )
+}
+
+#[tauri::command]
+async fn bridge_status(
+    app: AppHandle,
+    state: State<'_, Studio>,
+) -> Result<bridge::BridgeStatus, String> {
+    let _ = state.bridge();
+    blocking(move || Ok(bridge::get_status(&app))).await
+}
+
+#[tauri::command]
+async fn bridge_list_sequence_dir(dir: String) -> Result<Vec<String>, String> {
+    blocking(move || bridge::list_sequence_dir(&dir)).await
+}
+
+#[tauri::command]
+async fn plugins_list(app: AppHandle, refresh_status: Option<bool>) -> Result<Vec<plugins::PluginInfo>, String> {
+    let refresh = refresh_status.unwrap_or(false);
+    blocking(move || plugins::list_plugins(&app, refresh)).await
+}
+
+#[tauri::command]
+async fn plugin_refresh_status(app: AppHandle, id: String) -> Result<plugins::PluginInfo, String> {
+    blocking(move || plugins::refresh_status(&app, &id)).await
+}
+
+#[tauri::command]
+async fn plugin_install_from_url(app: AppHandle, source: String) -> Result<plugins::PluginInfo, String> {
+    plugins::install_from_url(app, source).await
+}
+
+#[tauri::command]
+async fn plugin_install_from_path(app: AppHandle, path: String) -> Result<plugins::PluginInfo, String> {
+    blocking(move || plugins::install_from_path(&app, &path)).await
+}
+
+#[tauri::command]
+async fn plugin_update(app: AppHandle, id: String) -> Result<plugins::PluginInfo, String> {
+    plugins::update_plugin(app, id).await
+}
+
+#[tauri::command]
+async fn plugin_remove(app: AppHandle, id: String, uninstall_host: Option<bool>) -> Result<(), String> {
+    blocking(move || plugins::remove_plugin(&app, &id, uninstall_host.unwrap_or(false))).await
+}
+
+#[tauri::command]
+async fn plugin_set_enabled(app: AppHandle, id: String, enabled: bool) -> Result<plugins::PluginInfo, String> {
+    blocking(move || plugins::set_enabled(&app, &id, enabled)).await
+}
+
+#[tauri::command]
+async fn plugin_set_host_path(app: AppHandle, id: String, path: String) -> Result<plugins::PluginInfo, String> {
+    blocking(move || plugins::set_host_path(&app, &id, path)).await
+}
+
+#[tauri::command]
+async fn plugin_install_host_addon(app: AppHandle, id: String) -> Result<plugins::PluginInfo, String> {
+    blocking(move || plugins::install_host_addon(&app, &id)).await
+}
+
+#[tauri::command]
+async fn plugin_uninstall_host_addon(app: AppHandle, id: String) -> Result<plugins::PluginInfo, String> {
+    blocking(move || plugins::uninstall_host_addon(&app, &id)).await
+}
+
+#[tauri::command]
+async fn plugin_launch(app: AppHandle, id: String, target: String) -> Result<(), String> {
+    blocking(move || plugins::launch_plugin(&app, &id, &target)).await
+}
+
+#[tauri::command]
+async fn plugin_file_importers(app: AppHandle) -> Result<Vec<plugins::PluginFileImporterView>, String> {
+    blocking(move || plugins::file_importers(&app)).await
+}
+
+#[tauri::command]
+async fn plugin_import_file(
+    app: AppHandle,
+    file_path: String,
+    options: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    blocking(move || plugins::import_file(&app, &file_path, options)).await
+}
+
+fn default_bridge_json_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        return std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|d| d.join("dev.popcornboom.discratcher").join("bridge.json"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|h| h.join("Library").join("Application Support").join("dev.popcornboom.discratcher").join("bridge.json"));
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        return std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+            .map(|d| d.join("dev.popcornboom.discratcher").join("bridge.json"));
+    }
+}
+
+fn cleanup_stale_webview_dirs(local_data_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(local_data_dir) else {
+        return;
+    };
+    let my_pid = std::process::id();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(pid_str) = name.strip_prefix("EBWebView-session-") else {
+            continue;
+        };
+        if let Ok(pid) = pid_str.parse::<u32>() {
+            if pid != my_pid && !bridge::is_pid_alive(pid) {
+                let _ = std::fs::remove_dir_all(&p);
+            }
+        }
+    }
+}
+
+fn build_main_window_with(app: &AppHandle, data_dir: Option<PathBuf>) -> tauri::Result<tauri::WebviewWindow> {
+    let mut builder = if let Some(cfg) = app.config().app.windows.first() {
+        tauri::WebviewWindowBuilder::from_config(app, cfg)?
+    } else {
+        tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+            .title("Discratcher")
+            .inner_size(1360.0, 860.0)
+    };
+    if let Some(dir) = data_dir {
+        builder = builder.data_directory(dir);
+    }
+    builder.build()
+}
+
+fn create_main_window(app: &tauri::App, action: bridge::StartupAction) -> tauri::Result<()> {
+    let handle = app.handle();
+    let local_dir = handle.path().app_local_data_dir().ok();
+    if let Some(ref dir) = local_dir {
+        cleanup_stale_webview_dirs(dir);
+    }
+    let isolated_dir = local_dir
+        .as_ref()
+        .map(|d| d.join(format!("EBWebView-session-{}", std::process::id())));
+    let res = match action {
+        bridge::StartupAction::LaunchIsolatedFallback => build_main_window_with(handle, isolated_dir),
+        bridge::StartupAction::LaunchNormal => match build_main_window_with(handle, None) {
+            Ok(win) => Ok(win),
+            Err(first_err) if handle.get_webview_window("main").is_none() => {
+                if let Some(ref dir) = local_dir {
+                    let _ = std::fs::create_dir_all(dir);
+                    let _ = std::fs::write(
+                        dir.join("startup-fallback.log"),
+                        format!("Default WebView2 init failed ({first_err}); retrying isolated profile.\n"),
+                    );
+                }
+                build_main_window_with(handle, isolated_dir)
+            }
+            Err(first_err) => Err(first_err),
+        },
+        bridge::StartupAction::ExitFocusedExisting => return Ok(()),
+    };
+    if let Err(ref err) = res {
+        if let Some(ref dir) = local_dir {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join("startup-error.log"), format!("{err}\n"));
+        }
+    }
+    res.map(|_| ())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let action = bridge::coordinate_existing_instance(default_bridge_json_path().as_deref());
+    if action == bridge::StartupAction::ExitFocusedExisting {
+        return;
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Studio::default())
+        .setup(move |app| {
+            create_main_window(app, action)?;
+            bridge::start(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             list_optical_drives,
             get_presets,
@@ -979,6 +1247,23 @@ pub fn run() {
             quit_app,
             cache_iso_path,
             remove_cached_iso,
+            holo_sync_live_scene,
+            holo_advise,
+            bridge_status,
+            bridge_list_sequence_dir,
+            plugins_list,
+            plugin_refresh_status,
+            plugin_install_from_url,
+            plugin_install_from_path,
+            plugin_update,
+            plugin_remove,
+            plugin_set_enabled,
+            plugin_set_host_path,
+            plugin_install_host_addon,
+            plugin_uninstall_host_addon,
+            plugin_launch,
+            plugin_file_importers,
+            plugin_import_file,
         ])
         .on_window_event(|w, e| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = e {
@@ -989,11 +1274,15 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|app, e| {
-            if let tauri::RunEvent::ExitRequested { api, .. } = e {
+        .run(|app, e| match e {
+            tauri::RunEvent::ExitRequested { api, .. } => {
                 if hold_for_unsaved(app) || release_then_exit(app) {
                     api.prevent_exit();
                 }
             }
+            tauri::RunEvent::Exit => {
+                bridge::cleanup_bridge_file_if_owner(app);
+            }
+            _ => {}
         });
 }

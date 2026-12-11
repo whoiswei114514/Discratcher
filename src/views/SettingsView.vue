@@ -136,6 +136,8 @@
           </div>
         </section>
 
+        <PluginManagerCard />
+
         <section class="card">
           <header class="card-header">
             <UiIcon :path="mdiUpdate" :size="16" class="card-icon" />
@@ -176,6 +178,7 @@
 import { mdiAlertOctagonOutline, mdiCogOutline, mdiFolderOpenOutline, mdiFolderOutline, mdiPaletteOutline, mdiRefresh, mdiShieldCheckOutline, mdiUpdate } from '@mdi/js'
 import { computed, onMounted, ref } from 'vue'
 import { defaultDesignLocation, pickFolder, revealPath } from '../api'
+import PluginManagerCard from '../components/PluginManagerCard.vue'
 import UiButton from '../components/UiButton.vue'
 import UiColorPicker from '../components/UiColorPicker.vue'
 import UiIcon from '../components/UiIcon.vue'

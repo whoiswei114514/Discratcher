@@ -113,10 +113,12 @@ pub fn open(path: &Path) -> Result<(serde_json::Value, Option<PathBuf>), String>
         if let Some(p) = item.get_mut("path") {
             absolute(p);
         }
-        // A frame is placed on its own, so it carries its own path.
+        // A frame is placed on its own (object with `path`), while legacy sequence items list path strings.
         for f in item.get_mut("frames").and_then(|f| f.as_array_mut()).into_iter().flatten() {
             if let Some(p) = f.get_mut("path") {
                 absolute(p);
+            } else if f.is_string() {
+                absolute(f);
             }
         }
     };
@@ -545,11 +547,18 @@ mod tests {
             mode: Default::default(),
             parallax: 2.0,
             tilt_deg: 0.0,
+            colour: false,
+            source_key: None,
         }
     }
 
     fn picture(path: &str, id: &str) -> SceneImage {
-        SceneImage { id: id.into(), name: "p".into(), width: 4, height: 4, colour: false, exposure: None, frames: vec![], tilt_deg: 0.0, layer: Layer { path: path.into(), ..Layer::plain() } }
+        SceneImage {
+            id: id.into(), name: "p".into(), width: 4, height: 4, colour: false, exposure: None, frames: vec![], tilt_deg: 0.0,
+            multiplex: Default::default(), strip_width_mm: None, suppression: None, spin: false,
+            colour_solver: Default::default(), dead_zone_fill: Default::default(), source_key: None,
+            layer: Layer { path: path.into(), ..Layer::plain() },
+        }
     }
 
     /// A model and the built-in star (which is never copied) at one position, a picture at another.

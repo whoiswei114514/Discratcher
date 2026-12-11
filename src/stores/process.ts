@@ -31,7 +31,7 @@ export interface ProcessStep {
    * A step that names it is timed, and its estimate and progress curve learn from earlier
    * steps of the same kind (`timings.ts`).
    */
-  timing?: () => { key: string; scope: string }
+  timing?: () => { key: string; scope: string } | undefined
   /** Stopping here costs the user a disc, so stopping has to be confirmed. */
   dangerous?: () => boolean
   run: (ctx: StepContext) => Promise<unknown>
@@ -53,6 +53,7 @@ export interface ViewingSetup {
   tiltDeg: number
   lampMm: Vec3
   distanceMm: number
+  eyeOffsetMm?: [number, number]
   /** Physical disc outer radius in mm (40 for 8 cm, 60 for 12 cm); defaults to 60. */
   discOuterMm?: number
 }

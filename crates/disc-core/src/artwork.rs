@@ -15,6 +15,7 @@ use std::sync::Arc;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Layer {
+    #[serde(default)]
     pub path: String,
     /// Centre, as a share of the diameter from the disc centre; y points down.
     pub x: f64,
@@ -513,10 +514,15 @@ impl Composition {
         (cover >= 0.5).then_some(grey)
     }
 
-    /// RGB, each channel 0 ..= 255, where pictures cover at least half of the spot, and none
-    /// where they leave it bare.
+    /// Luma (0 ..= 255) and cumulative coverage (0 ..= 1) at a disc position.
     #[inline]
-    pub fn sample_rgb_covered(&self, x: f64, y: f64) -> Option<[f32; 3]> {
+    pub fn sample_luma_alpha(&self, x: f64, y: f64) -> (f32, f32) {
+        self.sample_with_cover(x, y)
+    }
+
+    /// RGB, each channel 0 ..= 255, and cumulative coverage (0 ..= 1) at a disc position.
+    #[inline]
+    pub fn sample_rgb_alpha(&self, x: f64, y: f64) -> ([f32; 3], f32) {
         let mut rgb = [255.0f32; 3];
         let mut cover = 0.0f32;
         for l in &self.layers {
@@ -530,6 +536,14 @@ impl Composition {
             }
             cover += (1.0 - cover) * a;
         }
+        (rgb, cover)
+    }
+
+    /// RGB, each channel 0 ..= 255, where pictures cover at least half of the spot, and none
+    /// where they leave it bare.
+    #[inline]
+    pub fn sample_rgb_covered(&self, x: f64, y: f64) -> Option<[f32; 3]> {
+        let (rgb, cover) = self.sample_rgb_alpha(x, y);
         (cover >= 0.5).then_some(rgb)
     }
 

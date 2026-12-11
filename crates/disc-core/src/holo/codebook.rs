@@ -53,13 +53,13 @@ pub struct Codebook {
     pub entries: Vec<Entry>,
 }
 
-/// Band powers on the evaluation grid for a run's marks.
-fn band_power(trans: &[u32], bit_um: f64) -> Vec<f64> {
-    let n = ((EVAL_HI - EVAL_LO) / EVAL_DF) as usize + 1;
+/// Band powers on the evaluation grid from `eval_lo` up to `EVAL_HI` for a run's marks.
+fn band_power_from(trans: &[u32], bit_um: f64, eval_lo: f64) -> Vec<f64> {
+    let n = ((EVAL_HI - eval_lo) / EVAL_DF) as usize + 1;
     let mut cur: Vec<(f64, f64)> = trans
         .iter()
         .map(|&x| {
-            let a = -std::f64::consts::TAU * EVAL_LO * x as f64 * bit_um;
+            let a = -std::f64::consts::TAU * eval_lo * x as f64 * bit_um;
             (a.cos(), a.sin())
         })
         .collect();
@@ -72,7 +72,7 @@ fn band_power(trans: &[u32], bit_um: f64) -> Vec<f64> {
         .collect();
     let mut out = Vec::with_capacity(n);
     for k in 0..n {
-        let f = EVAL_LO + k as f64 * EVAL_DF;
+        let f = eval_lo + k as f64 * EVAL_DF;
         let (mut re, mut im) = (0.0, 0.0);
         for (i, c) in cur.iter_mut().enumerate() {
             if i % 2 == 0 {
@@ -88,6 +88,11 @@ fn band_power(trans: &[u32], bit_um: f64) -> Vec<f64> {
         out.push((re * re + im * im) / (f * f));
     }
     out
+}
+
+/// Band powers on the evaluation grid for a run's marks.
+fn band_power(trans: &[u32], bit_um: f64) -> Vec<f64> {
+    band_power_from(trans, bit_um, EVAL_LO)
 }
 
 /// Is the whole run choice free from a SYNC code on?
@@ -592,18 +597,60 @@ pub fn low_carrier_entries(bit_um: f64) -> Vec<Entry> {
     LOW_CARRIER_MOTIFS.iter().map(|motif| entry_from_motif(motif, bit_um)).collect()
 }
 
+/// Verified ultra-low-frequency choice-free EFM+ cycles (`0.117..0.274 /um` at `bit_um = 0.1333`,
+/// `dsv_peak <= 9`, zero drive swap choices on 81B/91B sync frames) that shrink the dead-zone wedge
+/// and red-gap near the 3h/9h dead axis when evaluated with `optics::F_MIN_LFC = 0.05`.
+pub const ULTRA_LOW_CARRIER_MOTIFS: &[&[u8]] = &[
+    &[0x91, 0xF4, 0x90, 0xF0],             // ~0.117 /um (dsv 9, low harmonics)
+    &[0x59, 0xD7, 0xF8],                   // ~0.156 /um (dsv 8)
+    &[0x92, 0x8F, 0x95, 0xEC],             // ~0.176 /um (dsv 7)
+    &[0x8B],                               // ~0.234 /um (dsv 5)
+    &[0xF2, 0x83, 0xAB, 0x98, 0xB4, 0x74], // ~0.273 /um (dsv 8)
+];
+
+fn entry_from_motif_lfc(motif: &[u8], bit_um: f64) -> Entry {
+    const EVAL_LO_LFC: f64 = 0.05;
+    let bytes: Vec<u8> = (0..ENTRY_BYTES).map(|i| motif[i % motif.len()]).collect();
+    let e = efm_plus::encode_after_sync(&bytes);
+    debug_assert!(e.choices.is_empty(), "LFC motif {motif:02X?} must be choice free");
+    let (_, dsv_peak) = efm_plus::dsv(&efm_plus::nrzi(&e.codes));
+    let p = band_power_from(&efm_plus::transitions(&e.codes[..CORE_BYTES]), bit_um, EVAL_LO_LFC);
+    let total: f64 = p.iter().sum();
+    let max_bin = (((0.30 - EVAL_LO_LFC) / EVAL_DF).round() as usize).min(p.len().saturating_sub(1));
+    let (best_k, _) = p[..=max_bin]
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap_or((0, &0.0));
+    let f0 = EVAL_LO_LFC + best_k as f64 * EVAL_DF;
+    let inside: f64 = p
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| ((EVAL_LO_LFC + *k as f64 * EVAL_DF) - f0).abs() <= HALF_BAND)
+        .map(|(_, v)| v)
+        .sum();
+    let purity = inside / total.max(1e-12);
+    Entry { bytes, f0, purity, dsv_peak }
+}
+
+/// Build the verified 91-byte ultra-low-frequency choice-free entries (`0.117..0.274 /um`) for `bit_um`.
+pub fn ultra_low_carrier_entries(bit_um: f64) -> Vec<Entry> {
+    ULTRA_LOW_CARRIER_MOTIFS.iter().map(|motif| entry_from_motif_lfc(motif, bit_um)).collect()
+}
+
 /// Build the verified 91-byte dark periodic choice-free entries for `bit_um`.
 pub fn dark_entries(bit_um: f64) -> Vec<Entry> {
     DARK_MOTIFS.iter().map(|motif| entry_from_motif(motif, bit_um)).collect()
 }
 
 /// Return a designer codebook containing all entries of `base` (unchanged at `0..base.entries.len()`)
-/// followed by the high-purity periodic entries, the searched sub-fundamental low-frequency
-/// periodic carriers, and the searched dark entries.
+/// followed by the high-purity periodic entries, sub-fundamental low-frequency carriers,
+/// ultra-low-frequency dead-zone-shrinking carriers, and searched dark entries.
 pub fn designer_extend(base: &Codebook) -> Codebook {
     let mut entries = base.entries.clone();
     entries.extend(periodic_entries(base.bit_um));
     entries.extend(low_carrier_entries(base.bit_um));
+    entries.extend(ultra_low_carrier_entries(base.bit_um));
     entries.extend(dark_entries(base.bit_um));
     Codebook { bit_um: base.bit_um, entries }
 }
@@ -1011,6 +1058,26 @@ mod tests {
             assert!(enc81.choices.is_empty(), "low carrier {i} 81B choices");
             assert!(efm_plus::rll_ok(&enc81.codes), "low carrier {i} 81B RLL");
             assert!(f.purity > 0.35, "low carrier {i} purity {}", f.purity);
+        }
+    }
+
+    #[test]
+    fn ultra_low_carrier_motifs_are_choice_free_and_cover_low_band() {
+        let bit_um = 0.1333;
+        let entries = ultra_low_carrier_entries(bit_um);
+        assert_eq!(entries.len(), 5);
+        for (i, e) in entries.iter().enumerate() {
+            assert_eq!(e.bytes.len(), ENTRY_BYTES);
+            assert!(e.bytes.iter().all(|&b| b >= 0x58));
+            assert!((0.09..=0.29).contains(&e.f0), "lfc {i} f0={} out of range", e.f0);
+            let enc91 = efm_plus::encode_after_sync(&e.bytes);
+            assert!(enc91.choices.is_empty(), "lfc {i} 91B choices");
+            assert!(efm_plus::rll_ok(&enc91.codes), "lfc {i} 91B RLL");
+            let (_, dsv91) = efm_plus::dsv(&efm_plus::nrzi(&enc91.codes));
+            assert!(dsv91 <= 10, "lfc {i} dsv {dsv91} > 10");
+            let enc81 = efm_plus::encode_after_sync(&e.bytes[..CORE_BYTES]);
+            assert!(enc81.choices.is_empty(), "lfc {i} 81B choices");
+            assert!(efm_plus::rll_ok(&enc81.codes), "lfc {i} 81B RLL");
         }
     }
 }
