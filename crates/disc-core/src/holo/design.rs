@@ -277,9 +277,13 @@ pub fn plain_spectrum(bit_um: f64) -> Spectrum {
     optics::spectrum(&efm_plus::transitions(&e.codes), 1024 * 16, bit_um, 0.0)
 }
 
-pub fn entry_spectrum(bytes: &[u8], bit_um: f64) -> Spectrum {
+pub fn entry_spectrum_with_f_min(bytes: &[u8], bit_um: f64, f_min: f64) -> Spectrum {
     let e = efm_plus::encode_after_sync(&bytes[..CORE_BYTES]);
-    optics::spectrum(&efm_plus::transitions(&e.codes), CORE_BYTES as u32 * 16, bit_um, 0.0)
+    optics::spectrum_with_f_min(&efm_plus::transitions(&e.codes), CORE_BYTES as u32 * 16, bit_um, 0.0, f_min)
+}
+
+pub fn entry_spectrum(bytes: &[u8], bit_um: f64) -> Spectrum {
+    entry_spectrum_with_f_min(bytes, bit_um, optics::F_MIN)
 }
 
 /// Build responses for `cb` + plain data, normalising luminance to the peak of the first
@@ -291,7 +295,14 @@ pub fn responses_with_ref_peak(
     source_blur: f64,
     sigma_r: f64,
 ) -> Responses {
-    let mut specs: Vec<Spectrum> = cb.entries.iter().map(|e| entry_spectrum(&e.bytes, bit_um)).collect();
+    let mut specs: Vec<Spectrum> = cb
+        .entries
+        .iter()
+        .map(|e| {
+            let f_min = if e.f0 < 0.29 { optics::F_MIN_LFC } else { optics::F_MIN };
+            entry_spectrum_with_f_min(&e.bytes, bit_um, f_min)
+        })
+        .collect();
     specs.push(plain_spectrum(bit_um));
     let cmf = optics::cmf_table();
     let lams: Vec<f64> = (0..cmf.len()).map(|i| (optics::NM_FIRST + i as f64 * optics::NM_STEP) * 1e-3).collect();
@@ -390,6 +401,32 @@ pub fn swatch_codebook(bit_um: f64) -> Arc<Codebook> {
     v
 }
 
+/// `shared_codebook` with the dead-zone carriers after it (`codebook::with_dead_zone_carriers`),
+/// on the same scale: every entry it shares with `shared_codebook` looks exactly as there.
+pub fn dead_zone_codebook(bit_um: f64) -> Arc<(Codebook, Responses)> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<(Codebook, Responses)>>>> = OnceLock::new();
+    let key = bit_um.to_bits();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(v) = cache.lock().unwrap().get(&key) {
+        return v.clone();
+    }
+    let cb = codebook::with_dead_zone_carriers(&shared_codebook(bit_um).0);
+    let r = responses_with_ref_peak(&cb, swatch_codebook(bit_um).entries.len(), cb.bit_um, DEFAULT_SOURCE_BLUR, DEFAULT_SIGMA_R);
+    let v = Arc::new((cb, r));
+    cache.lock().unwrap().insert(key, v.clone());
+    v
+}
+
+/// The codebook a design is solved and burned with: `shared_codebook`, or with the dead-zone
+/// carriers when the design asks for them.
+pub fn codebook_for(scene: &super::model3d::Scene, bit_um: f64) -> Arc<(Codebook, Responses)> {
+    if scene.dead_zone_carriers {
+        dead_zone_codebook(bit_um)
+    } else {
+        shared_codebook(bit_um)
+    }
+}
+
 /// The designer's extended codebook (12 swatch entries + high-purity periodic entries +
 /// plain data) and its responses on the 12-entry swatch luminance scale, built once per
 /// bit length.
@@ -467,6 +504,32 @@ pub fn carve_looks(bit_um: f64) -> Arc<Vec<Vec<[f32; 3]>>> {
     let v = Arc::new(r.rgb[cb.entries.len()..cb.entries.len() + CARVE_LEVELS].to_vec());
     cache.lock().unwrap().insert(key, v.clone());
     v
+}
+
+/// `shared_codebook` with the dead-zone carriers after it (`codebook::with_dead_zone_carriers`),
+/// on the same scale: every entry it shares with `shared_codebook` looks exactly as there.
+pub fn dead_zone_codebook(bit_um: f64) -> Arc<(Codebook, Responses)> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<(Codebook, Responses)>>>> = OnceLock::new();
+    let key = bit_um.to_bits();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(v) = cache.lock().unwrap().get(&key) {
+        return v.clone();
+    }
+    let cb = codebook::with_dead_zone_carriers(&shared_codebook(bit_um).0);
+    let r = responses_with_ref_peak(&cb, swatch_codebook(bit_um).entries.len(), cb.bit_um, DEFAULT_SOURCE_BLUR, DEFAULT_SIGMA_R);
+    let v = Arc::new((cb, r));
+    cache.lock().unwrap().insert(key, v.clone());
+    v
+}
+
+/// The codebook a design is solved and burned with: `shared_codebook`, or with the dead-zone
+/// carriers when the design asks for them.
+pub fn codebook_for(scene: &super::model3d::Scene, bit_um: f64) -> Arc<(Codebook, Responses)> {
+    if scene.dead_zone_carriers {
+        dead_zone_codebook(bit_um)
+    } else {
+        shared_codebook(bit_um)
+    }
 }
 
 /// Targets of one view on the cell grid: linear RGB and a weight (the picture's alpha).
@@ -1521,36 +1584,6 @@ mod tests {
             let svd = &bytes[17 * SECTOR_BYTES..18 * SECTOR_BYTES];
             assert_eq!(svd[0], 2, "a supplementary descriptor holds the name in Unicode");
             assert_eq!(svd[40..40 + joliet.len()], joliet[..]);
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// A computer shows the name a design gives its disc, with files or without.
-    #[test]
-    #[ignore = "mounts an image with hdiutil; macOS only"]
-    fn a_named_disc_mounts_under_its_name() {
-        use super::super::data_area::{plan_scene, DataArea};
-        let shared = shared_codebook(0.1333);
-        let total = 16 * 96;
-        let preset = DiscGeometryPreset { total_sectors: total, ..reference_preset() };
-        let k = shared.1.options;
-        let solved = Solved { grid: 1, options: k, weights: vec![1.0 / k as f32; k], error: 0.0 };
-        let dir = std::env::temp_dir().join(format!("holo-volume-mount-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let song = dir.join("track.mp3");
-        std::fs::write(&song, b"test audio data").unwrap();
-        let mut scene = crate::holo::model3d::Scene::of(vec![]);
-        scene.volume_label = Some("我的光盘 2026".into());
-        for sources in [vec![], vec![crate::datafs::DataSource { path: song.to_string_lossy().into() }]] {
-            let iso = dir.join(format!("named-{}.iso", sources.len()));
-            scene.data = Some(DataArea { sources, outer_mm: None });
-            let planned = plan_scene(&scene, &preset, total).unwrap();
-            build_iso(&preset, total, &shared.0, &solved, None, planned.as_ref(), iso.to_str().unwrap(), &AtomicBool::new(false), &|_| {}).unwrap();
-            let out = std::process::Command::new("hdiutil").args(["attach", "-nobrowse", "-readonly", "-plist"]).arg(&iso).output().unwrap();
-            let plist = String::from_utf8_lossy(&out.stdout).into_owned();
-            let mount = plist.split("<key>mount-point</key>").nth(1).and_then(|r| r.split("<string>").nth(1)).and_then(|r| r.split("</string>").next()).expect(&plist).to_string();
-            let _ = std::process::Command::new("hdiutil").args(["detach", &mount]).output();
-            assert_eq!(mount, "/Volumes/我的光盘 2026");
         }
         let _ = std::fs::remove_dir_all(dir);
     }

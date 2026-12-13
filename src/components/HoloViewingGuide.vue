@@ -17,6 +17,7 @@ import {
   MeshBasicMaterial,
   MeshStandardMaterial,
   PerspectiveCamera,
+  Quaternion,
   RingGeometry,
   Scene,
   Vector3,
@@ -25,7 +26,7 @@ import {
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { retint, themeColor, themeTick, tint } from '../theme'
-import { DISC_HOLE_RADIUS_MM, DISC_PHYSICAL_OUTER_MM } from '../holo/constants'
+import { DISC_HOLE_RADIUS_MM, DISC_PHYSICAL_OUTER_MM, lampTiltAxisScene } from '../holo/constants'
 import { createEyeCamera } from '../holo/eyeCamera'
 import { createLampModel } from '../holo/lampModel'
 import type { ViewingSetup } from '../stores/process'
@@ -46,7 +47,7 @@ function keep<T extends { dispose(): void }>(x: T): T {
   return x
 }
 
-/** The disc, with a mark near the rim so its turning shows. */
+/** The disc, with a mark near the rim pointing toward the lamp azimuth so orientation shows. */
 function buildDisc(discOuter: number): Group {
   const disc = new Group()
   const face = new Mesh(
@@ -58,8 +59,10 @@ function buildDisc(discOuter: number): Group {
     keep(tint(new MeshBasicMaterial({ side: DoubleSide }), '--oc-3d-disc-edge')),
   )
   edge.position.z = 0.1
+  const lr = Math.hypot(props.lampMm[0], props.lampMm[1])
+  const [ux, uy] = lr < 1e-6 ? [0, 1] : [props.lampMm[0] / lr, props.lampMm[1] / lr]
   const mark = new Mesh(keep(new CircleGeometry(3, 24)), keep(tint(new MeshBasicMaterial(), '--oc-accent')))
-  mark.position.set(0, discOuter * 0.8, 0.2)
+  mark.position.set(ux * discOuter * 0.8, uy * discOuter * 0.8, 0.2)
   disc.add(face, edge, mark)
   return disc
 }
@@ -92,7 +95,7 @@ onMounted(() => {
   scene.add(lamp.mesh, lamp.cone)
   const eye = keep(createEyeCamera())
   eye.fade(1)
-  eye.place(props.distanceMm)
+  eye.place(props.distanceMm, props.eyeOffsetMm)
   scene.add(eye.group)
   stopTint = watch(themeTick, () => retint(scene))
 
@@ -123,12 +126,18 @@ onMounted(() => {
   observer.observe(el)
   size()
 
+  const tiltAxis = new Vector3(...lampTiltAxisScene(props.lampMm))
+  const qTilt = new Quaternion()
   const loop = (now: number) => {
     frame = requestAnimationFrame(loop)
     if (!renderer || document.hidden) return
-    // Rocked left and right through the tilt the design was solved for, or turned.
-    if (props.mode === 'transform') disc.rotation.y = (props.tiltDeg * Math.sin(now / 600) * Math.PI) / 180
-    else disc.rotation.z = -now / 2600
+    // Rocked toward/away from the lamp through the solved tilt (pitch for overhead, roll for side), or turned.
+    if (props.mode === 'transform') {
+      qTilt.setFromAxisAngle(tiltAxis, (props.tiltDeg * Math.sin(now / 600) * Math.PI) / 180)
+      disc.quaternion.copy(qTilt)
+    } else {
+      disc.rotation.z = -now / 2600
+    }
     controls?.update()
     renderer.render(scene, camera)
   }

@@ -356,6 +356,22 @@ export async function call(cmd: string, a: Record<string, any>): Promise<unknown
     case 'set_temp_dir':
       if (cmd === 'set_temp_dir') mockTemp = typeof a.path === 'string' && a.path ? `${a.path}/Discratcher` : ''
       return { path: mockTemp || '/Users/demo/Library/Caches/discratcher', custom: !!mockTemp, missing: false }
+    case 'holo_sync_live_scene': return null
+    case 'bridge_status':
+      return {
+        running: false,
+        port: 47821,
+        bridgeUrl: 'http://127.0.0.1:47821',
+        bridgeFile: null,
+        linkedKeys: [],
+        lastError: null,
+      }
+    case 'bridge_list_sequence_dir': return []
+    case 'plugins_list':
+    case 'plugin_file_importers':
+      return []
+    case 'plugin_run_action':
+      return { ok: true }
     case 'burn_iso_to_drive':
       stop = false
       for (let p = 0; p <= 100; p += 4) {

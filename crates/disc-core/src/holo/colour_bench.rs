@@ -99,7 +99,7 @@ pub trait ColourMethod: Sync {
 
 /// Production method: robust multi-pose Oklab Gauss-Newton solver on the production codebook.
 pub struct RobustOklab {
-    poses: [(Pose, f64); 5],
+    poses: [(Pose, f64); 7],
 }
 
 impl RobustOklab {

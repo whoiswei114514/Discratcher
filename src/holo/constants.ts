@@ -45,10 +45,28 @@ export const LAMP_UP_MM = LAMP_UP_CM * 10
 export const LAMP_HELD_MM: Vec3 = cylindricalToLampMm(LAMP_RIGHT_MM, 90, LAMP_UP_MM)
 export const LAMP_FAR_MM: Vec3 = cylindricalToLampMm(LAMP_RIGHT_MM, 0, LAMP_UP_MM)
 export const LAMP_FAR_RIGHT_MM: Vec3 = cylindricalToLampMm(LAMP_RIGHT_MM, 45, LAMP_UP_MM)
+/** Co-located phone flashlight (~7 cm above camera lens at 30 cm viewing distance). */
+export const LAMP_FLASH_MM: Vec3 = [0, 70, 300]
+export const EYE_OFFSET_FLASH_MM: [number, number] = [0, 70]
+export const FLASH_DISTANCE_MM = 300
 
-/** The lamp positions offered by name: to the right, above, and above right. */
-export type LampPresetId = 'held' | 'far' | 'farRight'
-export const LAMP_PRESETS: Record<LampPresetId, Vec3> = { held: LAMP_HELD_MM, far: LAMP_FAR_MM, farRight: LAMP_FAR_RIGHT_MM }
+/** Scene-space Rodrigues tilt axis perpendicular to the lamp azimuth (`turntable::tilted_eye_and_lamp`). */
+export function lampTiltAxisScene(lampMm: Vec3): Vec3 {
+  const r = Math.hypot(lampMm[0], lampMm[1])
+  if (r < 1e-6) return [0, 1, 0]
+  const ux = lampMm[0] / r
+  const uy = lampMm[1] / r
+  return [Math.abs(uy) < 1e-9 ? 0 : -uy, ux, 0]
+}
+
+/** The lamp positions offered by name: to the right, above, above right, and phone flash. */
+export type LampPresetId = 'held' | 'far' | 'farRight' | 'flash'
+export const LAMP_PRESETS: Record<LampPresetId, Vec3> = {
+  held: LAMP_HELD_MM,
+  far: LAMP_FAR_MM,
+  farRight: LAMP_FAR_RIGHT_MM,
+  flash: LAMP_FLASH_MM,
+}
 
 /** Transform animation: the disc tilts left and right, from -tilt to +tilt as t runs 0 to 1. */
 export const DEFAULT_TRANSFORM_TILT_DEG = 3.5

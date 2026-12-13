@@ -17,21 +17,43 @@ export const framesOf = (i: HoloImage): Layer[] => [i, ...(i.frames ?? [])]
 
 /** Copies of the frames in order, each under its own id: the rows of the list, and what `setFrames` takes. */
 export function frameRows(img: HoloImage): Layer[] {
-  const { kind: _k, colour: _c, exposure: _e, frames, tiltDeg: _t, frameId, ...own } = img
+  const {
+    kind: _k,
+    colour: _c,
+    exposure: _e,
+    frames,
+    tiltDeg: _t,
+    frameId,
+    multiplex: _m,
+    stripWidthMm: _sw,
+    suppression: _su,
+    spin: _sp,
+    colourSolver: _cs,
+    deadZoneFill: _dz,
+    sourceKey: _sk,
+    ...own
+  } = img
   return [{ ...own, id: frameId ?? crypto.randomUUID() }, ...(frames ?? []).map((f) => ({ ...f }))]
 }
 
 /** Give `img` these frames, in order. With one left it is a still picture again. */
 export function setFrames(img: HoloImage, [first, ...rest]: Layer[]) {
   // What a layer leaves out takes its default, so nothing of the old first frame may stay.
-  const { id, kind, colour, exposure, tiltDeg } = img
+  const { id, kind, colour, exposure, tiltDeg, multiplex, stripWidthMm, suppression, spin, colourSolver, deadZoneFill, sourceKey } = img
   for (const k of Object.keys(img)) Reflect.deleteProperty(img, k)
-  Object.assign(img, first, { id, kind, colour: colour && !rest.length })
+  Object.assign(img, first, { id, kind, colour })
   if (exposure !== undefined) img.exposure = exposure
+  if (colourSolver !== undefined) img.colourSolver = colourSolver
+  if (deadZoneFill !== undefined) img.deadZoneFill = deadZoneFill
+  if (sourceKey !== undefined) img.sourceKey = sourceKey
   if (!rest.length) return
   img.frames = rest
   img.frameId = first.id
   if (tiltDeg !== undefined) img.tiltDeg = tiltDeg
+  if (multiplex !== undefined) img.multiplex = multiplex
+  if (stripWidthMm !== undefined) img.stripWidthMm = stripWidthMm
+  if (suppression !== undefined) img.suppression = suppression
+  if (spin !== undefined) img.spin = spin
 }
 
 /**

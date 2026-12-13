@@ -46,6 +46,10 @@ export function defaultInkStyle(): HoloInkStyle {
   return { ...DEFAULT_INK_STYLE }
 }
 
+export type SequenceMultiplex = 'angle' | 'radialStrips' | 'hogelGrid' | 'sectors'
+export type PictureColourSolver = 'enhanced' | 'original'
+export type DeadZoneFill = 'background' | 'spinFill'
+
 export interface HoloSceneObject {
   kind: 'model'
   id: string
@@ -63,6 +67,10 @@ export interface HoloSceneObject {
   parallax: number
   /** How far the disc tilts either way in transform mode, degrees; 0 takes the default. */
   tiltDeg: number
+  /** Solve this 3D object in colour rather than monochrome parallax. */
+  colour?: boolean
+  /** Optional external live-link source key (plugin workspace sync). */
+  sourceKey?: string
 }
 
 /** Which ends of a position's crop axis are kept: the top, the bottom, or both (`model3d::CropSide`). */
@@ -204,10 +212,37 @@ export interface HoloPosition {
  * (`animation.ts`), tilting `tiltDeg` either way (absent or 0 takes the default).
  * `text`: the words the app drew the picture from (`discText.ts`).
  */
-export type HoloImage = Layer & { kind: 'picture'; colour: boolean; exposure?: number; text?: DiscText; frames?: Layer[]; tiltDeg?: number; frameId?: string }
+export type HoloImage = Layer & {
+  kind: 'picture'
+  colour: boolean
+  exposure?: number
+  text?: DiscText
+  frames?: Layer[]
+  tiltDeg?: number
+  frameId?: string
+  multiplex?: SequenceMultiplex
+  stripWidthMm?: number
+  suppression?: number
+  spin?: boolean
+  colourSolver?: PictureColourSolver
+  deadZoneFill?: DeadZoneFill
+  sourceKey?: string
+}
 
-/** What a position shows: a model, or a flat picture. */
+/** What a position shows: a model, or a flat/animated picture. */
 export type HoloItem = HoloSceneObject | HoloImage
+
+/** True when an animated picture requests colour, spin, spatial H1/H2, or sector multiplexing. */
+export function isAdvancedAnimation(i: HoloImage): boolean {
+  return (
+    !!i.frames?.length &&
+    (!!i.colour ||
+      (i.multiplex !== undefined && i.multiplex !== 'angle') ||
+      !!i.spin ||
+      i.suppression != null ||
+      (i.deadZoneFill !== undefined && i.deadZoneFill !== 'background'))
+  )
+}
 
 /** An item with the id of the position holding it: a read-only view for drawing and picking. */
 export type Placed<T> = T & { positionId: string }
@@ -221,6 +256,10 @@ export interface HoloScene {
   lampMm?: Vec3
   /** How far the eye is from the disc, mm. With `lampMm`, the lighting the design is solved for. */
   distanceMm?: number
+  /** Optional viewer eye XY offset in scene space (mm), e.g. `[0, 70]` for phone flash. */
+  eyeOffsetMm?: [number, number]
+  /** Write a small high-contrast rim fiducial pointing toward the design lamp azimuth. */
+  fiducial?: boolean
   /** A line about the design, saved with it; absent when empty. */
   description?: string
   /** The name the disc shows when it is put in a computer; absent takes the app's own. */
@@ -337,6 +376,8 @@ export function cloneScene(scene: HoloScene): HoloScene {
     discSizeCm: sceneDiscSize(scene),
     ...(scene.lampMm ? { lampMm: [...scene.lampMm] as Vec3 } : {}),
     ...(scene.distanceMm != null ? { distanceMm: scene.distanceMm } : {}),
+    ...(scene.eyeOffsetMm ? { eyeOffsetMm: [...scene.eyeOffsetMm] as [number, number] } : {}),
+    ...(scene.fiducial ? { fiducial: true } : {}),
     ...(scene.description ? { description: scene.description } : {}),
     ...(scene.volumeLabel ? { volumeLabel: scene.volumeLabel } : {}),
     ...(tidyData(scene.data) ? { data: tidyData(scene.data) } : {}),
@@ -598,8 +639,19 @@ function asModel(item: unknown): HoloSceneObject | null {
     mode: asMode(o.mode),
     parallax: asParallax(o.parallax),
     tiltDeg: asTilt(o.tiltDeg),
+    ...(typeof o.colour === 'boolean' ? { colour: o.colour } : {}),
+    ...(typeof o.sourceKey === 'string' && o.sourceKey ? { sourceKey: o.sourceKey } : {}),
   }
 }
+
+const asMultiplex = (v: unknown): SequenceMultiplex | undefined =>
+  v === 'angle' || v === 'radialStrips' || v === 'hogelGrid' || v === 'sectors' ? v : undefined
+
+const asColourSolver = (v: unknown): PictureColourSolver | undefined =>
+  v === 'enhanced' || v === 'original' ? v : undefined
+
+const asDeadZoneFill = (v: unknown): DeadZoneFill | undefined =>
+  v === 'background' || v === 'spinFill' ? v : undefined
 
 function asPicture(item: unknown): HoloImage | null {
   const read = readLayer(item) as (Layer & { positionId?: unknown; text?: unknown }) | null
@@ -613,11 +665,57 @@ function asPicture(item: unknown): HoloImage | null {
   return {
     ...l,
     kind: 'picture',
-    colour: !!raw.colour && !frames.length && !text,
+    colour: !!raw.colour && !text,
     ...(text ? { text } : {}),
-    ...(typeof raw.exposure === 'number' && Number.isFinite(raw.exposure) ? { exposure: Math.min(1.5, Math.max(0.3, raw.exposure)) } : {}),
+    ...(typeof raw.exposure === 'number' && Number.isFinite(raw.exposure) ? { exposure: Math.min(2.0, Math.max(0.1, raw.exposure)) } : {}),
     ...(frames.length ? { frames, frameId: crypto.randomUUID() } : {}),
     ...(typeof raw.tiltDeg === 'number' && raw.tiltDeg > 0 ? { tiltDeg: asTilt(raw.tiltDeg) } : {}),
+    ...(asMultiplex(raw.multiplex) && raw.multiplex !== 'angle' ? { multiplex: asMultiplex(raw.multiplex) } : {}),
+    ...(typeof raw.stripWidthMm === 'number' && Number.isFinite(raw.stripWidthMm)
+      ? { stripWidthMm: Math.min(4.0, Math.max(0.2, raw.stripWidthMm)) }
+      : {}),
+    ...(typeof raw.suppression === 'number' && Number.isFinite(raw.suppression)
+      ? { suppression: Math.min(3.0, Math.max(0, raw.suppression)) }
+      : {}),
+    ...(raw.spin === true ? { spin: true } : {}),
+    ...(asColourSolver(raw.colourSolver) && raw.colourSolver !== 'enhanced' ? { colourSolver: asColourSolver(raw.colourSolver) } : {}),
+    ...(asDeadZoneFill(raw.deadZoneFill) && raw.deadZoneFill !== 'background' ? { deadZoneFill: asDeadZoneFill(raw.deadZoneFill) } : {}),
+    ...(typeof raw.sourceKey === 'string' && raw.sourceKey ? { sourceKey: raw.sourceKey } : {}),
+  }
+}
+
+function asLegacySequence(item: unknown): HoloImage | null {
+  if (!item || typeof item !== 'object') return null
+  const raw = item as Record<string, unknown>
+  if (!Array.isArray(raw.frames) || !raw.frames.length || typeof raw.frames[0] !== 'string') return null
+  const framePaths = raw.frames.filter((p): p is string => typeof p === 'string' && !!p)
+  if (!framePaths.length) return null
+  const base = readLayer({ ...raw, path: framePaths[0] }) as (Layer & { positionId?: unknown }) | null
+  if (!base) return null
+  const { positionId: _, ...l } = base
+  const tailFrames: Layer[] = framePaths.slice(1).map((path) => ({
+    ...l,
+    id: crypto.randomUUID(),
+    path,
+    name: fileName(path),
+  }))
+  return {
+    ...l,
+    kind: 'picture',
+    colour: !!raw.colour,
+    ...(typeof raw.exposure === 'number' && Number.isFinite(raw.exposure) ? { exposure: Math.min(2.0, Math.max(0.1, raw.exposure)) } : {}),
+    ...(tailFrames.length ? { frames: tailFrames, frameId: crypto.randomUUID() } : {}),
+    ...(typeof raw.tiltDeg === 'number' && raw.tiltDeg > 0 ? { tiltDeg: asTilt(raw.tiltDeg) } : {}),
+    ...(asMultiplex(raw.multiplex) && raw.multiplex !== 'angle' ? { multiplex: asMultiplex(raw.multiplex) } : {}),
+    ...(typeof raw.stripWidthMm === 'number' && Number.isFinite(raw.stripWidthMm)
+      ? { stripWidthMm: Math.min(4.0, Math.max(0.2, raw.stripWidthMm)) }
+      : {}),
+    ...(typeof raw.suppression === 'number' && Number.isFinite(raw.suppression)
+      ? { suppression: Math.min(3.0, Math.max(0, raw.suppression)) }
+      : {}),
+    ...(raw.spin === true ? { spin: true } : {}),
+    ...(asDeadZoneFill(raw.deadZoneFill) && raw.deadZoneFill !== 'background' ? { deadZoneFill: asDeadZoneFill(raw.deadZoneFill) } : {}),
+    ...(typeof raw.sourceKey === 'string' && raw.sourceKey ? { sourceKey: raw.sourceKey } : {}),
   }
 }
 
@@ -669,7 +767,14 @@ export function validateScene(raw: unknown): HoloScene {
       const crops = legacy ? [...parsed.filter((c) => c.mode === 'add'), ...parsed.filter((c) => c.mode === 'subtract')] : parsed
       const items = old || !Array.isArray(q.items)
         ? []
-        : q.items.map((i) => ((i as Record<string, unknown> | null)?.kind === 'picture' ? asPicture(i) : asModel(i))).filter((i): i is HoloItem => i !== null)
+        : q.items
+            .map((i) => {
+              const kind = (i as Record<string, unknown> | null)?.kind
+              if (kind === 'picture') return asPicture(i)
+              if (kind === 'sequence') return asLegacySequence(i)
+              return asModel(i)
+            })
+            .filter((i): i is HoloItem => i !== null)
       positions.push({
         id: q.id,
         name: typeof q.name === 'string' ? q.name : '',
@@ -692,6 +797,10 @@ export function validateScene(raw: unknown): HoloScene {
     ...(Array.isArray(rec.lampMm) ? { lampMm: asVec3(rec.lampMm, LAMP_HELD_MM) } : {}),
     // A design from before the distance was saved was solved at the usual one.
     distanceMm: typeof rec.distanceMm === 'number' && Number.isFinite(rec.distanceMm) ? Math.round(Math.min(600, Math.max(150, rec.distanceMm))) : DEFAULT_DISTANCE_MM,
+    ...(Array.isArray(rec.eyeOffsetMm) && rec.eyeOffsetMm.length >= 2 && Number.isFinite(rec.eyeOffsetMm[0]) && Number.isFinite(rec.eyeOffsetMm[1])
+      ? { eyeOffsetMm: [Number(rec.eyeOffsetMm[0]), Number(rec.eyeOffsetMm[1])] as [number, number] }
+      : {}),
+    ...(rec.fiducial === true ? { fiducial: true } : {}),
     ...(typeof rec.description === 'string' && rec.description.trim() ? { description: rec.description.trim() } : {}),
     ...(rec.deadZoneCarriers === true ? { deadZoneCarriers: true } : {}),
     ...(asVolumeLabel(rec.volumeLabel) ? { volumeLabel: asVolumeLabel(rec.volumeLabel) } : {}),

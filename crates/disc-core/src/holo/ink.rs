@@ -41,6 +41,8 @@ fn dot(a: V3, b: V3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+const SS: usize = 2;
+
 /// Brightness 0..1 of placed meshes seen from `eye`, `n` square over the disc, disc frame. The
 /// light stays with the viewer: it is turned by `angle` with them. Each mesh carries its own style.
 ///
@@ -56,20 +58,41 @@ pub fn draw_ortho(meshes: &[(Mesh, Style)], ranks: &[u32], angle: f64, n: usize,
     draw_with(meshes, ranks, None, angle, n, inner_mm, outer_mm)
 }
 
-fn draw_with(meshes: &[(Mesh, Style)], ranks: &[u32], eye: Option<V3>, angle: f64, n: usize, inner_mm: f64, outer_mm: f64) -> Vec<f32> {
-    const SS: usize = 2;
+/// Linear RGB 0..1 of placed meshes seen from `eye`, `n` square over the disc, disc frame.
+pub fn draw_rgb(meshes: &[(Mesh, Style)], ranks: &[u32], eye: V3, angle: f64, n: usize, inner_mm: f64, outer_mm: f64) -> Vec<[f32; 3]> {
+    draw_with_rgb(meshes, ranks, Some(eye), angle, n, inner_mm, outer_mm)
+}
+
+/// As [`draw_rgb`], seen face-on from infinitely far along `+z` (orthographic).
+pub fn draw_ortho_rgb(meshes: &[(Mesh, Style)], ranks: &[u32], angle: f64, n: usize, inner_mm: f64, outer_mm: f64) -> Vec<[f32; 3]> {
+    draw_with_rgb(meshes, ranks, None, angle, n, inner_mm, outer_mm)
+}
+
+struct Raster {
+    w: usize,
+    empty: f32,
+    depth: Vec<f32>,
+    normal: Vec<[f32; 3]>,
+    albedo: Vec<f32>,
+    rgb: Vec<[f32; 3]>,
+    owner: Vec<u32>,
+    bounds: (usize, usize, usize, usize),
+}
+
+fn rasterize(meshes: &[(Mesh, Style)], ranks: &[u32], eye: Option<V3>, n: usize, outer_mm: f64) -> Raster {
     let w = n * SS;
-    let px_mm = 2.0 * outer_mm / w as f64;
     let empty = if eye.is_some() { 0.0f32 } else { f32::NEG_INFINITY };
     let mut depth = vec![empty; w * w]; // perspective: 1/distance (0 empty); ortho: z_mm (-inf empty)
     let mut normal = vec![[0.0f32; 3]; w * w];
     let mut albedo = vec![0.0f32; w * w];
+    let mut rgb = vec![[0.0f32; 3]; w * w];
     let mut owner = vec![0u32; w * w];
     let mut rank = vec![0u32; w * w];
     let (mut x0, mut x1, mut y0, mut y1) = (w, 0usize, w, 0usize);
     for (mi, (m, _)) in meshes.iter().enumerate() {
         let r = ranks.get(mi).copied().unwrap_or(0);
-        for tri in &m.tris {
+        for (ti, tri) in m.tris.iter().enumerate() {
+            let tri_tex = m.tri_tex.get(ti).copied().filter(|&t| t != u16::MAX).and_then(|t| m.textures.get(t as usize));
             let mut p = [(0.0, 0.0, 0.0); 3];
             let mut ok = true;
             for (q, v) in p.iter_mut().zip(tri) {
@@ -123,7 +146,25 @@ fn draw_with(meshes: &[(Mesh, Style)], ranks: &[u32], eye: Option<V3>, angle: f6
                     let l = dot(nn, nn).sqrt().max(1e-9) * if facing < 0.0 { -1.0 } else { 1.0 };
                     nn = nn.map(|v| v / l);
                     normal[i] = nn.map(|v| v as f32);
-                    albedo[i] = mix(&|v| tri[v].albedo as f64) as f32;
+
+                    let col = [0, 1, 2].map(|ch| mix(&|v| tri[v].color[ch] as f64) as f32);
+                    if let Some(tex) = tri_tex {
+                        let u = mix(&|v| tri[v].uv[0] as f64) as f32;
+                        let v = mix(&|v| tri[v].uv[1] as f64) as f32;
+                        let tex_rgb = tex.sample_linear_rgb(u, v);
+                        let px_rgb = [col[0] * tex_rgb[0], col[1] * tex_rgb[1], col[2] * tex_rgb[2]];
+                        rgb[i] = px_rgb;
+                        albedo[i] = 0.2126 * px_rgb[0] + 0.7152 * px_rgb[1] + 0.0722 * px_rgb[2];
+                    } else {
+                        let va = mix(&|v| tri[v].albedo as f64) as f32;
+                        if col == [1.0, 1.0, 1.0] {
+                            rgb[i] = [va; 3];
+                            albedo[i] = va;
+                        } else {
+                            rgb[i] = col;
+                            albedo[i] = 0.2126 * col[0] + 0.7152 * col[1] + 0.0722 * col[2];
+                        }
+                    }
                 }
             }
             if hit {
@@ -131,49 +172,67 @@ fn draw_with(meshes: &[(Mesh, Style)], ranks: &[u32], eye: Option<V3>, angle: f6
             }
         }
     }
+    Raster { w, empty, depth, normal, albedo, rgb, owner, bounds: (x0, x1, y0, y1) }
+}
+
+/// Returns `(shade, ink)` for covered subpixel `(x, y)` inside `rast`.
+#[inline]
+fn shade_and_ink(rast: &Raster, meshes: &[(Mesh, Style)], eye: Option<V3>, light: V3, ll: f64, x: usize, y: usize) -> Option<(f64, f64, Style)> {
+    let w = rast.w;
+    let i = y * w + x;
+    if rast.depth[i] <= rast.empty {
+        return None;
+    }
+    let style = meshes[rast.owner[i] as usize].1;
+    let z = |qx: usize, qy: usize| {
+        let d = rast.depth[qy * w + qx];
+        if d > rast.empty {
+            Some(if eye.is_some() { 1.0 / d as f64 } else { -(d as f64) })
+        } else {
+            None
+        }
+    };
+    let mut ink = 0.0f64;
+    if style.lines > 0.0 {
+        const R: usize = 2;
+        for (dx, dy) in [(R, 0), (0, R)] {
+            if x < dx || y < dy || x + dx >= w || y + dy >= w {
+                continue;
+            }
+            if let (Some(a), Some(b), Some(c)) = (z(x - dx, y - dy), z(x, y), z(x + dx, y + dy)) {
+                // Only the far side is inked, so a line does not eat the nearer shape.
+                let bend = b - (a + c) / 2.0;
+                ink = ink.max(((bend - STEP_MM * 0.5) / (STEP_MM * 0.5)).clamp(0.0, 1.0));
+                let (na, nc) = (rast.normal[(y - dy) * w + x - dx], rast.normal[(y + dy) * w + x + dx]);
+                let cos = na[0] * nc[0] + na[1] * nc[1] + na[2] * nc[2];
+                ink = ink.max((((CREASE - cos) / 0.4) as f64).clamp(0.0, 1.0) * 0.8);
+            }
+        }
+    }
+    let nl = (dot(rast.normal[i].map(|v| v as f64), light) / ll).max(0.0);
+    let shade = 1.0 - style.shading * (1.0 - nl);
+    Some((shade, ink, style))
+}
+
+fn draw_with(meshes: &[(Mesh, Style)], ranks: &[u32], eye: Option<V3>, angle: f64, n: usize, inner_mm: f64, outer_mm: f64) -> Vec<f32> {
+    let rast = rasterize(meshes, ranks, eye, n, outer_mm);
     let mut out = vec![0.0f32; n * n];
+    let (x0, x1, y0, y1) = rast.bounds;
     if x0 > x1 {
         return out;
     }
-    let near = surroundings(&albedo, &depth, empty, w, (x0, x1, y0, y1), (LOCAL_MM / px_mm) as usize);
+    let px_mm = 2.0 * outer_mm / rast.w as f64;
+    let near = surroundings(&rast.albedo, &rast.depth, rast.empty, rast.w, (x0, x1, y0, y1), (LOCAL_MM / px_mm) as usize);
     let light = super::turntable::turn(model3d::scene_to_disc(LIGHT), angle);
     let ll = dot(light, light).sqrt();
     let value = |x: usize, y: usize| -> f32 {
-        let i = y * w + x;
-        if depth[i] <= empty {
+        let Some((shade, ink, style)) = shade_and_ink(&rast, meshes, eye, light, ll, x, y) else {
             return 0.0;
-        }
-        let style = &meshes[owner[i] as usize].1;
-        let z = |x: usize, y: usize| {
-            let d = depth[y * w + x];
-            if d > empty {
-                Some(if eye.is_some() { 1.0 / d as f64 } else { -(d as f64) })
-            } else {
-                None
-            }
         };
-        let mut ink = 0.0f64;
-        if style.lines > 0.0 {
-            const R: usize = 2;
-            for (dx, dy) in [(R, 0), (0, R)] {
-                if x < dx || y < dy || x + dx >= w || y + dy >= w {
-                    continue;
-                }
-                if let (Some(a), Some(b), Some(c)) = (z(x - dx, y - dy), z(x, y), z(x + dx, y + dy)) {
-                    // Only the far side is inked, so a line does not eat the nearer shape.
-                    let bend = b - (a + c) / 2.0;
-                    ink = ink.max(((bend - STEP_MM * 0.5) / (STEP_MM * 0.5)).clamp(0.0, 1.0));
-                    let (na, nc) = (normal[(y - dy) * w + x - dx], normal[(y + dy) * w + x + dx]);
-                    let cos = na[0] * nc[0] + na[1] * nc[1] + na[2] * nc[2];
-                    ink = ink.max((((CREASE - cos) / 0.4) as f64).clamp(0.0, 1.0) * 0.8);
-                }
-            }
-        }
-        let nl = (dot(normal[i].map(|v| v as f64), light) / ll).max(0.0);
-        let shade = 1.0 - style.shading * (1.0 - nl);
+        let i = y * rast.w + x;
         // Against its surroundings more than outright: dark hair is not a hole.
-        let local = (albedo[i] as f64 / near[i].max(0.02) as f64).clamp(0.0, 1.15) / 1.15 * 1.1;
-        let tone = 1.0 - style.texture + style.texture * (0.7 * local.min(1.0) + 0.3 * (albedo[i] as f64).sqrt());
+        let local = (rast.albedo[i] as f64 / near[i].max(0.02) as f64).clamp(0.0, 1.15) / 1.15 * 1.1;
+        let tone = 1.0 - style.texture + style.texture * (0.7 * local.min(1.0) + 0.3 * (rast.albedo[i] as f64).sqrt());
         (shade * tone * (1.0 - style.lines * ink)) as f32
     };
     out.par_chunks_mut(n).enumerate().for_each(|(cy, row)| {
@@ -194,6 +253,53 @@ fn draw_with(meshes: &[(Mesh, Style)], ranks: &[u32], eye: Option<V3>, angle: f6
                     }
                 }
                 *o = s / (SS * SS) as f32 * mask;
+            }
+        }
+    });
+    out
+}
+
+fn draw_with_rgb(meshes: &[(Mesh, Style)], ranks: &[u32], eye: Option<V3>, angle: f64, n: usize, inner_mm: f64, outer_mm: f64) -> Vec<[f32; 3]> {
+    let rast = rasterize(meshes, ranks, eye, n, outer_mm);
+    let mut out = vec![[0.0f32; 3]; n * n];
+    let (x0, x1, y0, y1) = rast.bounds;
+    if x0 > x1 {
+        return out;
+    }
+    let light = super::turntable::turn(model3d::scene_to_disc(LIGHT), angle);
+    let ll = dot(light, light).sqrt();
+    let value = |x: usize, y: usize| -> [f32; 3] {
+        let Some((shade, ink, style)) = shade_and_ink(&rast, meshes, eye, light, ll, x, y) else {
+            return [0.0; 3];
+        };
+        let i = y * rast.w + x;
+        let mul = (shade * (1.0 - style.lines * ink)) as f32;
+        let tex_mix = style.texture as f32;
+        let px = rast.rgb[i];
+        [0, 1, 2].map(|c| ((1.0 - tex_mix) + tex_mix * px[c].clamp(0.0, 1.0)) * mul)
+    };
+    out.par_chunks_mut(n).enumerate().for_each(|(cy, row)| {
+        if cy * SS > y1 || cy * SS + SS < y0 {
+            return;
+        }
+        for (cx, o) in row.iter_mut().enumerate() {
+            if cx * SS > x1 || cx * SS + SS < x0 {
+                continue;
+            }
+            let at = |c: usize| ((c as f64 + 0.5) / n as f64 - 0.5) * 2.0 * outer_mm;
+            let mask = model3d::radial_mask(at(cx), at(cy), inner_mm, outer_mm) as f32;
+            if mask > 0.0 {
+                let mut s = [0.0f32; 3];
+                for dy in 0..SS {
+                    for dx in 0..SS {
+                        let px = value(cx * SS + dx, cy * SS + dy);
+                        for c in 0..3 {
+                            s[c] += px[c];
+                        }
+                    }
+                }
+                let inv = mask / (SS * SS) as f32;
+                *o = [s[0] * inv, s[1] * inv, s[2] * inv];
             }
         }
     });
@@ -245,8 +351,12 @@ mod tests {
     use crate::holo::model3d::Vertex;
 
     fn quad(x: [f64; 2], y: [f64; 2], z: f64, albedo: f32) -> Mesh {
-        let v = |x, y| Vertex { pos: [x, y, z], normal: [0.0, 0.0, 1.0], albedo };
-        Mesh { tris: vec![[v(x[0], y[0]), v(x[1], y[0]), v(x[1], y[1])], [v(x[0], y[0]), v(x[1], y[1]), v(x[0], y[1])]] }
+        let v = |x, y| Vertex { pos: [x, y, z], normal: [0.0, 0.0, 1.0], albedo, color: [1.0; 3], uv: [0.0, 0.0] };
+        Mesh {
+            tris: vec![[v(x[0], y[0]), v(x[1], y[0]), v(x[1], y[1])], [v(x[0], y[0]), v(x[1], y[1]), v(x[0], y[1])]],
+            tri_tex: vec![],
+            textures: vec![],
+        }
     }
 
     fn at(p: &[f32], n: usize, x: f64, y: f64) -> f32 {
@@ -317,5 +427,89 @@ mod tests {
         assert!(at(&p, n, 0.0, -41.0) > 0.85 && at(&p, n, 9.0, -41.0) > 0.85);
         let darkest = (0..40).map(|i| at(&p, n, 3.0 + i as f64 * 0.06, -41.0)).fold(1.0f32, f32::min);
         assert!(darkest < 0.6, "ortho overlap should be inked: {darkest}");
+    }
+
+    #[test]
+    fn textured_glb_quad_samples_per_pixel_in_draw_and_draw_rgb() {
+        use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+        use std::io::Cursor;
+
+        // 2x1 PNG texture: left pixel bright red [255, 0, 0], right pixel dark blue [0, 0, 64]
+        // (distinct in both RGB hue and luminance so both draw and draw_rgb distinguish them).
+        let tex_img = RgbaImage::from_fn(2, 1, |x, _| {
+            if x == 0 { Rgba([255, 0, 0, 255]) } else { Rgba([0, 0, 64, 255]) }
+        });
+        let mut png = Vec::new();
+        DynamicImage::ImageRgba8(tex_img).write_to(&mut Cursor::new(&mut png), ImageFormat::Png).unwrap();
+
+        let mut bin = Vec::new();
+        // 2-triangle quad spanning [-12, 12] x [-52, -30] in disc frame (scene y in [30, 52])
+        for f in [
+            -12.0f32, 30.0, 0.0, 12.0, 30.0, 0.0, 12.0, 52.0, 0.0, -12.0, 52.0, 0.0,
+        ] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let uv_off = bin.len();
+        for f in [0.0f32, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let idx_off = bin.len();
+        for idx in [0u16, 1, 2, 0, 2, 3] {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        let img_off = bin.len();
+        bin.extend_from_slice(&png);
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1}},"indices":2,"material":0}}]}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],"textures":[{{"source":0}}],"images":[{{"bufferView":3,"mimeType":"image/png"}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":48}},{{"buffer":0,"byteOffset":{},"byteLength":32}},{{"buffer":0,"byteOffset":{},"byteLength":12}},{{"buffer":0,"byteOffset":{},"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC2"}},{{"bufferView":2,"componentType":5123,"count":6,"type":"SCALAR"}}]}}"#,
+            bin.len(),
+            uv_off,
+            idx_off,
+            img_off,
+            png.len()
+        );
+        let mut json_bytes = json_str.into_bytes();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let raw = model3d::load_glb_bytes(&glb).unwrap();
+        // Flip scene y to disc y so quad sits at [-12, 12] x [-52, -30] at z = 0.
+        let mut mesh = raw;
+        for tri in &mut mesh.tris {
+            for v in tri {
+                v.pos = model3d::scene_to_disc(v.pos);
+            }
+        }
+        let n = 256usize;
+        let style = Style { lines: 0.0, shading: 0.0, texture: 1.0 };
+        let grey = draw(&[(mesh.clone(), style)], &[], [0.0, 0.0, 350.0], 0.0, n, 24.0, 58.0);
+        let left_g = at(&grey, n, -6.0, -41.0);
+        let right_g = at(&grey, n, 6.0, -41.0);
+        assert!(left_g > right_g * 1.5, "left red texel ({left_g}) should be brighter than right dark-blue ({right_g})");
+
+        let rgb = draw_rgb(&[(mesh.clone(), style)], &[], [0.0, 0.0, 350.0], 0.0, n, 24.0, 58.0);
+        let c = |v: f64| ((v / 116.0 + 0.5) * n as f64) as usize;
+        let left_rgb = rgb[c(-41.0) * n + c(-6.0)];
+        let right_rgb = rgb[c(-41.0) * n + c(6.0)];
+        assert!(left_rgb[0] > 0.8 && left_rgb[2] < 0.05, "left should be red: {left_rgb:?}");
+        assert!(right_rgb[2] > right_rgb[0] && right_rgb[2] > 0.03, "right should be blue: {right_rgb:?}");
+        assert_eq!(rgb[0], [0.0, 0.0, 0.0], "off-mesh corner should be zero");
+
+        let ortho_rgb = draw_ortho_rgb(&[(mesh, style)], &[], 0.0, n, 24.0, 58.0);
+        assert_eq!(ortho_rgb[c(-41.0) * n + c(-6.0)], left_rgb);
     }
 }

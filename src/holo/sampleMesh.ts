@@ -8,11 +8,21 @@ export interface DisplayMeshData {
   normals: Float32Array
   indices: Uint32Array
   triangles: number
+  uvs?: Float32Array
+  colors?: Float32Array
+  atlasPng?: Uint8Array
+  hasColor?: boolean
+  singleTextureRepeat?: boolean
 }
+
+const DMSH_MAGIC = 0x48534d44 // "DMSH" little-endian
+const DMSH_HEADER_BYTES = 24
 
 /**
  * Decode binary payload from `holo_load_mesh`:
- * `[vCount:u32][iCount:u32][positions:f32*3V][normals:f32*3V][indices:u32*I]`
+ * - v2 (`"DMSH"` magic): `[magic:u32][version:u32=2][vCount:u32][iCount:u32][flags:u32][atlasLen:u32]`
+ *   followed by `positions (f32*3V)`, `normals (f32*3V)`, `uvs (f32*2V)`, `colors (f32*3V)`, `indices (u32*I)`, `atlasPng (u8*atlasLen)`
+ * - v1 fallback: `[vCount:u32][iCount:u32][positions:f32*3V][normals:f32*3V][indices:u32*I]`
  */
 export function decodeDisplayMesh(raw: ArrayBuffer | Uint8Array): DisplayMeshData {
   const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw)
@@ -20,7 +30,54 @@ export function decodeDisplayMesh(raw: ArrayBuffer | Uint8Array): DisplayMeshDat
     throw new Error('Display mesh buffer is truncated')
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const vCount = view.getUint32(0, true)
+  const firstWord = view.getUint32(0, true)
+
+  if (firstWord === DMSH_MAGIC) {
+    if (bytes.byteLength < DMSH_HEADER_BYTES) {
+      throw new Error('Display mesh v2 header is truncated')
+    }
+    const version = view.getUint32(4, true)
+    if (version !== 2) {
+      throw new Error(`Unsupported display mesh version: ${version}`)
+    }
+    const vCount = view.getUint32(8, true)
+    const iCount = view.getUint32(12, true)
+    const flags = view.getUint32(16, true)
+    const atlasLen = view.getUint32(20, true)
+
+    const posBytes = vCount * 12
+    const nrmBytes = vCount * 12
+    const uvBytes = vCount * 8
+    const colBytes = vCount * 12
+    const idxBytes = iCount * 4
+    const expected = DMSH_HEADER_BYTES + posBytes + nrmBytes + uvBytes + colBytes + idxBytes + atlasLen
+    if (bytes.byteLength < expected || vCount === 0 || iCount === 0) {
+      throw new Error('Display mesh v2 header does not match buffer size')
+    }
+
+    const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + expected)
+    let off = DMSH_HEADER_BYTES
+    const positions = new Float32Array(buf, off, vCount * 3); off += posBytes
+    const normals = new Float32Array(buf, off, vCount * 3); off += nrmBytes
+    const uvs = new Float32Array(buf, off, vCount * 2); off += uvBytes
+    const colors = new Float32Array(buf, off, vCount * 3); off += colBytes
+    const indices = new Uint32Array(buf, off, iCount); off += idxBytes
+    const atlasPng = atlasLen > 0 ? new Uint8Array(buf, off, atlasLen) : undefined
+
+    return {
+      positions,
+      normals,
+      indices,
+      triangles: Math.floor(iCount / 3),
+      uvs,
+      colors,
+      atlasPng,
+      hasColor: (flags & 1) !== 0,
+      singleTextureRepeat: (flags & 4) !== 0,
+    }
+  }
+
+  const vCount = firstWord
   const iCount = view.getUint32(4, true)
   const posBytes = vCount * 12
   const nrmBytes = vCount * 12

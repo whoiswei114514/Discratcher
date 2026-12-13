@@ -79,11 +79,37 @@ export async function pickImages(): Promise<string[]> {
 
 let mockModels = 0
 
-export async function pickModel(): Promise<string | null> {
+export async function pickModel(extraExtensions: string[] = []): Promise<string | null> {
   if (mock) return ['/Users/demo/star.obj', '/Users/demo/gem.glb'][mockModels++ % 2]
+  const exts = [...new Set(['obj', 'gltf', 'glb', ...extraExtensions.map((e) => e.replace(/^\./, '').toLowerCase()).filter(Boolean)])]
   const r = await open({
     multiple: false,
-    filters: [{ name: t('dialog.modelFilter'), extensions: ['obj', 'gltf', 'glb'] }],
+    filters: [{ name: t('dialog.modelFilter'), extensions: exts }],
+  })
+  return typeof r === 'string' ? r : null
+}
+
+export async function pickPluginZip(): Promise<string | null> {
+  if (mock) return '/Users/demo/sample-plugin.zip'
+  const r = await open({
+    multiple: false,
+    filters: [{ name: 'Plugin ZIP (.zip)', extensions: ['zip'] }],
+  })
+  return typeof r === 'string' ? r : null
+}
+
+export async function pickPluginFolder(): Promise<string | null> {
+  if (mock) return '/Users/demo/sample-plugin'
+  const r = await open({ directory: true, multiple: false })
+  return typeof r === 'string' ? r : null
+}
+
+export async function pickHostApp(kind: 'file' | 'directory', filter?: { name: string; extensions: string[] }): Promise<string | null> {
+  if (mock) return kind === 'directory' ? '/Applications/HostApp' : '/Applications/HostApp/app'
+  const r = await open({
+    directory: kind === 'directory',
+    multiple: false,
+    ...(kind === 'file' && filter && filter.extensions.length ? { filters: [filter] } : {}),
   })
   return typeof r === 'string' ? r : null
 }
