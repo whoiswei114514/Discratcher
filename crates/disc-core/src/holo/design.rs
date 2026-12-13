@@ -401,32 +401,6 @@ pub fn swatch_codebook(bit_um: f64) -> Arc<Codebook> {
     v
 }
 
-/// `shared_codebook` with the dead-zone carriers after it (`codebook::with_dead_zone_carriers`),
-/// on the same scale: every entry it shares with `shared_codebook` looks exactly as there.
-pub fn dead_zone_codebook(bit_um: f64) -> Arc<(Codebook, Responses)> {
-    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<(Codebook, Responses)>>>> = OnceLock::new();
-    let key = bit_um.to_bits();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(v) = cache.lock().unwrap().get(&key) {
-        return v.clone();
-    }
-    let cb = codebook::with_dead_zone_carriers(&shared_codebook(bit_um).0);
-    let r = responses_with_ref_peak(&cb, swatch_codebook(bit_um).entries.len(), cb.bit_um, DEFAULT_SOURCE_BLUR, DEFAULT_SIGMA_R);
-    let v = Arc::new((cb, r));
-    cache.lock().unwrap().insert(key, v.clone());
-    v
-}
-
-/// The codebook a design is solved and burned with: `shared_codebook`, or with the dead-zone
-/// carriers when the design asks for them.
-pub fn codebook_for(scene: &super::model3d::Scene, bit_um: f64) -> Arc<(Codebook, Responses)> {
-    if scene.dead_zone_carriers {
-        dead_zone_codebook(bit_um)
-    } else {
-        shared_codebook(bit_um)
-    }
-}
-
 /// The designer's extended codebook (12 swatch entries + high-purity periodic entries +
 /// plain data) and its responses on the 12-entry swatch luminance scale, built once per
 /// bit length.
@@ -504,32 +478,6 @@ pub fn carve_looks(bit_um: f64) -> Arc<Vec<Vec<[f32; 3]>>> {
     let v = Arc::new(r.rgb[cb.entries.len()..cb.entries.len() + CARVE_LEVELS].to_vec());
     cache.lock().unwrap().insert(key, v.clone());
     v
-}
-
-/// `shared_codebook` with the dead-zone carriers after it (`codebook::with_dead_zone_carriers`),
-/// on the same scale: every entry it shares with `shared_codebook` looks exactly as there.
-pub fn dead_zone_codebook(bit_um: f64) -> Arc<(Codebook, Responses)> {
-    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<(Codebook, Responses)>>>> = OnceLock::new();
-    let key = bit_um.to_bits();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(v) = cache.lock().unwrap().get(&key) {
-        return v.clone();
-    }
-    let cb = codebook::with_dead_zone_carriers(&shared_codebook(bit_um).0);
-    let r = responses_with_ref_peak(&cb, swatch_codebook(bit_um).entries.len(), cb.bit_um, DEFAULT_SOURCE_BLUR, DEFAULT_SIGMA_R);
-    let v = Arc::new((cb, r));
-    cache.lock().unwrap().insert(key, v.clone());
-    v
-}
-
-/// The codebook a design is solved and burned with: `shared_codebook`, or with the dead-zone
-/// carriers when the design asks for them.
-pub fn codebook_for(scene: &super::model3d::Scene, bit_um: f64) -> Arc<(Codebook, Responses)> {
-    if scene.dead_zone_carriers {
-        dead_zone_codebook(bit_um)
-    } else {
-        shared_codebook(bit_um)
-    }
 }
 
 /// Targets of one view on the cell grid: linear RGB and a weight (the picture's alpha).
