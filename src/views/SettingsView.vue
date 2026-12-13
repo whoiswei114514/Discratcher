@@ -152,6 +152,8 @@
         <PluginManagerCard />
 
         <section class="card">
+          <header class="card-header">
+            <UiIcon :path="mdiUpdate" :size="16" class="card-icon" />
             <span>{{ t('settings.updates') }}</span>
           </header>
           <div class="card-body">
