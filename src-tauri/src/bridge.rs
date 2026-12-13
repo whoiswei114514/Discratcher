@@ -2529,6 +2529,7 @@ mod tests {
             while alive_bg.load(AtomicOrdering::Relaxed) && idx < responses.len() {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                         if let Ok(req) = read_http_request(&mut stream, port) {
                             let route = format!("{} {}", req.method, req.path);
