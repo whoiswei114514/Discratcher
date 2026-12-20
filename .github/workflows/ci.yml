@@ -24,3 +24,11 @@ jobs:
       # Oracle tests skip themselves when ~/Github/discprobe-macos is absent.
       - run: cargo test -p disc-core --release
       - run: cargo check -p discratcher
+
+  linux-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - run: cargo test -p disc-core --release

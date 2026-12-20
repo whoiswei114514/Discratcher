@@ -95,7 +95,7 @@ The app looks for a new version at startup, or you can use Help → Check for up
 | macOS + LG GUD1N | Tested |
 | Other drives on macOS | Unverified |
 | Windows 11 + LG GUD1N | Tested |
-| Linux | Implemented, not tested on hardware |
+| Linux + TSSTcorp SU-208GB | Tested (requires `dvd+rw-tools` for DVD burning) |
 
 | Disc | Status |
 | --- | --- |

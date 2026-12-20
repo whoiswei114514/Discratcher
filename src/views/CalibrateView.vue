@@ -36,6 +36,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { call, CANCELLED, isMock, mockDev, on } from '../api'
 import { calibrationSeconds, CalibrationPlan, CD_MEASURE_FACTOR, isCd, REFERENCE_SHARE } from '../etaModel'
 import { driveScope, learnedSeconds } from '../timings'
+import { captureDrive, recordDiag, recordFailure } from '../diag'
 import { t } from '../i18n'
 import DrivePicker from '../components/DrivePicker.vue'
 import UiAdvanced from '../components/UiAdvanced.vue'
@@ -79,6 +80,7 @@ async function record(entry: Omit<CalibrationRecord, 'id' | 'durationSeconds' | 
   } catch (e) {
     // The log only feeds the time estimate; the calibration itself is saved either way.
     console.warn(t('cal.logFail', { e: String(e) }))
+    recordFailure('calibrate', e, { phase: 'record', rungs: rungs.value, reads: reads.value, rangePct: range.value })
   }
 }
 let ctx: StepContext | null = null
@@ -112,7 +114,7 @@ function actionFor(d: OpticalDriveInfo | null, found: DiscKind | 'checking' | nu
 /** What a written disc carries; only a written one needs reading, once per disc. */
 const found = ref<DiscKind | 'checking' | null>(null)
 watch(
-  () => (s.drive ? `${s.keyOf(s.drive)}|${s.drive.disc}` : ''),
+  () => (s.drive ? `${s.keyOf(s.drive)}|${s.drive.disc}|${s.drive.overwriteId ?? ''}` : ''),
   async (_, __, stale) => {
     const d = s.drive
     found.value = null
@@ -120,7 +122,10 @@ watch(
     let current = true
     stale(() => (current = false))
     found.value = 'checking'
-    const k = await call<DiscKind>('inspect_disc', { driveId: d.id }).catch(() => null)
+    const k = await call<DiscKind>('inspect_disc', { driveId: d.id }).catch((e) => {
+      if (current) recordFailure('calibrate', e, { phase: 'inspect', drive: captureDrive(d) })
+      return null
+    })
     if (current) found.value = k
   },
   { immediate: true },
@@ -188,7 +193,7 @@ const measureSeconds = computed(() => learned(measureTiming, seconds.value))
 const minutes = computed(() => Math.ceil(measureSeconds.value / 60))
 /** The whole job when the disc has to be burned first: image, burn, reading it back, measuring. */
 const burnJobSeconds = (erase: boolean) =>
-  p.burnAheadSeconds('calibration.iso', erase) + learned(waitTiming, WAIT_SECONDS) + learned(checkTiming, CHECK_SECONDS) + measureSeconds.value
+  p.burnAheadSeconds('calibration.iso', erase && !s.drive?.overwriteId) + learned(waitTiming, WAIT_SECONDS) + learned(checkTiming, CHECK_SECONDS) + measureSeconds.value
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -201,6 +206,7 @@ const UNREADABLE_MS = 90_000
 /** After a burn the drive takes a while to read the disc again, and some eject it. */
 async function waitForDisc(step: StepContext) {
   const began = Date.now()
+  let inspectFailed = false
   for (;;) {
     if (p.stopping) throw CANCELLED
     await s.refreshDrives(true).catch(() => {})
@@ -209,13 +215,30 @@ async function waitForDisc(step: StepContext) {
       await sleep(2000)
       continue
     }
-    const kind = s.drive ? await call<DiscKind>('inspect_disc', { driveId: s.drive.id }).catch((): DiscKind => 'none') : 'none'
+    const kind = s.drive
+      ? await call<DiscKind>('inspect_disc', { driveId: s.drive.id }).catch((e) => {
+          if (!inspectFailed) {
+            inspectFailed = true
+            recordFailure('calibrate', e, { phase: 'wait-disc', drive: captureDrive(s.drive) })
+          }
+          return 'none' as DiscKind
+        })
+      : 'none'
     if (kind === 'calibration') return
-    if (kind === 'other' || kind === 'unsupported') throw t('cal.notCalDisc')
+    if (kind === 'other' || kind === 'unsupported') {
+      recordDiag('calibrate', 'refused', { action: 'wait', found: kind, drive: captureDrive(s.drive) })
+      throw t('cal.notCalDisc')
+    }
     const waited = Date.now() - began
-    if (kind === 'unreadable' && waited > UNREADABLE_MS) throw t('cal.burnedUnreadable')
+    if (kind === 'unreadable' && waited > UNREADABLE_MS) {
+      recordDiag('calibrate', 'refused', { action: 'wait', found: kind, waitedSeconds: Math.round(waited / 1000), drive: captureDrive(s.drive) })
+      throw t('cal.burnedUnreadable')
+    }
     // A burn that failed without saying so leaves the disc blank (#84).
-    if (kind === 'blank' && waited > UNREADABLE_MS) throw t('cal.burnedBlank')
+    if (kind === 'blank' && waited > UNREADABLE_MS) {
+      recordDiag('calibrate', 'refused', { action: 'wait', found: kind, waitedSeconds: Math.round(waited / 1000), drive: captureDrive(s.drive) })
+      throw t('cal.burnedBlank')
+    }
     // Only a disc gone for longer than the drive's own settling was really ejected.
     const waiting = kind === 'none' && waited > SETTLE_MS ? 'cal.reinsert' : 'cal.waitDisc'
     step.report(null, () => t(waiting))
@@ -294,11 +317,19 @@ async function decide() {
     await s.refreshDrives(true).catch(() => {})
     d = s.drive
   }
-  const k = d?.disc === 'erasable' || d?.disc === 'written' ? await call<DiscKind>('inspect_disc', { driveId: d.id }).catch(() => null) : null
+  const k = d?.disc === 'erasable' || d?.disc === 'written'
+    ? await call<DiscKind>('inspect_disc', { driveId: d.id }).catch((e) => {
+        recordFailure('calibrate', e, { phase: 'decide', drive: captureDrive(d) })
+        return null
+      })
+    : null
   const a = actionFor(d, k)
   if (a === 'burn' || a === 'erase') burnCalibration()
   else if (a === 'measure') measureCalibration()
-  else notifyError(say(a, d))
+  else {
+    recordDiag('calibrate', 'refused', { action: a, found: k ?? 'none', drive: captureDrive(d) })
+    notifyError(say(a, d))
+  }
 }
 
 async function measure(step: StepContext) {
@@ -310,20 +341,55 @@ async function measure(step: StepContext) {
   referenceLba = Math.floor((discSectors.value * REFERENCE_SHARE) / 16) * 16
   points = []
   rungClock = performance.now()
+  const elapsed = () => Math.round((Date.now() - began.getTime()) / 100) / 10
+  const config = {
+    rungs: rungs.value,
+    reads: reads.value,
+    rangePct: range.value,
+    discSectors: discSectors.value,
+    level: level.value,
+    mediaType: mediaType.value,
+    driveModel: about.driveModel,
+    mediaId: d.mediaId,
+    drive: captureDrive(d),
+  }
+  recordDiag('calibrate', 'start', config)
   let r: CalibrationResult
   try {
     r = await call<CalibrationResult>('start_calibration', { driveId: d.id, mediaType: mediaType.value, maxTargets: rungs.value, reps: reads.value, rangePct: range.value })
   } catch (e) {
     const cancelled = e === CANCELLED
     await record({ ...about, status: cancelled ? 'cancelled' : 'failed', message: cancelled ? '' : String(e), rmsDeg: null, preset: null }, began)
+    if (cancelled) recordDiag('calibrate', 'cancelled', { ...config, durationSeconds: elapsed() })
+    else recordFailure('calibrate', e, { ...config, durationSeconds: elapsed() })
     throw e
   }
   if (r.suspect) {
     await record({ ...about, status: 'suspect', message: t('cal.suspectMsg'), rmsDeg: r.cubicRmsDeg, preset: null }, began)
+    recordFailure('calibrate', t('cal.suspectErr'), {
+      ...config,
+      reason: 'suspect',
+      rmsDeg: r.cubicRmsDeg,
+      constantRmsDeg: r.constantRmsDeg,
+      spindlePeriodMs: r.spindlePeriodMs,
+      rungsMeasured: points.length,
+      suspect: true,
+      durationSeconds: elapsed(),
+    })
     throw t('cal.suspectErr')
   }
   if (r.specProblem) {
     await record({ ...about, status: 'suspect', message: r.specProblem, rmsDeg: r.cubicRmsDeg, preset: null }, began)
+    recordFailure('calibrate', r.specProblem, {
+      ...config,
+      reason: 'spec',
+      rmsDeg: r.cubicRmsDeg,
+      constantRmsDeg: r.constantRmsDeg,
+      spindlePeriodMs: r.spindlePeriodMs,
+      rungsMeasured: points.length,
+      suspect: true,
+      durationSeconds: elapsed(),
+    })
     throw r.specProblem
   }
   const stamp = new Date().toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
@@ -340,6 +406,16 @@ async function measure(step: StepContext) {
   s.presetId = preset.id
   await record({ ...about, status: 'success', message: '', rmsDeg: r.cubicRmsDeg, preset }, began)
   s.pendingCode = ''
+  recordDiag('calibrate', 'done', {
+    ...config,
+    rungsMeasured: points.length,
+    totalRungs: r.rungs.length,
+    rmsDeg: r.cubicRmsDeg,
+    constantRmsDeg: r.constantRmsDeg,
+    spindlePeriodMs: r.spindlePeriodMs,
+    suspect: false,
+    durationSeconds: elapsed(),
+  })
 }
 
 
@@ -360,6 +436,9 @@ onMounted(() => {
   })
   on<string>('calib://status', (m) => ctx?.report(null, m))
   on<number>('calib://check', (percent) => checkCtx?.report(percent))
+  on<Record<string, unknown>>('calib://diag', (payload) => {
+    recordDiag('calibrate', 'diag', payload && typeof payload === 'object' ? payload : { reason: String(payload ?? '') })
+  })
 })
 
 </script>

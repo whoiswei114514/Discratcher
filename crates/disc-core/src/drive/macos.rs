@@ -69,10 +69,8 @@ impl Scsi {
             return Err(format!("SCSI 任务失败：0x{:08X}", rc as u32));
         }
         if status != 0 {
-            return Err(format!(
-                "SCSI 状态 {status:#04x}，sense {:02X}/{:02X}/{:02X}",
-                sense[0], sense[1], sense[2]
-            ));
+            let op = cdb.first().copied().unwrap_or(0);
+            return Err(super::sense_failure(op, status, sense[0], sense[1], sense[2]));
         }
         Ok(t)
     }
@@ -393,6 +391,7 @@ pub fn parse_drutil(text: &str) -> Option<OpticalDriveInfo> {
         supported: false,
         disc: Default::default(),
         rewritable: false,
+        overwrite_id: None,
         probing: false,
         image_sectors: 0,
     })
@@ -615,6 +614,7 @@ pub fn apply_probing(mut drives: Vec<OpticalDriveInfo>, media: &[RegistryMedia])
                 supported: false,
                 disc: Default::default(),
                 rewritable: false,
+                overwrite_id: None,
                 probing: true,
                 image_sectors: 0,
             });

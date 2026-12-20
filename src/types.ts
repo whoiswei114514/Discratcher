@@ -7,6 +7,8 @@ export interface OpticalDriveInfo {
   disc: DiscUse
   /** A rewritable disc this platform can erase: a stopped or failed burn costs a retry, not the disc. */
   rewritable?: boolean
+  /** Present when the write erases the disc in place. Return the ID shown at confirmation. */
+  overwriteId?: string
   /** The kernel is still probing the inserted disc; burning is not offered until it settles. */
   probing?: boolean
   /** Sectors an image burned to this disc should have, set by disc-core for the disc and this platform's burner; 0 when it cannot be burned. */
@@ -14,7 +16,7 @@ export interface OpticalDriveInfo {
 }
 /** `unreadable`: the first sectors did not read — a bad burn, or a drive still settling after one. */
 export type DiscKind = 'none' | 'unsupported' | 'blank' | 'calibration' | 'other' | 'unreadable'
-/** `erasable`: a written rewritable disc, burned after a quick erase the burn does itself. */
+/** `erasable`: a written rewritable disc, quick-erased or overwritten by the burn. */
 export type DiscUse = 'none' | 'unsupported' | 'blank' | 'erasable' | 'written'
 export interface DiscCheck { sectors: number; foreign: boolean; unreadable: number }
 export interface DiscGeometryPreset {

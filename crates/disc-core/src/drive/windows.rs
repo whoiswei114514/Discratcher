@@ -6,12 +6,11 @@
 //! its size. SPTI carries FUA and SET CD SPEED, so a timed read is byte-for-byte the
 //! command macOS sends over IOKit.
 
-use super::{mmc, OpticalDriveInfo, TimedDrive, TimedRead};
+use super::mmc::{GET_CURRENT_PROFILE, READ_DISC_INFORMATION};
+use super::{command_name, mmc, OpticalDriveInfo, TimedDrive, TimedRead};
 use std::ffi::c_void;
-use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
@@ -34,8 +33,6 @@ const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
 /// Asks whether the medium changed, without reading the medium: the commands that do
 /// read it spin the drive up, and the page asks every three seconds.
 const IOCTL_STORAGE_CHECK_VERIFY: u32 = 0x002D_0801;
-const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
-const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
 const SCSI_IOCTL_DATA_OUT: u8 = 0;
 const SCSI_IOCTL_DATA_IN: u8 = 1;
 const SCSI_IOCTL_DATA_UNSPECIFIED: u8 = 2;
@@ -50,9 +47,6 @@ const UNIT_ATTENTION: u8 = 6;
 
 const TEST_UNIT_READY: [u8; 6] = [0x00; 6];
 const INQUIRY: [u8; 6] = [0x12, 0, 0, 0, 36, 0];
-/// GET CONFIGURATION with RT=1: the current profile of the loaded medium.
-const GET_CURRENT_PROFILE: [u8; 10] = [0x46, 0x01, 0, 0, 0, 0, 0, 0, 8, 0];
-const READ_DISC_INFORMATION: [u8; 10] = [0x51, 0, 0, 0, 0, 0, 0, 0, 34, 0];
 /// READ DISC STRUCTURE answers with a structure a couple of kilobytes long; the
 /// maker and the media code sit well past the header.
 const DISC_STRUCTURE_BYTES: usize = 4096;
@@ -116,51 +110,16 @@ impl Failure {
         self.sense_key == UNIT_ATTENTION
     }
 
-    fn in_progress(&self) -> bool {
-        self.win32.is_none() && self.sense_key == 0x02 && self.asc == 0x04 && matches!(self.ascq, 0x01 | 0x07 | 0x08)
-    }
-
-    fn is_invalid_command(&self) -> bool {
-        self.win32.is_none() && self.sense_key == 0x05 && matches!(self.asc, 0x20 | 0x24)
-    }
-
     /// Named in the message: a sense code alone says nothing about which step failed.
+    /// The SCSI branch explains the code (see `sense_failure`); a place that already
+    /// worded the step itself should not word it again around this text.
     fn text(&self, op: u8) -> String {
         let name = command_name(op);
         match self.win32 {
             Some(c) if c == ACCESS_DENIED => format!("{name} 被拒绝：需要以管理员身份运行"),
             Some(c) => format!("{name} 失败：{}", std::io::Error::from_raw_os_error(c)),
-            None => format!(
-                "{name} 失败：SCSI 状态 {:#04x}，sense {:02X}/{:02X}/{:02X}",
-                self.scsi_status, self.sense_key, self.asc, self.ascq
-            ),
+            None => super::sense_failure(op, self.scsi_status, self.sense_key, self.asc, self.ascq),
         }
-    }
-}
-
-fn command_name(op: u8) -> &'static str {
-    match op {
-        0x00 => "TEST UNIT READY",
-        0x12 => "INQUIRY",
-        0x1E => "PREVENT ALLOW MEDIUM REMOVAL",
-        0x25 => "READ CAPACITY",
-        0x2A => "WRITE(10)",
-        0x35 => "SYNCHRONIZE CACHE",
-        0x46 => "GET CONFIGURATION",
-        0x51 => "READ DISC INFORMATION",
-        0x52 => "READ TRACK INFORMATION",
-        0x53 => "RESERVE TRACK",
-        0x54 => "SEND OPC INFORMATION",
-        0x55 => "MODE SELECT(10)",
-        0x5A => "MODE SENSE(10)",
-        0x5B => "CLOSE TRACK/SESSION",
-        0xA8 => "READ(12)",
-        0xAC => "GET PERFORMANCE",
-        0xB6 => "SET STREAMING",
-        0xBE => "READ CD",
-        0xBB => "SET CD SPEED",
-        0xAD => "READ DISC STRUCTURE",
-        _ => "SCSI 命令",
     }
 }
 
@@ -234,25 +193,6 @@ impl WinDrive {
         match &first {
             Err(f) if f.retryable() => self.exec_dir_once(cdb, SCSI_IOCTL_DATA_OUT, Some(data), timeout_s),
             _ => first,
-        }
-    }
-
-    fn wait_ready(&mut self, cancel: &AtomicBool, abort_on_cancel: bool, max_wait: Duration) -> Result<(), String> {
-        let deadline = Instant::now() + max_wait;
-        loop {
-            if abort_on_cancel && cancel.load(Ordering::Relaxed) {
-                return Err("已取消".into());
-            }
-            match self.exec(&TEST_UNIT_READY, None) {
-                Ok(()) => return Ok(()),
-                Err(f) if f.in_progress() || f.retryable() => {
-                    if Instant::now() >= deadline {
-                        return Err(f.text(0x00));
-                    }
-                    std::thread::sleep(Duration::from_millis(1000));
-                }
-                Err(f) => return Err(f.text(0x00)),
-            }
         }
     }
 
@@ -349,10 +289,6 @@ impl WinDrive {
         let mut b = [0u8; 34];
         self.exec(&READ_DISC_INFORMATION, Some(&mut b)).ok()?;
         Some(b)
-    }
-
-    fn disc_status(&mut self) -> Option<u8> {
-        self.disc_info().map(|b| mmc::disc_status(&b))
     }
 
     /// Sectors still free on `track`, by READ TRACK INFORMATION. None when the drive
@@ -685,335 +621,9 @@ pub fn list(force: bool) -> Vec<OpticalDriveInfo> {
     drives
 }
 
-/// Reason direct DVD-R DAO could not handle a burn. `Unsupported` only occurs before
-/// any sector is written, so callers can safely hand off to IMAPI2.
-#[derive(Debug)]
-enum DaoBurnError {
-    Unsupported,
-    Failed(String),
-}
-
-struct DaoTrayLock<'a>(&'a mut WinDrive);
-
-impl Drop for DaoTrayLock<'_> {
-    fn drop(&mut self) {
-        let _ = self.0.exec(&mmc::prevent_medium_removal(false), None);
-    }
-}
-
-fn open_locked_for_burn(drive_id: &str) -> Result<WinDrive, String> {
-    if let Some(letter) = drive_letter(drive_id) {
-        if let Ok(vol) = open_handle(&format!(r"\\.\{letter}"), DEVICE_ACCESS) {
-            let mut got = 0u32;
-            for attempt in 0..3 {
-                let locked = unsafe {
-                    DeviceIoControl(
-                        vol.h,
-                        FSCTL_LOCK_VOLUME,
-                        std::ptr::null(),
-                        0,
-                        std::ptr::null_mut(),
-                        0,
-                        &mut got,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if locked != 0 {
-                    break;
-                }
-                if attempt < 2 {
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            }
-            unsafe {
-                DeviceIoControl(
-                    vol.h,
-                    FSCTL_DISMOUNT_VOLUME,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut got,
-                    std::ptr::null_mut(),
-                );
-            }
-            return Ok(vol);
-        }
-    }
-    open_rw(drive_id)
-}
-
-fn pick_dao_speed(d: &mut WinDrive, speed: u8, nominal_end_lba: u32) -> (u8, u32, u32, u32) {
-    let mut buf = vec![0u8; 8 + 16 * 16];
-    let listed = if d.exec(&mmc::get_performance_write_speeds(16), Some(&mut buf)).is_ok() {
-        mmc::parse_write_speed_descriptors(&buf)
-    } else {
-        Vec::new()
-    };
-    if listed.is_empty() {
-        return (0, nominal_end_lba, 22_160, speed as u32 * 1385);
-    }
-    let speeds_kbps: Vec<i64> = listed.iter().map(|x| x.write_kbps as i64).collect();
-    let chosen_kbps = super::burner::pick_speed(speed as i64 * 1385, &speeds_kbps) as u32;
-    listed
-        .iter()
-        .find(|x| x.write_kbps == chosen_kbps)
-        .map_or((0, nominal_end_lba, 22_160, chosen_kbps), |x| (x.wrc, x.end_lba, x.read_kbps, x.write_kbps))
-}
-
-fn verify_written_spots(
-    d: &mut WinDrive,
-    iso: &str,
-    file_len: u64,
-    file_sectors: u32,
-    cancel: &AtomicBool,
-) -> Result<(), String> {
-    let mut reader = BufReader::with_capacity(64 * 1024, File::open(iso).map_err(|e| format!("打开镜像校验失败：{e}"))?);
-    let total = file_sectors.max(1);
-    let spots: Vec<u32> = if total <= 32 {
-        (0..total).collect()
-    } else {
-        (0..32)
-            .map(|i| ((i as u64 * (total - 1) as u64) / 31) as u32)
-            .collect()
-    };
-    let mut expected = [0u8; 2048];
-    let mut actual = [0u8; 2048];
-    for lba in spots {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("已取消".into());
-        }
-        let offset = lba as u64 * 2048;
-        reader.seek(SeekFrom::Start(offset)).map_err(|e| format!("读取镜像校验失败：{e}"))?;
-        expected.fill(0);
-        let want = (file_len.saturating_sub(offset)).min(2048) as usize;
-        if want > 0 {
-            reader.read_exact(&mut expected[..want]).map_err(|e| format!("读取镜像校验失败：{e}"))?;
-        }
-        d.exec(&mmc::read12(lba, 1, true), Some(&mut actual[..]))
-            .map_err(|f| format!("校验读取 LBA {lba} 失败：{}", f.text(0xA8)))?;
-        if actual != expected {
-            return Err(format!("校验失败：LBA {lba} 数据与镜像不一致"));
-        }
-    }
-    Ok(())
-}
-
-/// Burns a blank single-layer `DVD-R` via direct SCSI MMC-5 Disc-at-Once (DAO).
-/// Returns `DaoBurnError::Unsupported` only before sending any `WRITE(10)` so callers can fall
-/// back to IMAPI2 safely.
-fn burn_dvdr_dao(
-    drive_id: &str,
-    iso: &str,
-    speed: u8,
-    verify: bool,
-    cancel: &AtomicBool,
-    on_progress: &(dyn Fn(f64, &str) + Send + Sync),
-) -> Result<(), DaoBurnError> {
-    const DAO_CHUNK_SECTORS: u32 = 32;
-    const WRITE_TIMEOUT_S: u32 = 180;
-
-    {
-        let mut probe = open_rw(drive_id).map_err(DaoBurnError::Failed)?;
-        for _ in 0..3 {
-            if probe.exec(&TEST_UNIT_READY, None).is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        if probe.current_profile() != Some(mmc::PROFILE_DVDR_SEQ) || probe.disc_status() != Some(0) {
-            return Err(DaoBurnError::Unsupported);
-        }
-    }
-    let mut d = open_locked_for_burn(drive_id).map_err(DaoBurnError::Failed)?;
-
-    let file = File::open(iso).map_err(|e| DaoBurnError::Failed(format!("无法打开镜像：{e}")))?;
-    let file_len = file.metadata().map_err(|e| DaoBurnError::Failed(format!("读取镜像信息失败：{e}")))?.len();
-    if file_len == 0 {
-        return Err(DaoBurnError::Failed("镜像文件为空".into()));
-    }
-    let file_sectors = u32::try_from(file_len.div_ceil(2048))
-        .map_err(|_| DaoBurnError::Failed("镜像大小超出 32 位扇区范围".into()))?;
-    let reserve_sectors = file_sectors.div_ceil(16) * 16;
-
-    let mut track_buf = [0u8; 40];
-    if d.exec(&mmc::read_track_info(1, track_buf.len() as u16), Some(&mut track_buf[..])).is_ok() {
-        if let Some(free) = mmc::parse_track_free_blocks(&track_buf) {
-            if reserve_sectors > free {
-                return Err(DaoBurnError::Failed(format!("镜像有 {reserve_sectors} 个扇区，光盘只剩 {free} 个")));
-            }
-        }
-    }
-
-    let lock = DaoTrayLock(&mut d);
-    let _ = lock.0.exec(&mmc::prevent_medium_removal(true), None);
-    let _ = lock.0.exec(&mmc::sync_cache(false), None);
-
-    let (wrc, end_lba, read_kbps, write_kbps) = pick_dao_speed(lock.0, speed, reserve_sectors.saturating_sub(1));
-    let mut stream_desc = mmc::set_streaming_descriptor(wrc, end_lba, read_kbps, write_kbps);
-    if lock.0.exec_out(&mmc::set_streaming_cdb(stream_desc.len() as u16), &mut stream_desc, TIMEOUT_S).is_err() {
-        let _ = lock.0.exec(&mmc::set_speed(write_kbps.min(u16::MAX as u32) as u16), None);
-    }
-    on_progress(0.0, &format!("写入速度 {}x", (write_kbps as f64 / 138.5).round() / 10.0));
-
-    let mut mp_buf = vec![0u8; 64];
-    lock.0
-        .exec(&mmc::mode_sense_10(0x05, mp_buf.len() as u16), Some(&mut mp_buf[..]))
-        .map_err(|_| DaoBurnError::Unsupported)?;
-    let mut dao_applied = false;
-    for with_link_size in [true, false] {
-        let Some(mut dao_page) = mmc::build_mode_page_05_dao(&mp_buf, with_link_size) else {
-            return Err(DaoBurnError::Unsupported);
-        };
-        let page_len = u16::try_from(dao_page.len()).map_err(|_| DaoBurnError::Unsupported)?;
-        if lock.0.exec_out(&mmc::mode_select_10(page_len), &mut dao_page, TIMEOUT_S).is_ok() {
-            dao_applied = true;
-            break;
-        }
-    }
-    if !dao_applied {
-        return Err(DaoBurnError::Unsupported);
-    }
-
-    let mut check_buf = vec![0u8; 64];
-    lock.0
-        .exec(&mmc::mode_sense_10(0x05, check_buf.len() as u16), Some(&mut check_buf[..]))
-        .map_err(|_| DaoBurnError::Unsupported)?;
-    let bdl = u16::from_be_bytes([check_buf[6], check_buf[7]]) as usize;
-    let p = 8 + bdl;
-    let dao_ok = check_buf
-        .get(p + 2)
-        .is_some_and(|v| (v & 0x10) == 0 && (v & 0x0F) == 2);
-    if !dao_ok {
-        return Err(DaoBurnError::Unsupported);
-    }
-
-    on_progress(0.0, "校准激光功率");
-    match lock.0.exec_with_timeout(&mmc::send_opc(true), None, 60) {
-        Ok(()) => {}
-        Err(f) if f.in_progress() => lock.0.wait_ready(cancel, true, Duration::from_secs(60)).map_err(DaoBurnError::Failed)?,
-        Err(f) if f.win32.is_none() && f.sense_key == 0x03 && f.asc == 0x73 => {
-            return Err(DaoBurnError::Failed(format!("光驱无法在这张盘上校准激光功率（{}）", f.text(0x54))));
-        }
-        Err(_) => {}
-    }
-
-    match lock.0.exec_with_timeout(&mmc::reserve_track(reserve_sectors), None, 30) {
-        Ok(()) => {}
-        Err(f) if f.is_invalid_command() => return Err(DaoBurnError::Unsupported),
-        Err(f) => return Err(DaoBurnError::Failed(f.text(0x53))),
-    }
-
-    on_progress(0.0, "写入数据");
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, Vec<u8>), String>>(256);
-    let reader_stop = Arc::new(AtomicBool::new(false));
-    let reader_thread = {
-        let reader_stop = reader_stop.clone();
-        std::thread::spawn(move || {
-            let mut reader = BufReader::with_capacity(4 << 20, file);
-            let mut lba = 0u32;
-            while lba < reserve_sectors && !reader_stop.load(Ordering::Relaxed) {
-                let blocks = DAO_CHUNK_SECTORS.min(reserve_sectors - lba);
-                let bytes = blocks as usize * 2048;
-                let mut chunk = vec![0u8; bytes];
-                let mut filled = 0usize;
-                while filled < bytes {
-                    match reader.read(&mut chunk[filled..bytes]) {
-                        Ok(0) => break,
-                        Ok(n) => filled += n,
-                        Err(e) => {
-                            let _ = tx.send(Err(format!("读取镜像失败：{e}")));
-                            return;
-                        }
-                    }
-                }
-                if tx.send(Ok((blocks, chunk))).is_err() {
-                    return;
-                }
-                lba += blocks;
-            }
-        })
-    };
-
-    let write_res: Result<(), DaoBurnError> = (|| {
-        let mut last_report = Instant::now() - Duration::from_secs(1);
-        let mut lba = 0u32;
-        while lba < reserve_sectors {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
-                return Err(DaoBurnError::Failed("已取消".into()));
-            }
-            let (blocks, mut chunk) = match rx.recv() {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(e)) => return Err(DaoBurnError::Failed(e)),
-                Err(_) => return Err(DaoBurnError::Failed("镜像读取线程意外结束".into())),
-            };
-            let cdb = mmc::write10(lba, blocks as u16);
-            let retry_deadline = Instant::now() + Duration::from_secs(WRITE_TIMEOUT_S as u64);
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 30);
-                    return Err(DaoBurnError::Failed("已取消".into()));
-                }
-                // Sent once, never repeated on UNIT ATTENTION: after a bus reset or a disc
-                // change the drive may have dropped the track it was writing.
-                match lock.0.exec_dir_once(&cdb, SCSI_IOCTL_DATA_OUT, Some(&mut chunk), WRITE_TIMEOUT_S) {
-                    Ok(()) => break,
-                    Err(f) if f.in_progress() => {
-                        if Instant::now() >= retry_deadline {
-                            return Err(DaoBurnError::Failed(f.text(0x2A)));
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(f) => return Err(DaoBurnError::Failed(f.text(0x2A))),
-                }
-            }
-            lba += blocks;
-            if last_report.elapsed() >= Duration::from_millis(500) || lba >= reserve_sectors {
-                last_report = Instant::now();
-                let pct = (lba as f64 * 99.0 / reserve_sectors as f64).clamp(0.0, 99.0);
-                on_progress(pct, "写入数据");
-            }
-        }
-        Ok(())
-    })();
-
-    reader_stop.store(true, Ordering::Relaxed);
-    drop(rx);
-    let _ = reader_thread.join();
-    write_res?;
-
-    on_progress(99.0, "封盘");
-    match lock.0.exec_with_timeout(&mmc::sync_cache(true), None, 60) {
-        Ok(()) => lock.0.wait_ready(cancel, true, Duration::from_secs(300)).map_err(DaoBurnError::Failed)?,
-        Err(f) if f.is_invalid_command() => {
-            lock.0.exec_with_timeout(&mmc::sync_cache(false), None, 300)
-                .map_err(|e| DaoBurnError::Failed(e.text(0x35)))?;
-        }
-        Err(f) if f.in_progress() => lock.0.wait_ready(cancel, true, Duration::from_secs(300)).map_err(DaoBurnError::Failed)?,
-        Err(f) => return Err(DaoBurnError::Failed(f.text(0x35))),
-    }
-
-    if lock.0.disc_status() != Some(2) {
-        match lock.0.exec_with_timeout(&mmc::close_session(true), None, 60) {
-            Ok(()) => lock.0.wait_ready(cancel, true, Duration::from_secs(300)).map_err(DaoBurnError::Failed)?,
-            Err(f) if f.in_progress() => lock.0.wait_ready(cancel, true, Duration::from_secs(300)).map_err(DaoBurnError::Failed)?,
-            Err(f) if f.is_invalid_command() || (f.win32.is_none() && f.sense_key == 0x05 && matches!(f.asc, 0x2C | 0x72)) => {}
-            Err(f) => return Err(DaoBurnError::Failed(f.text(0x5B))),
-        }
-    }
-
-    if verify {
-        on_progress(99.5, "校验刻录结果");
-        verify_written_spots(lock.0, iso, file_len, file_sectors, cancel).map_err(DaoBurnError::Failed)?;
-    }
-
-    on_progress(100.0, "刻录完成");
-    Ok(())
-}
-
-/// Burns an ISO on Windows: uses direct SCSI MMC-5 DAO for blank single-layer DVD-R (falling back
-/// to IMAPI2 if DAO setup is refused before any write), and IMAPI2 for all other media.
+/// Burns an ISO through IMAPI2, the way DiscImageStudio burns every DVD on Windows.
+/// The drive handles power calibration (OPC) and speed itself inside that interface;
+/// sending the calibration command from here failed on many drives.
 pub fn burn(
     drive_id: &str,
     iso: &str,
@@ -1022,13 +632,6 @@ pub fn burn(
     cancel: Arc<AtomicBool>,
     on_progress: impl Fn(f64, &str) + Send + Sync + 'static,
 ) -> Result<(), String> {
-    match burn_dvdr_dao(drive_id, iso, speed, verify, &cancel, &on_progress) {
-        Ok(()) => return Ok(()),
-        Err(DaoBurnError::Failed(e)) => {
-            return Err(if e == "已取消" { e } else { format!("刻录失败：{e}") });
-        }
-        Err(DaoBurnError::Unsupported) => {}
-    }
     let letter = drive_letter(drive_id).ok_or_else(|| format!("{drive_id} 没有盘符，无法交给刻录机"))?;
     super::imapi::burn(&letter, iso, speed, verify, cancel, on_progress)
 }

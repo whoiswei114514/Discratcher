@@ -1,5 +1,6 @@
 //! Hand an image to the platform's burning tool and stream its progress.
 
+use super::DiscUse;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -45,6 +46,23 @@ pub fn parse_hdiutil_line(line: &str) -> Option<BurnProgress> {
     Some(BurnProgress { message: msg.to_string(), ..Default::default() })
 }
 
+/// `growisofs -Z` writes from byte zero. Use the byte counts, not the RBU and UBU
+/// percentages on the same line, which report buffer use rather than disc progress.
+fn growisofs_percent(line: &str) -> Option<f64> {
+    let line = line.trim_start();
+    if line.starts_with("Executing 'builtin_dd ") {
+        return Some(0.0);
+    }
+    let (counts, _) = line.split_once(" (")?;
+    let (written, total) = counts.split_once('/')?;
+    let written = written.parse::<u64>().ok()?;
+    let total = total.parse::<u64>().ok()?;
+    if total == 0 || written > total {
+        return None;
+    }
+    Some(100.0 * written as f64 / total as f64)
+}
+
 /// The speed to ask for, in sectors per second: the fastest the drive lists for this disc
 /// at or below `wanted`, or its slowest when it lists none that low.
 ///
@@ -85,16 +103,15 @@ pub fn wrote_everything(furthest_action: i64, last_lba: i64, sectors: i64) -> bo
 
 /// Command line for the platforms that burn with an external tool. Windows burns in process
 /// through IMAPI2 instead, so this is only reached from macOS and Linux.
-pub fn burn_command(drive_id: &str, iso: &str, speed: u8, verify: bool) -> Result<Vec<String>, String> {
+pub fn burn_command(drive_id: &str, iso: &str, speed: u8, verify: bool, disc: DiscUse) -> Result<Vec<String>, String> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (drive_id, iso, speed, verify);
+        let _ = (drive_id, iso, speed, verify, disc);
         return Err("这个平台没有刻录后端".into());
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let _ = drive_id;
     #[cfg(target_os = "macos")]
     {
+        let _ = (drive_id, disc);
         let mut a = vec!["hdiutil".to_string(), "burn".into(), iso.into(), "-puppetstrings".into(), "-speed".into(), speed.to_string()];
         if !verify {
             a.push("-noverifyburn".into());
@@ -104,7 +121,12 @@ pub fn burn_command(drive_id: &str, iso: &str, speed: u8, verify: bool) -> Resul
     #[cfg(target_os = "linux")]
     {
         let mut a = vec!["growisofs".to_string(), "-dvd-compat".into(), format!("-speed={speed}")];
-        // growisofs overwrites a DVD+RW by itself; nothing here erases anything yet.
+        // DVD+RW is erased by writing the new image from sector zero. Without a
+        // terminal growisofs refuses an existing ISO filesystem unless the caller
+        // confirms the overwrite. Only a freshly checked DVD+RW gets this option.
+        if disc == DiscUse::Erasable {
+            a.push("-use-the-force-luke=tty".into());
+        }
         let _ = verify;
         a.push("-Z".into());
         a.push(format!("{drive_id}={iso}"));
@@ -134,13 +156,17 @@ fn terminate(child: &mut Child) {
     let _ = child.kill();
 }
 
-/// Burns, reporting hdiutil's puppet strings as the write's progress. Blocks until the tool
-/// exits. Setting `cancel` stops the burn and returns `已取消`; a disc stopped mid-write is
-/// lost.
+/// Streams write progress until the tool exits. Setting `cancel` stops the burn and
+/// returns `已取消`; a write-once disc stopped mid-write is lost.
 pub fn burn(argv: &[String], cancel: &AtomicBool, on_progress: &mut dyn FnMut(BurnProgress)) -> Result<(), String> {
     let log = burn_log::mark();
     run(argv, cancel, &mut |line| {
-        if let Some(p) = parse_hdiutil_line(line) {
+        if cfg!(target_os = "linux") {
+            let line = line.trim();
+            if !line.is_empty() {
+                on_progress(BurnProgress { percent: growisofs_percent(line), message: line.to_string(), ..Default::default() });
+            }
+        } else if let Some(p) = parse_hdiutil_line(line) {
             on_progress(p);
         }
     })
@@ -183,21 +209,19 @@ mod burn_log {
 }
 
 /// The reason a burn failed, from the drive's sense code in a DiscRecording log, in words
-/// the page can show. None when the log names no sense code.
+/// the page can show. None when the log names no sense code. The explanation is the one
+/// every backend shares (`sense_explanation`); a code with no known answer keeps the
+/// drive's own words from the log. Either way the code ends the message, in brackets,
+/// as it does in `sense_failure`: one place to look for it, and one to copy for a report.
 pub fn logged_failure(log: &str) -> Option<String> {
     let sense = log.lines().rev().find_map(|l| l.split_once("Burn sense:").map(|(_, s)| s.trim()))?;
     let (code, text) = sense.split_once(' ').unwrap_or((sense, ""));
     let mut parts = code.split('/').map(|p| u8::from_str_radix(p, 16).ok());
     let (key, asc, ascq) = (parts.next()??, parts.next()??, parts.next()??);
-    Some(match (key, asc, ascq) {
-        (_, 0x73, 0x03) => "光驱无法在这张盘上校准激光功率，盘上没有写入数据。这张盘可能与此光驱不兼容，请换一张盘或换一台光驱再试".into(),
-        (_, 0x73, _) => format!("光驱无法在这张盘上完成写入准备（{text}）。请换一张盘或换一台光驱再试"),
-        (_, 0x0C, _) => "写入过程中光盘出错，这张盘已无法使用。可降低刻录速度或换一张盘再试".into(),
-        (_, 0x30, _) => "光驱不支持这张光盘".into(),
-        (_, 0x3A, _) => "光驱中没有光盘".into(),
-        (_, 0x21, _) => "镜像超出了光盘的容量".into(),
-        (0x04, ..) => format!("光驱硬件出错（{text}）"),
-        _ => format!("光驱报告错误 {code}（{text}）"),
+    Some(match super::sense_explanation(key, asc, ascq) {
+        Some(why) => format!("{why}（sense {code}）"),
+        None if text.is_empty() => format!("光驱报告错误（sense {code}）"),
+        None => format!("光驱报告错误 {text}（sense {code}）"),
     })
 }
 
@@ -218,6 +242,14 @@ pub fn erase(argv: &[String], cancel: &AtomicBool) -> Result<(), String> {
     run(argv, cancel, &mut |_| {}).map_err(|e| said("擦除失败", e))
 }
 
+fn spawn_error(tool: &str, e: std::io::Error) -> String {
+    if tool == "growisofs" && e.kind() == std::io::ErrorKind::NotFound {
+        "找不到 growisofs，请先安装 dvd+rw-tools（例如 sudo apt install dvd+rw-tools）".into()
+    } else {
+        format!("无法启动 {tool}：{e}")
+    }
+}
+
 /// Runs a tool to the end, handing each line it prints to `on_line`. Its own error text
 /// goes back unchanged: a refused drive or medium is reported better there than anything
 /// guessed here.
@@ -227,7 +259,7 @@ fn run(argv: &[String], cancel: &AtomicBool, on_line: &mut dyn FnMut(&str)) -> R
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("无法启动 {}：{e}", argv[0]))?;
+        .map_err(|e| spawn_error(&argv[0], e))?;
     let stderr = child.stderr.take().unwrap();
     let err_thread = std::thread::spawn(move || {
         BufReader::new(stderr).lines().map_while(Result::ok).collect::<Vec<_>>().join("\n")
@@ -297,8 +329,17 @@ mod tests {
             hdiutil: Burn sense: 3/73/03 Medium Error, Power calibration area error\n\
             hdiutil: Burn error: 0x8002006D \u{FFFD}\n";
         assert!(logged_failure(log).unwrap().contains("校准激光功率"));
-        assert!(logged_failure("hdiutil: Burn sense: 3/0C/00 Medium Error, Write error").unwrap().contains("写入过程中"));
-        assert_eq!(logged_failure("hdiutil: Burn sense: 5/24/00 Invalid field in CDB").unwrap(), "光驱报告错误 5/24/00（Invalid field in CDB）");
+        let write_error = logged_failure("hdiutil: Burn sense: 3/0C/00 Medium Error, Write error").unwrap();
+        assert!(write_error.contains("写入过程中"), "{write_error}");
+        // The code ends the message, as in every other backend's failure text.
+        assert!(write_error.ends_with("（sense 3/0C/00）"), "{write_error}");
+        assert_eq!(
+            logged_failure("hdiutil: Burn sense: 1/99/99 Something odd").unwrap(),
+            "光驱报告错误 Something odd（sense 1/99/99）"
+        );
+        // An illegal-request code is the drive refusing the command, not the disc: the
+        // shared explanation says so instead of leaving the code unexplained.
+        assert!(logged_failure("hdiutil: Burn sense: 5/24/00 Invalid field in CDB").unwrap().contains("不接受这条命令"));
         assert_eq!(logged_failure("hdiutil: Burn finished, Thu Dec  3 12:34:04 2026"), None);
     }
 
@@ -345,13 +386,43 @@ mod tests {
     }
 
     #[test]
+    fn growisofs_reports_the_image_written_not_the_buffer_levels() {
+        let start = "Executing 'builtin_dd if=/dev/fd/0 of=/lab/target.iso obs=32k seek=0'";
+        let first = "    8552448/16777216 (51.0%) @0.9x, remaining 0:05 RBU   0.0% UBU 100.0%";
+        let next = "   12910592/16777216 (77.0%) @0.9x, remaining 0:02 RBU   0.0% UBU 100.0%";
+        assert_eq!(growisofs_percent(start), Some(0.0));
+        assert_eq!(growisofs_percent(first).map(f64::round), Some(51.0));
+        assert_eq!(growisofs_percent(next).map(f64::round), Some(77.0));
+        assert_eq!(growisofs_percent("  146886656/4700372992 ( 3.1%) @4.0x"), Some(3.125));
+        assert_eq!(growisofs_percent("4700372992/4700372992 (100.0%) @4.0x"), Some(100.0));
+    }
+
+    #[test]
+    fn growisofs_diagnostics_and_invalid_counts_are_not_write_progress() {
+        for line in ["RBU 100.0% UBU 99.4%", "builtin_dd: 8192*2KB out @ average 1.0x1352KBps", "0/0 (0.0%)", "2/1 (200.0%)"] {
+            assert_eq!(growisofs_percent(line), None);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_rewrite_confirms_replacing_an_existing_iso() {
+        let command = |disc| burn_command("/dev/sr1", "/tmp/disc image.iso", 4, false, disc).unwrap();
+        let blank = command(DiscUse::Blank);
+        assert_eq!(blank, ["growisofs", "-dvd-compat", "-speed=4", "-Z", "/dev/sr1=/tmp/disc image.iso"]);
+        let mut rewrite = command(DiscUse::Erasable);
+        assert_eq!(rewrite.remove(3), "-use-the-force-luke=tty");
+        assert_eq!(rewrite, blank);
+    }
+
+    #[test]
     fn the_erase_is_a_tool_of_its_own() {
         if !cfg!(target_os = "macos") {
             assert!(erase_command("disk8").is_err());
             return;
         }
         // The burn itself never erases: the erase runs first and reports as such.
-        let burn = burn_command("disk8", "a.iso", 4, true).unwrap();
+        let burn = burn_command("disk8", "a.iso", 4, true, DiscUse::Erasable).unwrap();
         assert!(!burn.iter().any(|a| a.contains("erase")), "{burn:?}");
         assert_eq!(erase_command("disk8").unwrap(), ["diskutil", "eraseOptical", "quick", "disk8"]);
         erase(&["true".to_string()], &AtomicBool::new(false)).unwrap();
@@ -369,7 +440,12 @@ mod tests {
 
     #[test]
     fn cancel_stops_the_tool_promptly() {
-        let argv = ["sh", "-c", "echo PERCENT:10; exec sleep 30"].map(String::from);
+        let script = if cfg!(target_os = "linux") {
+            "echo '   1048576/10485760 (10.0%) @4.0x, remaining 0:02 RBU 100.0% UBU 99.4%'; exec sleep 30"
+        } else {
+            "echo PERCENT:10; exec sleep 30"
+        };
+        let argv = ["sh", "-c", script].map(String::from);
         let cancel = AtomicBool::new(false);
         let t = Instant::now();
         let mut seen = None;
@@ -380,5 +456,13 @@ mod tests {
         assert_eq!(r.unwrap_err(), "已取消");
         assert_eq!(seen, Some(10.0));
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn missing_growisofs_names_the_package_to_install() {
+        let e = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        assert!(spawn_error("growisofs", e).contains("dvd+rw-tools"));
+        let e2 = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        assert!(spawn_error("hdiutil", e2).starts_with("无法启动 hdiutil："));
     }
 }

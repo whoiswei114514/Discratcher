@@ -1,4 +1,4 @@
-import { onBeforeUnmount, ref, watch, type Ref } from 'vue'
+import { onScopeDispose, ref, watch, type Ref } from 'vue'
 import { t } from './i18n'
 import { StepEstimator } from './etaModel'
 
@@ -64,6 +64,6 @@ export function useEta(source: EtaSource): Ref<string> {
     refresh()
   }, { flush: 'sync' })
 
-  onBeforeUnmount(end)
+  onScopeDispose(end)
   return text
 }

@@ -41,7 +41,9 @@ export interface CatalogEntry extends PresetLook {
 }
 
 async function get<T>(url: string): Promise<T> {
-  const r = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS) })
+  // Older WebKit has no AbortSignal.timeout; the fetch then simply runs without the deadline.
+  const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(TIMEOUT_MS) : undefined
+  const r = await fetch(url, { signal })
   if (!r.ok) throw new Error(`HTTP ${r.status}`)
   return r.json() as Promise<T>
 }
@@ -147,12 +149,16 @@ export function contributionUrl(preset: DiscGeometryPreset) {
   return `${REPOSITORY_URL}/issues/new?${query}`
 }
 
+/** The fields the bug form takes from the drive; a diagnostics snapshot carries the same. */
+export type BugReportDrive = Partial<Pick<OpticalDriveInfo, 'vendor' | 'product' | 'revision' | 'mediaPresent' | 'mediaType' | 'mediaId'>>
+
 /** The bug form, with what the app already knows filled in; the user adds the system version. */
-export function bugReportUrl(version: string, drive?: OpticalDriveInfo | null) {
+export function bugReportUrl(version: string, drive?: BugReportDrive | null, extra?: string) {
   const fields: Record<string, string> = { template: BUG_TEMPLATE }
   if (version) fields.version = version
   if (drive) fields.drive = [drive.vendor, drive.product, drive.revision].filter(Boolean).join(' ')
   if (drive?.mediaPresent) fields.disc = [drive.mediaType, drive.mediaId].filter(Boolean).join(', ')
+  if (extra) fields.extra = extra
   return `${REPOSITORY_URL}/issues/new?${new URLSearchParams(fields)}`
 }
 

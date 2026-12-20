@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { call, CANCELLED, pluginUiPanels, type PluginUiPanelSpec } from '../api'
 import { normalizeCode } from '../catalog'
+import { captureDrive, captureJob, recordDiag, recordFailure } from '../diag'
 import { isCd } from '../etaModel'
 import { notifyError } from '../notices'
 import { useComposition } from './composition'
@@ -277,6 +278,7 @@ export const useStudio = defineStore('studio', () => {
   /** Answers in a row without a drive before it counts as gone. */
   const MISSES_BEFORE_GONE = 3
   let misses = 0
+  let lastDriveError = ''
   /** `fresh` asks the drive about the disc even when it is the one already known: worth it
    *  for a user's refresh or the end of a job, not for the poll, which a slow disc would cost. */
   async function refreshDrives(fresh = false) {
@@ -285,14 +287,27 @@ export const useStudio = defineStore('studio', () => {
     try {
       found = await call<OpticalDriveInfo[]>('list_optical_drives', { fresh })
       driveBusy.value = false
+      lastDriveError = ''
     } catch (e) {
       // Busy with its disc: the drive and disc are still what they were.
-      if (String(e) === 'busy') {
+      const message = String(e)
+      if (message === 'busy') {
+        if (!driveBusy.value) recordDiag('drive', 'busy', { drive: captureDrive(drive.value), view: view.value })
         driveBusy.value = true
         if (drives.value.length) return
       } else {
         // The system stopped answering about drives: the drive may well be plugged in.
         stuck = true
+        // Polled every few seconds: one entry per transition into the stuck state, not a flood.
+        if (!driveStuck.value || message !== lastDriveError) {
+          recordFailure('drive', e, {
+            fresh,
+            view: view.value,
+            ...(job.value ? { job: job.value } : {}),
+            drive: captureDrive(drive.value),
+          })
+        }
+        lastDriveError = message
       }
     }
     // A drive busy with a bad sector, or just let go by a job, misses an answer or two
@@ -328,14 +343,24 @@ export const useStudio = defineStore('studio', () => {
     if (job.value) return null
     job.value = name
     error.value = ''
+    const began = Date.now()
     try {
-      return await f()
+      const result = await f()
+      recordDiag('studio', 'job-done', {
+        ...captureJob(name),
+        view: view.value,
+        seconds: Math.round((Date.now() - began) / 100) / 10,
+      })
+      return result
     } catch (e) {
       const m = String(e)
       if (m !== CANCELLED) {
         error.value = m
+        recordFailure('studio', e, { ...captureJob(name), view: view.value, drive: captureDrive(drive.value) })
         // The process page shows its own failure; the title bar only speaks when it is not in view.
         if (view.value !== 'process') notifyError(m)
+      } else {
+        recordDiag('studio', 'job-cancelled', { ...captureJob(name), view: view.value })
       }
       return null
     } finally {

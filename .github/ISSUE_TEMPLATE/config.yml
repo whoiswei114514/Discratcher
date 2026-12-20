@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
-  - name: 支持的系统和光驱
+  - name: Supported systems and drives
     url: https://github.com/POPCORNBOOM/Discratcher#platform-support
-    about: 提交前可先确认实测过的系统、光驱和光盘组合。
+    about: Check the tested combinations of system, drive and disc before submitting.

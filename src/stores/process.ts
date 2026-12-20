@@ -1,7 +1,9 @@
 import { defineStore } from 'pinia'
 import { computed, reactive, ref, shallowRef } from 'vue'
 import { call, CANCELLED, on } from '../api'
+import { captureDrive, captureJob, recordDiag, recordFailure } from '../diag'
 import { say, t, type Text } from '../i18n'
+import { useEta } from '../eta'
 import { burnSeconds, COMPOSE_SECONDS, isCd, progressCurve } from '../etaModel'
 import { driveScope, learnedProgress, learnedSeconds, recordRun } from '../timings'
 import { notifySuccess } from '../notices'
@@ -185,9 +187,12 @@ export const useProcess = defineStore('process', () => {
     const kind = step.value?.timing?.()
     return kind ? learnedProgress(kind.key, kind.scope) : null
   }
+  // Keep the step's start time and samples when the user leaves the process page.
+  const eta = useEta({ running: () => status.value === 'running', step: () => stepIndex.value, percent: () => percent.value, stepSeconds, laterSeconds, stepCurve })
   /** The progress the running step has reported, seconds into it. */
   let samples: { t: number; p: number }[] = []
   let stepBegan = 0
+  let lastMilestone = 0
 
   function publish() {
     const req = request.value
@@ -201,6 +206,21 @@ export const useProcess = defineStore('process', () => {
     if (p != null) percent.value = p
     if (p != null) samples.push({ t: performance.now() / 1000 - stepBegan, p })
     if (p != null && stepIndex.value === request.value?.writeStep) written.value = Math.max(written.value, Math.min(1, p / 100))
+    if (p != null) {
+      // A few quarter marks per step are enough to see how far a failed job got.
+      const milestone = Math.floor(Math.max(0, Math.min(100, p)) / 25)
+      if (milestone > lastMilestone && milestone > 0 && milestone < 4) {
+        lastMilestone = milestone
+        const step = request.value?.steps[stepIndex.value]
+        recordDiag('process', 'progress', {
+          stepIndex: stepIndex.value,
+          step: step ? say(step.label) : '',
+          percent: milestone * 25,
+          speed: burnSettings.speed,
+          verify: burnSettings.verify,
+        })
+      }
+    }
     if (m) messageText.value = m
     publish()
   }
@@ -242,16 +262,15 @@ export const useProcess = defineStore('process', () => {
 
   function openBurn(plan: BurnPlan) {
     let path = ''
-    // One backend call does both: it erases a written rewritable disc, then writes. The
-    // page shows them as two steps, and the call's own phase says which one is running.
+    let overwriteId: string | undefined
+    // In-place overwrites use a single write step. A separate erase starts the same
+    // backend call early and hands it to the write step when the phase changes.
     let burning: Promise<unknown> | null = null
-    // One call erases and writes: the erase step starts it and the write step waits on the
-    // same one. A call that failed is forgotten, so 重新刻录 can make a new one.
     const burn = () => {
       if (!burning) {
         // Again at the write: the disc may have been changed while the image was made.
         checkFamily(plan)
-        const p = call('burn_iso_to_drive', { driveId: s.drive!.id, isoPath: path, speed: burnSettings.speed, verify: burnSettings.verify })
+        const p = call('burn_iso_to_drive', { driveId: s.drive!.id, isoPath: path, speed: burnSettings.speed, verify: burnSettings.verify, overwriteId })
         burning = p.catch((e) => {
           burning = null
           throw e
@@ -285,17 +304,23 @@ export const useProcess = defineStore('process', () => {
       run: async (ctx) => {
         // Before minutes of making an image for the wrong disc.
         checkFamily(plan)
+        if (s.drive?.overwriteId !== overwriteId) throw t('process.discReplaced')
         path = await call<string>('cache_iso_path', { name: plan.fileName })
         await plan.prepare(path, ctx)
       },
     }
-    const stepsFor = () => [prepareStep, ...(s.drive?.disc === 'erasable' ? [eraseStep] : []), writeStep, ...(plan.after ?? [])]
+    const stepsFor = () => {
+      const separateErase = s.drive?.disc === 'erasable' && !s.drive.overwriteId
+      return [prepareStep, ...(separateErase ? [eraseStep] : []), writeStep, ...(plan.after ?? [])]
+    }
     const steps = stepsFor()
     // A rewritable disc that stopped partway is worth another write rather than a new disc:
     // the erase and write steps run again, and the image is still on disk for them.
     // The steps for the disc as it is now: a disc blank when the page opened is written once
     // a burn on it failed, and then needs the erase.
     const restep = async () => {
+      // Keep the disc the user saw when pressing Start or Retry, not a replacement.
+      overwriteId = s.drive?.overwriteId
       await s.refreshDrives(true)
       const now = stepsFor()
       return { steps: now, writeStep: now.indexOf(writeStep) }
@@ -308,13 +333,16 @@ export const useProcess = defineStore('process', () => {
       run: async () => {
         burned.value = false
         written.value = 0
+        // A post-burn check may have failed after the previous write resolved.
+        burning = null
         request.value = { ...request.value!, ...(await restep()) }
         const at = request.value.steps.findIndex((x) => x === eraseStep || x === writeStep)
         void start(Math.max(at, 0))
       },
     }
     open({
-      redo,
+      // A failed or declined preparation must never be retried as a ready image.
+      redo: (failedStep) => failedStep > 0 ? redo : undefined,
       title: plan.title,
       note: plan.note,
       writes: true,
@@ -339,8 +367,18 @@ export const useProcess = defineStore('process', () => {
     failureText.value = ''
     if (from === 0 && request.value?.restep) request.value = { ...request.value, ...(await request.value.restep()) }
     const req = request.value!
+    const began = Date.now()
     let wrote = false
     let failed = false
+    recordDiag('process', from > 0 ? 'resume' : 'start', {
+      ...captureJob(say(req.title), req.steps.length, req.writeStep),
+      steps: req.steps.map((x) => say(x.label)),
+      from,
+      writes: req.writes,
+      speed: burnSettings.speed,
+      verify: burnSettings.verify,
+      drive: captureDrive(s.drive),
+    })
     const ok = await s.run(say(req.title), async () => {
       try {
         for (let i = from; i < req.steps.length; i++) {
@@ -354,10 +392,23 @@ export const useProcess = defineStore('process', () => {
           const kind = req.steps[i].timing?.()
           const prior = req.steps[i].estimate()
           samples = []
+          lastMilestone = 0
           stepBegan = performance.now() / 1000
+          recordDiag('process', 'step', {
+            job: say(req.title),
+            stepIndex: i,
+            stepCount: req.steps.length,
+            step: say(req.steps[i].label),
+            phase: kind?.key ?? 'step',
+          })
           await req.steps[i].run({ report, ask })
           const seconds = performance.now() / 1000 - stepBegan
           if (kind) recordRun({ ...kind, prior, seconds, curve: progressCurve(samples, seconds) })
+          recordDiag('process', 'step-done', {
+            stepIndex: i,
+            step: say(req.steps[i].label),
+            seconds: Math.round(seconds * 10) / 10,
+          })
         }
         return true
       } catch (e) {
@@ -372,13 +423,23 @@ export const useProcess = defineStore('process', () => {
     removeTask(TASK_KEY)
     await s.refreshDrives(true)
     if (ok) {
-      notifySuccess(req.doneMessage ? say(req.doneMessage) : t('process.doneSuffix', { title: say(req.title) }))
+      // The done page below says it itself; the title bar only speaks when it is not in
+      // view, the same rule a failure follows in `studio.run`.
+      if (s.view !== 'process') notifySuccess(req.doneMessage ? say(req.doneMessage) : t('process.doneSuffix', { title: say(req.title) }))
       status.value = 'done'
       percent.value = 100
       if (req.writeStep != null) written.value = 1
       messageText.value = req.doneMessage ?? (() => t('process.finished'))
       // A job that ended while the user was elsewhere waits in the rail for them to look.
       burned.value = wrote
+      recordDiag('process', 'done', {
+        ...captureJob(say(req.title), req.steps.length, req.writeStep),
+        burned: wrote,
+        seconds: Math.round((Date.now() - began) / 100) / 10,
+        speed: burnSettings.speed,
+        verify: burnSettings.verify,
+        drive: captureDrive(s.drive),
+      })
       if (burned.value) req.onBurned?.()
       req.onDone?.()
     } else if (stopping.value && !req.steps[stepIndex.value]?.dangerous?.()) {
@@ -386,12 +447,27 @@ export const useProcess = defineStore('process', () => {
       close()
     } else {
       failedStep.value = stepIndex.value
+      const failedPercent = percent.value
       // A tool may report 100% on its way out of a failed write: the figure would claim a finished step.
       percent.value = null
       // The drive is asked now, not when shown: this is the disc the job stopped on.
       const terminated = s.drive?.rewritable ? 'process.terminatedRw' : 'process.terminatedBad'
       failureText.value = stopping.value ? () => t(terminated) : s.error
       status.value = 'failed'
+      const stepAtFail = req.steps[stepIndex.value]
+      const context = {
+        ...captureJob(say(req.title), req.steps.length, req.writeStep),
+        stepIndex: stepIndex.value,
+        step: stepAtFail ? say(stepAtFail.label) : '',
+        percent: failedPercent ?? undefined,
+        speed: burnSettings.speed,
+        verify: burnSettings.verify,
+        burned: burned.value,
+        reason: terminated,
+        drive: captureDrive(s.drive),
+      }
+      if (stopping.value) recordDiag('process', 'stopped', context)
+      else recordFailure('process', s.error || say(failureText.value), context)
     }
     stopping.value = false
   }
@@ -436,5 +512,5 @@ export const useProcess = defineStore('process', () => {
     })
   }
 
-  return { request, burned, written, status, stepIndex, percent, message, failure, stopping, burnSettings, dangerous, totalSeconds, stepSeconds, laterSeconds, stepCurve, burnAheadSeconds, open, openBurn, start, redo, stop, close, listen, pendingAsk, answerAsk }
+  return { request, burned, written, status, stepIndex, percent, message, failure, stopping, burnSettings, dangerous, totalSeconds, eta, stepSeconds, laterSeconds, stepCurve, burnAheadSeconds, open, openBurn, start, redo, stop, close, listen, pendingAsk, answerAsk }
 })

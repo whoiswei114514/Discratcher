@@ -468,7 +468,7 @@ async fn start_calibration(
         let image_sectors = if media == Media::Cd { disc_check::calibration_sectors(d.as_mut()) } else { None };
         let cfg = LadderConfig { max_targets, reps, range_pct, media, image_sectors, ..Default::default() };
         let a = app.clone();
-        ladder::run_ladder(
+        ladder::run_ladder_with_diag(
             d.as_mut(),
             &cfg,
             &cancel,
@@ -478,9 +478,31 @@ async fn start_calibration(
             &mut |m| {
                 let _ = app.emit("calib://status", m);
             },
+            &mut |e| {
+                let _ = a.emit("calib://diag", e);
+            },
         )
     })
     .await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemInfo {
+    os: String,
+    arch: String,
+}
+
+/// The platform this build runs on, for issue reports.
+#[tauri::command]
+fn system_info() -> SystemInfo {
+    SystemInfo { os: std::env::consts::OS.into(), arch: std::env::consts::ARCH.into() }
+}
+
+/// The in-memory trace of recent low-level steps, for issue reports.
+#[tauri::command]
+fn recent_trace() -> Vec<String> {
+    disc_core::trace::recent_trace()
 }
 
 /// Language files people made or were given, from the `locales` folder next to the app's
@@ -1229,11 +1251,15 @@ pub(crate) fn burn_iso_with_plugin(
     iso_path: &str,
     speed: u8,
     verify: bool,
-    is_erasable: bool,
+    overwrite_id: Option<&str>,
     cancel: &Arc<AtomicBool>,
     mut on_status: impl FnMut(&str, Option<f64>, &str),
 ) -> Result<(), String> {
-    disc_core::drive::check_burnable(drive_id, iso_path)?;
+    // Base both the size check and the erase decision on the same fresh report.
+    let disc = drive::check_burnable(drive_id, iso_path, overwrite_id)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消".into());
+    }
     if plugins::has_burn_backend(app) {
         return plugins::run_burn_backend(
             app,
@@ -1254,12 +1280,12 @@ pub(crate) fn burn_iso_with_plugin(
         );
     }
 
-    if is_erasable {
-        disc_core::drive::erase(drive_id, cancel, &mut |p| {
+    if disc == drive::DiscUse::Erasable && drive::erases_before_burn() {
+        drive::erase(drive_id, cancel, &mut |p| {
             let _ = app.emit("burn://progress", &p);
             on_status("erase", p.percent, &p.message);
         })?;
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) {
             return Err("已取消".into());
         }
     }
@@ -1278,7 +1304,7 @@ pub(crate) fn burn_iso_with_plugin(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let argv = burner::burn_command(drive_id, iso_path, speed, verify)?;
+        let argv = burner::burn_command(drive_id, iso_path, speed, verify, disc)?;
         let mut emit = |p: burner::BurnProgress| {
             let _ = app.emit("burn://progress", &p);
             on_status("write", p.percent, &p.message);
@@ -1295,13 +1321,18 @@ async fn burn_iso_to_drive(
     iso_path: String,
     speed: u8,
     verify: bool,
+    overwrite_id: Option<String>,
 ) -> Result<(), String> {
     let cancel = fresh_cancel(&state);
     // Quitting mid-burn stops the burner and waits for it, rather than leave it writing alone.
     let held = Holding::new(&state);
     blocking(move || {
         let _held = held;
-        disc_core::drive::check_burnable(&drive_id, &iso_path)?;
+        // Base both the size check and the erase decision on the same fresh report.
+        let disc = drive::check_burnable(&drive_id, &iso_path, overwrite_id.as_deref())?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消".into());
+        }
         if plugins::has_burn_backend(&app) {
             return plugins::run_burn_backend(
                 &app,
@@ -1321,14 +1352,11 @@ async fn burn_iso_to_drive(
             );
         }
 
-        let erasable = disc_core::drive::list_drives_fresh()
-            .into_iter()
-            .any(|d| d.id == drive_id && d.disc == disc_core::drive::DiscUse::Erasable);
-        if erasable {
-            disc_core::drive::erase(&drive_id, &cancel, &mut |p| {
+        if disc == drive::DiscUse::Erasable && drive::erases_before_burn() {
+            drive::erase(&drive_id, &cancel, &mut |p| {
                 let _ = app.emit("burn://progress", p);
             })?;
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) {
                 return Err("已取消".into());
             }
         }
@@ -1342,7 +1370,7 @@ async fn burn_iso_to_drive(
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let argv = burner::burn_command(&drive_id, &iso_path, speed, verify)?;
+            let argv = burner::burn_command(&drive_id, &iso_path, speed, verify, disc)?;
             let mut emit = |p: burner::BurnProgress| {
                 let _ = app.emit("burn://progress", p);
             };
@@ -1629,6 +1657,8 @@ pub fn run() {
             temp_dir_info,
             set_temp_dir,
             remove_cached_iso,
+            system_info,
+            recent_trace,
             holo_sync_live_scene,
             bridge_status,
             bridge_list_sequence_dir,

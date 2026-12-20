@@ -2147,7 +2147,7 @@ fn execute_burn_design(app: &AppHandle, args: Value) -> Result<Value, String> {
     let drive_id = drive_info.id.clone();
     let preset_id = preset.id.clone();
     let disc_image = (drive_info.image_sectors > 0).then_some(drive_info.image_sectors);
-    let is_erasable = drive_info.disc == drive::DiscUse::Erasable;
+    let overwrite_id = drive_info.overwrite_id.clone();
 
     *bridge.burn_job.lock().unwrap() = Some(BridgeBurnStatus {
         running: true,
@@ -2199,7 +2199,7 @@ fn execute_burn_design(app: &AppHandle, args: Value) -> Result<Value, String> {
                 &iso_path,
                 speed,
                 verify,
-                is_erasable,
+                overwrite_id.as_deref(),
                 &cancel,
                 |phase, pct_opt, msg| {
                     update_burn_job(&bridge_bg, |st| {

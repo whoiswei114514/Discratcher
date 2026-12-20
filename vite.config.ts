@@ -13,5 +13,8 @@ export default defineConfig({
     watch: { ignored: ['**/target/**'] },
   },
   envPrefix: ['VITE_', 'TAURI_'],
-  build: { target: 'es2022', chunkSizeWarningLimit: 1200 },
+  // Safari 15 is the floor: Monterey and Big Sur are the newest macOS most Intel Macs can run,
+  // and their WebKit cannot parse ES2022 static blocks (Three.js uses them), which blanked the
+  // whole app on those machines. esbuild lowers them for this target.
+  build: { target: 'safari15', chunkSizeWarningLimit: 1200 },
 })

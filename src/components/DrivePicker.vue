@@ -12,8 +12,18 @@ import UiSelect from './UiSelect.vue'
 /** `bare` leaves the disc's state to the page, which has more to say about it. */
 defineProps<{ bare?: boolean }>()
 const s = useStudio()
+// Strip Windows' \\.\ device prefix so two drives of the same model stay short and distinct.
+const shortId = (id: string) => id.replace(/^\\\\\.\\/, '')
 // The model name only matters when it has to tell two drives apart.
-const options = computed(() => s.drives.map((d) => ({ value: s.keyOf(d), label: `${d.vendor} ${d.product}` })))
+const options = computed(() =>
+  s.drives.map((d) => {
+    const model = `${d.vendor} ${d.product}`.trim()
+    const id = shortId(d.id)
+    const media = d.mediaPresent && d.mediaType && d.mediaType !== 'None' ? ` · ${d.mediaType}` : ''
+    const base = model ? (id && id !== model ? `${model} (${id})` : model) : id
+    return { value: s.keyOf(d), label: `${base}${media}` }
+  }),
+)
 // The disc names itself; the drive only says what it can see of it.
 const mid = computed(() => s.drive?.mediaId ?? '')
 const status = computed(() => {

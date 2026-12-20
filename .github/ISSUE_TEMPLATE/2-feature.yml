@@ -1,17 +1,21 @@
-name: 功能建议
-description: 提出新功能或改进建议。
+name: Feature request
+description: Suggest a new feature or an improvement.
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Discratcher keeps one main path: pick a disc, pick an image, burn. Requests that make this path shorter are the easiest to accept. Anything else should be proposed here and agreed on before any code is written.
   - type: textarea
     id: what
     attributes:
-      label: 建议内容
-      description: 希望增加或改变什么。
+      label: Proposal
+      description: What you want added or changed.
     validations:
       required: true
   - type: textarea
     id: why
     attributes:
-      label: 使用场景
-      description: 在什么情况下需要它，目前是怎么做的。
+      label: Use case
+      description: When you need it and how you work around it today.
     validations:
       required: true

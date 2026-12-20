@@ -762,10 +762,11 @@ impl Object {
         self.invoke(id, DISPATCH_PROPERTYGET, &mut args)
     }
 }
-/// Writes a step to a file when tracing is on: an access violation leaves nothing on
-/// stderr, so the trail has to be on disk already.
+/// Records a step in the in-memory trace, and also writes it to a file when tracing is on:
+/// an access violation leaves nothing on stderr, so the trail has to be on disk already.
 fn trace(step: &str) {
     use std::io::Write;
+    crate::trace::push_trace(step);
     if std::env::var("DISCRATCHER_TRACE").is_err() {
         return;
     }

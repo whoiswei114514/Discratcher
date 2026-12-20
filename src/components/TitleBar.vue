@@ -9,6 +9,7 @@
       <div class="brand" :class="{ busy: tasks.length }" :tabindex="tasks.length ? 0 : undefined" @pointerenter="openTasks" @pointerleave="closeTasks" @focusin="openTasks" @focusout="closeTasks" @click="tasks.length && (s.view = 'process')">
         <BrandMark class="mark" colourful />
         <span>Discratcher</span>
+        <VersionMark :version="appVersion" />
         <section v-if="taskPanel && tasks.length" class="panel tasks" aria-live="polite" data-tauri-drag-region="false">
           <div v-for="t in tasks" :key="t.key" class="task">
             <div class="row small"><span class="grow ellipsis">{{ t.title }}</span><span class="mono muted">{{ Math.round(t.progress * 100) }}%</span></div>
@@ -25,7 +26,12 @@
           <UiIcon :path="latest.icon" /><span class="ellipsis">{{ latest.message }}</span>
         </div>
         <section v-if="noticePanel" class="panel history selectable" :aria-label="t('titlebar.history')" data-tauri-drag-region="false">
-          <div v-for="n in [...notices].reverse()" :key="n.id" class="line small" :class="n.tone"><UiIcon :path="n.icon" /><span>{{ n.message }}</span></div>
+          <div v-for="n in [...notices].reverse()" :key="n.id" class="line small" :class="n.tone">
+            <UiIcon :path="n.icon" /><span class="grow">{{ n.message }}</span>
+            <button v-if="n.tone === 'danger'" type="button" class="report" :aria-label="t('diag.report')" :data-tooltip="t('diag.reportTip')" @click.stop="openIssue()">
+              <UiIcon :path="mdiMessageAlertOutline" :size="14" />
+            </button>
+          </div>
         </section>
       </div>
 
@@ -78,8 +84,9 @@
 import { mdiArrowLeft, mdiArrowUpCircleOutline, mdiPlus, mdiClose, mdiCloseBoxOutline, mdiContentDuplicate, mdiContentSaveOutline, mdiEject, mdiExportVariant, mdiFire, mdiFlowerOutline, mdiFolderOpenOutline, mdiGithub, mdiHomeOutline, mdiMagnify, mdiMessageAlertOutline, mdiRedo, mdiRulerSquareCompass, mdiTrashCanOutline, mdiTuneVariant, mdiUndo, mdiWindowMaximize, mdiWindowMinimize, mdiWindowRestore } from '@mdi/js'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { call, isWindowMaximized, openInBrowser, windowControl } from '../api'
-import { bugReportUrl, labelOf, REPOSITORY_URL, sizeCm } from '../catalog'
+import { labelOf, REPOSITORY_URL, sizeCm } from '../catalog'
 import { startMockHoloBurn, startMockJob } from '../devJobs'
+import { openDiagnosticsReport } from '../diag'
 import { poseTuner } from '../discPose'
 import { locale, t } from '../i18n'
 import { notices, notifyError, notifySuccess } from '../notices'
@@ -93,6 +100,7 @@ import UiDialog from './UiDialog.vue'
 import UiIcon from './UiIcon.vue'
 import UiMenubar, { type Menu } from './UiMenubar.vue'
 import UiSelect from './UiSelect.vue'
+import VersionMark from './VersionMark.vue'
 
 const FADE_MS = 2200
 const ERROR_FADE_MS = 6000
@@ -183,6 +191,20 @@ function closeTasks() {
 
 const modKey = mac ? '⌘' : 'Ctrl+'
 
+let openingReport = false
+/** Opens the bug form with the scrubbed session diagnostics; the user still submits it. */
+async function openIssue() {
+  if (openingReport) return
+  openingReport = true
+  try {
+    await openDiagnosticsReport(appVersion.value, s.drive)
+  } catch (e) {
+    notifyError(String(e))
+  } finally {
+    openingReport = false
+  }
+}
+
 /** File actions act on the design: from another page they open the designer first. */
 async function onHolo(run: (h: HoloCommands) => void) {
   s.view = 'holo'
@@ -255,7 +277,7 @@ const menus = computed<Menu[]>(() => [
     label: t('menu.help'),
     actions: [
       { key: 'repo', title: t('menu.repo'), icon: mdiGithub, run: () => void openInBrowser(`${REPOSITORY_URL}/issues?q=label%3Acalibration`) },
-      { key: 'issue', title: t('menu.issue'), icon: mdiMessageAlertOutline, run: () => void openInBrowser(bugReportUrl(appVersion.value, s.drive)) },
+      { key: 'issue', title: t('menu.issue'), icon: mdiMessageAlertOutline, run: () => void openIssue() },
     ],
   },
   // Dev builds only, and so never translated: pretend jobs for looking at the process page.
@@ -310,6 +332,7 @@ onBeforeUnmount(() => {
 .middle { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: flex; justify-content: center; }
 .brand { position: relative; display: inline-flex; align-items: center; gap: var(--oc-space-xs); height: var(--oc-size-md); padding: 0 var(--oc-space-sm); border-radius: var(--oc-radius-control); color: var(--oc-fg-muted); font-size: var(--oc-text-sm); }
 .mark { width: 11px; height: 14px; color: var(--oc-accent); }
+.brand .version-mark { margin-left: -2px; pointer-events: none; }
 .brand.busy { color: var(--oc-fg-default); cursor: pointer; }
 .brand.busy:hover { background-color: var(--oc-bg-hover); }
 .right { display: flex; justify-content: flex-end; align-items: stretch; align-self: stretch; min-width: 0; gap: var(--oc-space-xs); }
@@ -336,6 +359,11 @@ onBeforeUnmount(() => {
 .track i { display: block; height: 100%; background: var(--oc-accent); transition: width var(--oc-duration) linear; }
 .history { right: 0; width: max-content; max-width: 420px; max-height: 360px; overflow-y: auto; padding: var(--oc-space-sm); display: grid; gap: var(--oc-space-sm); }
 .line { display: flex; gap: var(--oc-space-2xs); overflow-wrap: anywhere; }
+.line .grow { flex: 1; min-width: 0; }
+.line .report { flex: none; width: var(--oc-size-sm); height: var(--oc-size-sm); display: grid; place-items: center; border: 0; padding: 0; border-radius: 4px; background: transparent; color: var(--oc-fg-muted); opacity: 0.72; }
+.line .report:hover, .line .report:focus-visible { opacity: 1; background-color: var(--oc-bg-hover); }
+.line .report svg { color: var(--oc-fg-muted); }
+.line .report:hover svg { color: var(--oc-fg-default); }
 .titlebar-progress { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; }
 .titlebar-progress i { display: block; height: 100%; background: var(--oc-accent); transition: width var(--oc-duration) linear; }
 </style>
