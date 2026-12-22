@@ -1,4 +1,4 @@
-import { learnedCurve, learnedFactor, type StepRun } from './etaModel'
+import { learnedFactor, type StepRun } from './etaModel'
 
 /**
  * How long earlier steps really took, kept on this computer so each estimate learns from
@@ -33,8 +33,6 @@ export function recordRun(run: StepRun) {
 
 /** What a step of this kind is expected to take here: the model's figure, corrected by how earlier ones went. */
 export const learnedSeconds = (key: string, scope: string, prior: number) => prior * learnedFactor(load(), key, scope)
-
-export const learnedProgress = (key: string, scope: string) => learnedCurve(load(), key, scope)
 
 /** Which drive a timing belongs to, as calibration records name it. */
 export const driveScope = (d: { vendor: string; product: string; revision: string } | null | undefined) =>

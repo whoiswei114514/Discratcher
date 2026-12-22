@@ -61,7 +61,7 @@ export async function checkForUpdate(manual = false) {
 function previewUpdate() {
   const notes = (lines: string[]) => lines.map((l) => `- ${l}`).join('\n')
   update.value = {
-    version: '9.9.9',
+    version: '1.7.31',
     body: notes(['A sample note.', 'This release is made up for development.']),
     rawJson: {
       notesByLocale: {
@@ -108,6 +108,7 @@ export function installUpdate() {
     title: () => t('update.title', { version: next.version }),
     note: () => t('update.note'),
     writes: false,
+    version: next.version,
     steps: [
       { label: () => t('update.download'), estimate: () => DOWNLOAD_SECONDS, run: (ctx) => download(next, ctx) },
       { label: () => t('update.install'), estimate: () => INSTALL_SECONDS, run: () => next.install() },

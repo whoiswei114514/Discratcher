@@ -1,7 +1,7 @@
 <template>
   <section class="process">
     <div v-if="r" class="flow">
-      <h1>{{ say(r.title) }}</h1>
+      <h1 class="process-title">{{ say(r.title) }}<VersionMark v-if="r.version" :version="r.version" /></h1>
       <p v-if="say(r.note)" class="lede">{{ say(r.note) }}</p>
 
       <HoloViewingGuide v-if="r.viewing" v-bind="r.viewing" />
@@ -11,6 +11,10 @@
         <div v-if="warning" class="notice warn">
           <UiIcon :path="mdiAlertOutline" />
           <div>{{ warning }}</div>
+        </div>
+        <div v-if="midWarning" class="notice warn">
+          <UiIcon :path="mdiAlertOutline" />
+          <div>{{ midWarning }}</div>
         </div>
         <p class="small muted">{{ t(s.drive?.rewritable ? 'burn.estimateRw' : 'burn.estimate', { n: minutes }) }}</p>
         <UiAdvanced>
@@ -115,9 +119,10 @@ import UiDialog from '../components/UiDialog.vue'
 import UiIcon from '../components/UiIcon.vue'
 import UiSelect from '../components/UiSelect.vue'
 import UiSwitch from '../components/UiSwitch.vue'
+import VersionMark from '../components/VersionMark.vue'
 import { openInBrowser } from '../api'
 import { ratingUrl } from '../catalog'
-import { canBurn } from '../disc'
+import { canBurn, midMismatch } from '../disc'
 import { openDiagnosticsReport } from '../diag'
 import { notifyError } from '../notices'
 import { say, t } from '../i18n'
@@ -175,6 +180,10 @@ const warning = computed(() => {
     case 'erasable': return t('burn.warnErase')
   }
   return speedOptions.value.length ? '' : t('burn.warnNoSpeed')
+})
+const midWarning = computed(() => {
+  const mismatch = midMismatch(r.value?.mid, s.drive?.mediaId)
+  return mismatch ? t('burn.midMismatch', { have: mismatch.actual, want: mismatch.expected }) : ''
 })
 
 const speedOptions = computed(() => {
@@ -249,6 +258,7 @@ function stepIcon(i: number) {
 
 <style scoped>
 .process { position: relative; flex: 1; min-width: 0; overflow: hidden; display: flex; align-items: center; padding-left: var(--oc-page-gutter); }
+.process-title { display: flex; align-items: center; gap: var(--oc-space-2xs); }
 .lede { color: var(--oc-fg-default); white-space: pre-line; }
 .steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--oc-space-xs); color: var(--oc-fg-subtle); }
 .steps li { display: flex; align-items: center; gap: var(--oc-space-xs); }

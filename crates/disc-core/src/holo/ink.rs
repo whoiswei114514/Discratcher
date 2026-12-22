@@ -245,8 +245,8 @@ mod tests {
     use crate::holo::model3d::Vertex;
 
     fn quad(x: [f64; 2], y: [f64; 2], z: f64, albedo: f32) -> Mesh {
-        let v = |x, y| Vertex { pos: [x, y, z], normal: [0.0, 0.0, 1.0], albedo };
-        Mesh { tris: vec![[v(x[0], y[0]), v(x[1], y[0]), v(x[1], y[1])], [v(x[0], y[0]), v(x[1], y[1]), v(x[0], y[1])]] }
+        let v = |x, y| Vertex { pos: [x, y, z], normal: [0.0, 0.0, 1.0], albedo, uv: [0.0; 2], material: crate::holo::model3d::NO_MATERIAL };
+        Mesh::plain(vec![[v(x[0], y[0]), v(x[1], y[0]), v(x[1], y[1])], [v(x[0], y[0]), v(x[1], y[1]), v(x[0], y[1])]])
     }
 
     fn at(p: &[f32], n: usize, x: f64, y: f64) -> f32 {

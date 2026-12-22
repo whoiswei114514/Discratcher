@@ -184,8 +184,8 @@ const STYLE_KEYS: readonly (keyof HoloInkStyle)[] = ['lines', 'shading', 'textur
 const SIZE_AXES = ['holo.sizeX', 'holo.sizeY', 'holo.sizeZ'] as const
 
 const modeOptions = computed<UiSelectOption[]>(() => [
-  { value: 'real', label: t('holo.calcModeReal') },
   { value: 'transform', label: t('holo.calcModeTransform') },
+  { value: 'real', label: t('holo.calcModeReal') },
 ])
 function setMode(mode: HoloMode) {
   if (props.models.every((o) => o.mode === mode)) return

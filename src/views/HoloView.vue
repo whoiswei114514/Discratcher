@@ -141,9 +141,11 @@
             <!-- What the position shows, top first: where two want the same disc, the higher wins. -->
             <UiSection name="contents" :icon="mdiLayersOutline" :title="t('holo.contents')">
             <template #actions>
-              <UiButton icon-only variant="ghost" :icon="mdiFilePlusOutline" :disabled="!!s.job" :aria-label="t('holo.addSequenceFiles')" :data-tooltip="t('holo.addSequenceFiles')" @click="addSequenceFromFiles" />
-              <UiButton icon-only variant="ghost" :icon="mdiFolderPlusOutline" :disabled="!!s.job" :aria-label="t('holo.addSequenceFolder')" :data-tooltip="t('holo.addSequenceFolder')" @click="addSequenceFromFolder" />
-              <UiButton icon-only variant="ghost" :icon="mdiFormatText" :disabled="!!s.job" :aria-label="t('holo.addText')" :data-tooltip="t('holo.addText')" @click="addText" />
+              <UiButton v-if="!position.spin" icon-only variant="ghost" :icon="mdiCubeOutline" :disabled="loadingMesh" :aria-label="t('holo.addModel')" :data-tooltip="t('holo.addModel')" @click="addModelFromPicker" />
+              <UiButton icon-only variant="ghost" :icon="mdiImagePlusOutline" :aria-label="t('holo.addImage')" :data-tooltip="t('holo.addImage')" @click="addImage" />
+              <UiButton icon-only variant="ghost" :icon="mdiFilePlusOutline" :aria-label="t('holo.addSequenceFiles')" :data-tooltip="t('holo.addSequenceFiles')" @click="addSequenceFromFiles" />
+              <UiButton icon-only variant="ghost" :icon="mdiFolderPlusOutline" :aria-label="t('holo.addSequenceFolder')" :data-tooltip="t('holo.addSequenceFolder')" @click="addSequenceFromFolder" />
+              <UiButton icon-only variant="ghost" :icon="mdiFormatText" :aria-label="t('holo.addText')" :data-tooltip="t('holo.addText')" @click="addText" />
             </template>
             <div ref="itemList" class="obj-list" role="listbox" :aria-label="t('holo.contents')">
               <template v-for="entry in items" :key="entry.item.id">
@@ -190,7 +192,7 @@
                     :icon="mdiPlus"
                     :aria-label="t('holo.framesAdd')"
                     :data-tooltip="t('holo.framesAdd')"
-                    :disabled="!!s.job || framesOf(entry.item).length >= MAX_ANIMATION_FRAMES"
+                    :disabled="framesOf(entry.item).length >= MAX_ANIMATION_FRAMES"
                     @click.stop="addFrames(entry.item)"
                   />
                   <UiButton
@@ -242,23 +244,12 @@
               </div>
               </template>
             </div>
-            <!-- Split by a slash through the middle: a model on the left, a picture on the right. Full
-                 height while the position is empty, a strip once it holds something. -->
-            <div class="drop" :class="{ over: dropHover, single: position.spin, compact: position.items.length > 0 }">
-              <button v-if="!position.spin" type="button" class="half model" :disabled="loadingMesh || !!s.job" @click="addModelFromPicker">
-                <UiIcon :path="mdiCubeOutline" :size="24" />
-                <span class="title">{{ t('holo.addModel') }}</span>
-                <span class="formats small muted">{{ modelDropFormats }}</span>
-              </button>
-              <button type="button" class="half picture" :disabled="!!s.job" @click="addImage">
-                <UiIcon :path="mdiImagePlusOutline" :size="24" />
-                <span class="title">{{ t('holo.addImage') }}</span>
-                <span class="formats small muted">PNG / JPG / WebP</span>
-              </button>
-              <svg v-if="!position.spin" class="slash" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><line x1="55" y1="0" x2="45" y2="100" /></svg>
+            <div v-if="!position.items.length" class="drop" aria-hidden="true">
+              <span class="small muted">{{ t('holo.addHint') }}</span>
+              <UiIcon :path="mdiArrowTopRight" :size="14" />
             </div>
 
-            <HoloTextSettings v-if="selectedImage?.text" :image="selectedImage" :text="selectedImage.text" :outer-mm="radii.outer" :mid-mm="midMm" @step="pushHistory" @edit="beginControlEdit" @draw="changeText" />
+            <HoloTextSettings v-if="selectedImage?.text" :image="selectedImage" :text="selectedImage.text" :outer-mm="radii.outer" :mid-mm="midMm" @step="pushHistory" @edit="beginControlEdit" @draw="changeText" @colour="setSelectedImageColour" @exposure="setSelectedImageExposure" />
             <template v-else-if="selectedImage">
               <div v-if="pickedPictures.length > 1" class="small muted">{{ t('holo.pickedPictures', { n: pickedPictures.length }) }}</div>
               <section v-if="isAnimation(selectedImage)" class="section">
@@ -586,7 +577,6 @@
           :show-eye="showEye"
           :distance-mm="opts.distanceMm"
           :eye-offset-mm="sceneEyeOffset"
-          :preview-t="previewT"
           :images="drawnPictures"
           :thumbnails="thumbnails"
           :selected-image-id="selectedImageId"
@@ -688,7 +678,7 @@
 <script setup lang="ts">
 import { composeThumb, THUMB_DISC } from '../holo/designThumb'
 import { thanksScene } from '../holo/thanksDisc'
-import { mdiAlertOctagonOutline, mdiAlertOutline, mdiAxisArrow, mdiChevronDown, mdiClose, mdiCloseBoxOutline, mdiContentCopy, mdiContentCut, mdiContentSaveOutline, mdiCrosshairsGps, mdiCubeOutline, mdiCursorDefaultOutline, mdiCursorMove, mdiEarthArrowUp, mdiEyeOffOutline, mdiEyeOutline, mdiFire, mdiFolderOpenOutline, mdiFilePlusOutline, mdiFileOutline, mdiFolderPlusOutline, mdiFormatText, mdiGrid, mdiHarddisk, mdiImageFilterCenterFocus, mdiImageOutline, mdiImagePlusOutline, mdiLayersOutline, mdiLightbulbOutline, mdiMouse, mdiMouseLeftClickOutline, mdiMouseRightClickOutline, mdiMouseScrollWheel, mdiPencilOutline, mdiPlus, mdiRedo, mdiResize, mdiRestore, mdiRotateOrbit, mdiShapePlusOutline, mdiTrashCanOutline, mdiUndo } from '@mdi/js'
+import { mdiAlertOctagonOutline, mdiAlertOutline, mdiArrowTopRight, mdiAxisArrow, mdiChevronDown, mdiClose, mdiCloseBoxOutline, mdiContentCopy, mdiContentCut, mdiContentSaveOutline, mdiCrosshairsGps, mdiCubeOutline, mdiCursorDefaultOutline, mdiCursorMove, mdiEarthArrowUp, mdiEyeOffOutline, mdiEyeOutline, mdiFire, mdiFolderOpenOutline, mdiFilePlusOutline, mdiFileOutline, mdiFolderPlusOutline, mdiFormatText, mdiGrid, mdiHarddisk, mdiImageFilterCenterFocus, mdiImageOutline, mdiImagePlusOutline, mdiLayersOutline, mdiLightbulbOutline, mdiMouse, mdiMouseLeftClickOutline, mdiMouseRightClickOutline, mdiMouseScrollWheel, mdiPencilOutline, mdiPlus, mdiRedo, mdiResize, mdiRestore, mdiRotateOrbit, mdiShapePlusOutline, mdiTrashCanOutline, mdiUndo } from '@mdi/js'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { call, on, defaultDesignLocation, pickDesign, pickFolder, pickImage, pickImages, pickModel, pickSavePath, revealPath, openInBrowser } from '../api'
 import { discImageFor } from '../disc'
@@ -736,6 +726,7 @@ import {
   type Vec3,
 } from '../holo/constants'
 import {
+  defaultModelMotion,
   defaultMotion,
   IDENTITY_MATRIX_STRINGS,
   makeMotion,
@@ -991,10 +982,10 @@ const designSize = computed<DiscSizeCm>(() => sceneDiscSize(scene.value))
 const presetSize = computed<DiscSizeCm | null>(() => (s.preset && s.preset.media !== 'cd' ? sizeCm(s.preset) : null))
 const sizeMismatch = computed(() => presetSize.value != null && presetSize.value !== designSize.value)
 const isDvd = computed(() => !!s.preset && s.preset.media !== 'cd')
-const ready = computed(() => isDvd.value && !sizeMismatch.value && !s.job)
+const ready = computed(() => isDvd.value && !sizeMismatch.value)
 const visibleObjects = computed(() => sceneModels.value.filter((o) => o.visible))
 const hasPreviewSource = computed(() => visibleObjects.value.length > 0 || scenePictures.value.length > 0)
-const canBurn = computed(() => ready.value && hasPreviewSource.value)
+const canBurn = computed(() => ready.value && hasPreviewSource.value && !s.job)
 const radii = computed(() => discRadiiMm(s.preset, designSize.value))
 const selectedObj = computed(() => findModel(scene.value, selectedId.value) ?? null)
 
@@ -1109,8 +1100,8 @@ async function addModelPath(path: string, displayName?: string) {
       name: displayName ?? fileBaseName(path),
       visible: true,
       style: defaultInkStyle(),
-      motion: defaultMotion(),
-      mode: 'real',
+      motion: defaultModelMotion(),
+      mode: 'transform',
       parallax: DEFAULT_PARALLAX,
       tiltDeg: 0,
       ...place,
@@ -1549,7 +1540,7 @@ watch(() => allImagePaths.value.join('\n'), async (joined) => {
       // A text can be drawn again: undoing past a save asks for one the save cleared away.
       const gone = scenePictures.value.filter((i) => i.path === path && i.text)
       if (!gone.length) continue
-      const drawn = await drawDiscText(gone[0].text!).catch(() => null)
+      const drawn = await drawDiscText(gone[0].text!, gone[0].colour).catch(() => null)
       if (drawn) for (const i of gone) Object.assign(i, drawn)
     }
   }
@@ -1595,7 +1586,7 @@ const NEW_TEXT_MM = 6
 async function addText() {
   const text: DiscText = { text: t('holo.textSample'), font: 'sans', outline: 0.1 }
   try {
-    const drawn = await drawDiscText(text)
+    const drawn = await drawDiscText(text, false)
     const [a] = await readPictures([drawn.path])
     const across = 2 * radii.value.outer
     const img: HoloImage = { ...makeLayer(drawn.path, a, false), ...drawn, name: text.text, invert: false, pixelated: false, y: -midMm.value / across, kind: 'picture', colour: false, text }
@@ -1623,7 +1614,7 @@ async function changeText(change: Partial<DiscText>, step: boolean) {
     // A slider asks more often than a long line can be drawn: only the last ask in a frame is.
     await new Promise(requestAnimationFrame)
     if (drawing !== now) return
-    const drawn = await drawDiscText(now.text)
+    const drawn = await drawDiscText(now.text, at.colour)
     await readPictures([drawn.path])
     const img = scenePictures.value.find((i) => i.id === now.id)
     if (drawing !== now || !img?.text) return
@@ -1697,13 +1688,25 @@ function invertSelectedImage() {
   editLayer.value.invert = true
 }
 
-function setSelectedImageColour(colour: boolean) {
-  // Texts stay monochrome; animations stay monochrome unless an active solver plugin supports colour sequences.
+async function setSelectedImageColour(colour: boolean) {
+  // Texts redraw in the new mode; animations stay monochrome unless an active solver plugin supports colour sequences.
   const allowAnim = s.hasPluginCapability('holoSolver')
-  const imgs = pickedPictures.value.filter((i) => !i.text && (allowAnim || !isAnimation(i)))
+  const imgs = pickedPictures.value.filter((i) => allowAnim || !isAnimation(i))
   if (imgs.every((i) => i.colour === colour)) return
   pushHistory()
   for (const i of imgs) i.colour = colour
+  for (const i of imgs) {
+    if (!i.text) continue
+    try {
+      const drawn = await drawDiscText(i.text, colour)
+      await readPictures([drawn.path])
+      // The scene may have been stepped back while the text was drawing.
+      const img = scenePictures.value.find((x) => x.id === i.id)
+      if (img?.colour === colour) Object.assign(img, drawn)
+    } catch (e) {
+      notifyError(String(e))
+    }
+  }
 }
 
 /** What the place and tone controls change: the picked frame, the whole animation, or the picture. */
@@ -2657,13 +2660,13 @@ function discImage() {
   const guidePos = positionObjects.value.some((o) => o.visible)
     ? position.value
     : sceneSnapshot.positions.find((q) => q.items.some((o) => isModel(o) && o.visible)) ?? null
+  const sectors = discImageFor(s.drive, preset)
   // Counted now, worded when shown, so a change of language reaches the burn page.
   const models = visibleObjects.value.length
   const pictures = scenePictures.value.length
   const note = () => (models ? t('holo.burnNoteModels', { n: models }) : t('holo.burnNoteImages', { n: pictures }))
   const build = async (path: string, ctx: StepContext) => {
     ctx.report(5, () => t('holo.previewSolve'))
-    const sectors = discImageFor(s.drive, preset)
     await call('holo_build_scene_iso', { preset, scene: sceneSnapshot, options: sceneOpts, tone, outputIsoPath: path, discImage: sectors })
   }
   return { guidePos, note, build }
@@ -3657,6 +3660,7 @@ function burnDesign() {
     picture: designPicture(),
     prepare: build,
     // A design burned with a calibration proves it as well as a carved picture does.
+    mid: preset.mediaId,
     rateIssue: issueOf(preset.id) ?? undefined,
     shareable: preset.id.startsWith('user-') ? preset : undefined,
     onBurned: () => s.markBurned(preset),
@@ -3827,19 +3831,7 @@ onBeforeUnmount(() => {
 .design-name .edit-input { flex: 1; height: var(--oc-size-md); }
 .disc-size-row { margin-top: var(--oc-space-xs); }
 .image-controls { display: flex; flex-direction: column; gap: var(--oc-space-md); }
-.drop { position: relative; width: 100%; height: 148px; border: 1px dashed var(--oc-border-strong); border-radius: var(--oc-radius-control); background: var(--oc-bg-base); overflow: hidden; transition: height var(--oc-duration-layout) var(--oc-ease); }
-.drop.compact { height: 72px; }
-.drop.compact .formats { display: none; }
-.half .formats { white-space: normal; text-align: center; line-height: 1.25; padding: 0 var(--oc-space-xs); }
-.drop.over { background-image: linear-gradient(var(--oc-bg-hover), var(--oc-bg-hover)); }
-.slash { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-.slash line { stroke: var(--oc-border-strong); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.half { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--oc-space-2xs); border: 0; background: transparent; color: var(--oc-fg-default); }
-.half.model { padding-right: 56%; clip-path: polygon(0 0, 55% 0, 45% 100%, 0 100%); }
-.half.picture { padding-left: 56%; clip-path: polygon(55% 0, 100% 0, 100% 100%, 45% 100%); }
-.single .half.picture { padding-left: 0; clip-path: none; }
-.half:hover:not(:disabled) { background: var(--oc-bg-hover); }
-.half:disabled { opacity: var(--oc-opacity-disabled); }
+.drop { display: flex; align-items: center; justify-content: center; gap: var(--oc-space-2xs); padding: var(--oc-space-sm) 0; text-align: center; color: var(--oc-fg-muted); }
 .crop-add-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--oc-space-2xs); }
 img.thumb { object-fit: cover; }
 .obj-row { display: flex; align-items: center; gap: var(--oc-space-sm); height: 40px; padding: 0 var(--oc-space-2xs) 0 var(--oc-space-xs); border-radius: var(--oc-radius-control); cursor: pointer; user-select: none; }

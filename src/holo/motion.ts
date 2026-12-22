@@ -174,6 +174,11 @@ export function defaultMotion(): HoloMotion {
   }
 }
 
+/** The motion a newly added model starts with: one slow turn about the vertical axis. */
+export function defaultModelMotion(): HoloMotion {
+  return makeMotion('spinY', [], [{ name: 'angle', value: 30 }]) ?? defaultMotion()
+}
+
 export function cloneMotion(m: HoloMotion): HoloMotion {
   return {
     preset: m.preset,

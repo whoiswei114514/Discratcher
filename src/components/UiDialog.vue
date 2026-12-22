@@ -1,7 +1,7 @@
 <template>
   <div class="back" @mousedown.self="$emit('close')">
     <div class="dlg" :class="{ wide }" role="dialog" aria-modal="true" :aria-label="title">
-      <div class="title">{{ title }}</div>
+      <div class="title"><slot name="title">{{ title }}</slot></div>
       <div class="body"><slot /></div>
       <div class="foot"><slot name="actions" /></div>
     </div>

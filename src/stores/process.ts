@@ -1,17 +1,18 @@
 import { defineStore } from 'pinia'
 import { computed, reactive, ref, shallowRef } from 'vue'
 import { call, CANCELLED, on } from '../api'
+import { normalizeCode } from '../catalog'
 import { captureDrive, captureJob, recordDiag, recordFailure } from '../diag'
 import { say, t, type Text } from '../i18n'
 import { useEta } from '../eta'
-import { burnSeconds, COMPOSE_SECONDS, isCd, progressCurve } from '../etaModel'
-import { driveScope, learnedProgress, learnedSeconds, recordRun } from '../timings'
+import { burnSeconds, COMPOSE_SECONDS, isCd } from '../etaModel'
+import { driveScope, learnedSeconds, recordRun } from '../timings'
 import { notifySuccess } from '../notices'
 import { removeTask, setTask } from '../tasks'
 import type { BurnProgress, CarveProgress, DiscGeometryPreset } from '../types'
 import type { HoloMode } from '../holo/scene'
 import type { Vec3 } from '../holo/constants'
-import { canBurn } from '../disc'
+import { canBurn, midMismatch } from '../disc'
 import { useStudio } from './studio'
 
 const TASK_KEY = 'process'
@@ -30,8 +31,8 @@ export interface ProcessStep {
   estimate: () => number
   /**
    * What kind of step this is and where it runs, such as a burn on one drive at one speed.
-   * A step that names it is timed, and its estimate and progress curve learn from earlier
-   * steps of the same kind (`timings.ts`).
+   * A step that names it is timed, and its estimate learns from earlier steps of the same
+   * kind (`timings.ts`).
    */
   timing?: () => { key: string; scope: string } | undefined
   /** Stopping here costs the user a disc, so stopping has to be confirmed. */
@@ -87,6 +88,10 @@ export interface ProcessRequest {
   onBurned?: () => void
   cleanup?: () => Promise<unknown>
   onDone?: () => void
+  /** What the calibration was measured on, named by its MID; a mismatch asks before burning. */
+  mid?: string
+  /** The version this job is about, shown beside its title with the matching mark. */
+  version?: string
   /** The step that writes the disc: its progress is the share written. */
   writeStep?: number
   /** Show the composition growing on the disc as it is written. */
@@ -114,6 +119,8 @@ export interface BurnPlan {
   /** Show how to look at the burned hologram on the burn screen. */
   viewing?: ViewingSetup
   picture?: DiscPicture
+  /** The MID the calibration was measured on; burning on another disc asks for confirmation. */
+  mid?: string
   /** Work on the burned disc that belongs to the same job, such as measuring it. */
   after?: ProcessStep[]
   /**
@@ -145,6 +152,10 @@ export const useProcess = defineStore('process', () => {
   /** A question a running step cannot answer itself; the page renders it as a dialog. */
   const pendingAsk = ref<{ question: string; accept: string } | null>(null)
   let askResolve: ((yes: boolean) => void) | null = null
+  /** The mismatch the user already accepted for this job, so a disc swap asks again. */
+  let midAccepted = ''
+  // For the MID question asked before the job starts: a double click must not open it twice.
+  let starting = false
   /** Ends the erase step once the burn reports its first write progress. */
   let eraseDone: (() => void) | null = null
 
@@ -160,6 +171,17 @@ export const useProcess = defineStore('process', () => {
     askResolve = null
     pendingAsk.value = null
     resolve?.(yes)
+  }
+
+  /** True when the disc matches the calibration, or the user agreed to burn on a different one. */
+  async function confirmMid(expected: string | undefined, actual: string | undefined): Promise<boolean> {
+    const mismatch = midMismatch(expected, actual)
+    if (!mismatch) return true
+    const key = `${normalizeCode(mismatch.expected)}|${normalizeCode(mismatch.actual)}`
+    if (key === midAccepted) return true
+    const ok = await ask(t('burn.midAsk', { have: mismatch.actual, want: mismatch.expected }), t('burn.midContinue'))
+    if (ok) midAccepted = key
+    return ok
   }
   const step = computed(() => request.value?.steps[stepIndex.value] ?? null)
   const dangerous = computed(() => status.value === 'running' && !!step.value?.dangerous?.())
@@ -182,15 +204,8 @@ export const useProcess = defineStore('process', () => {
   const totalSeconds = computed(() => (request.value?.steps ?? []).reduce((sum, x) => sum + expected(x), 0))
   const stepSeconds = () => (step.value ? expected(step.value) : 0)
   const laterSeconds = () => (request.value?.steps ?? []).slice(stepIndex.value + 1).reduce((sum, x) => sum + expected(x), 0)
-  /** How this step's progress has gone against time before, when it has run often enough. */
-  const stepCurve = () => {
-    const kind = step.value?.timing?.()
-    return kind ? learnedProgress(kind.key, kind.scope) : null
-  }
-  // Keep the step's start time and samples when the user leaves the process page.
-  const eta = useEta({ running: () => status.value === 'running', step: () => stepIndex.value, percent: () => percent.value, stepSeconds, laterSeconds, stepCurve })
-  /** The progress the running step has reported, seconds into it. */
-  let samples: { t: number; p: number }[] = []
+  // Keep the step's start time when the user leaves the process page.
+  const eta = useEta({ running: () => status.value === 'running', step: () => stepIndex.value, percent: () => percent.value, stepSeconds, laterSeconds })
   let stepBegan = 0
   let lastMilestone = 0
 
@@ -204,7 +219,6 @@ export const useProcess = defineStore('process', () => {
   function report(p: number | null, m?: Text) {
     if (status.value !== 'running') return
     if (p != null) percent.value = p
-    if (p != null) samples.push({ t: performance.now() / 1000 - stepBegan, p })
     if (p != null && stepIndex.value === request.value?.writeStep) written.value = Math.max(written.value, Math.min(1, p / 100))
     if (p != null) {
       // A few quarter marks per step are enough to see how far a failed job got.
@@ -240,6 +254,7 @@ export const useProcess = defineStore('process', () => {
     percent.value = null
     failureText.value = ''
     pendingAsk.value = null
+    midAccepted = ''
     burned.value = false
     written.value = 0
     s.view = 'process'
@@ -268,13 +283,16 @@ export const useProcess = defineStore('process', () => {
     let burning: Promise<unknown> | null = null
     const burn = () => {
       if (!burning) {
-        // Again at the write: the disc may have been changed while the image was made.
-        checkFamily(plan)
-        const p = call('burn_iso_to_drive', { driveId: s.drive!.id, isoPath: path, speed: burnSettings.speed, verify: burnSettings.verify, overwriteId })
-        burning = p.catch((e) => {
+        const p = (async () => {
+          // Again at the write: the disc may have been changed while the image was made.
+          checkFamily(plan)
+          if (!(await confirmMid(plan.mid, s.drive?.mediaId))) throw t('burn.midDeclined')
+          return call('burn_iso_to_drive', { driveId: s.drive!.id, isoPath: path, speed: burnSettings.speed, verify: burnSettings.verify, overwriteId })
+        })().catch((e) => {
           burning = null
           throw e
         })
+        burning = p
       }
       return burning
     }
@@ -305,6 +323,7 @@ export const useProcess = defineStore('process', () => {
         // Before minutes of making an image for the wrong disc.
         checkFamily(plan)
         if (s.drive?.overwriteId !== overwriteId) throw t('process.discReplaced')
+        if (!(await confirmMid(plan.mid, s.drive?.mediaId))) throw t('burn.midDeclined')
         path = await call<string>('cache_iso_path', { name: plan.fileName })
         await plan.prepare(path, ctx)
       },
@@ -355,6 +374,7 @@ export const useProcess = defineStore('process', () => {
       reveal: plan.reveal,
       viewing: plan.viewing,
       picture: plan.picture,
+      mid: plan.mid,
       restep,
       cleanup: () => (path ? call('remove_cached_iso', { path }) : Promise.resolve()),
       steps,
@@ -362,11 +382,21 @@ export const useProcess = defineStore('process', () => {
   }
 
   async function start(from = 0) {
+    if (starting) return
+    starting = true
+    let confirmed = false
+    try {
+      if (from === 0 && request.value?.restep) request.value = { ...request.value, ...(await request.value.restep()) }
+      confirmed = !!request.value && (await confirmMid(request.value.mid, s.drive?.mediaId))
+    } finally {
+      starting = false
+    }
+    // Declined before anything started: stay on the burn page with its buttons.
+    if (!confirmed || !request.value) return
     status.value = 'running'
     stopping.value = false
     failureText.value = ''
-    if (from === 0 && request.value?.restep) request.value = { ...request.value, ...(await request.value.restep()) }
-    const req = request.value!
+    const req = request.value
     const began = Date.now()
     let wrote = false
     let failed = false
@@ -391,7 +421,6 @@ export const useProcess = defineStore('process', () => {
           publish()
           const kind = req.steps[i].timing?.()
           const prior = req.steps[i].estimate()
-          samples = []
           lastMilestone = 0
           stepBegan = performance.now() / 1000
           recordDiag('process', 'step', {
@@ -403,7 +432,7 @@ export const useProcess = defineStore('process', () => {
           })
           await req.steps[i].run({ report, ask })
           const seconds = performance.now() / 1000 - stepBegan
-          if (kind) recordRun({ ...kind, prior, seconds, curve: progressCurve(samples, seconds) })
+          if (kind) recordRun({ ...kind, prior, seconds })
           recordDiag('process', 'step-done', {
             stepIndex: i,
             step: say(req.steps[i].label),
@@ -512,5 +541,5 @@ export const useProcess = defineStore('process', () => {
     })
   }
 
-  return { request, burned, written, status, stepIndex, percent, message, failure, stopping, burnSettings, dangerous, totalSeconds, eta, stepSeconds, laterSeconds, stepCurve, burnAheadSeconds, open, openBurn, start, redo, stop, close, listen, pendingAsk, answerAsk }
+  return { request, burned, written, status, stepIndex, percent, message, failure, stopping, burnSettings, dangerous, totalSeconds, eta, stepSeconds, laterSeconds, burnAheadSeconds, open, openBurn, start, redo, stop, close, listen, pendingAsk, answerAsk }
 })

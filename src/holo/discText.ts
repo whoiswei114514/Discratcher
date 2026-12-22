@@ -13,8 +13,29 @@ export type TextFont = (typeof TEXT_FONTS)[number]
 export interface DiscText {
   text: string
   font: TextFont
-  /** The black edge round the letters, as a share of their size. */
+  /** The edge round the letters, as a share of their size. */
   outline: number
+  /** The letters' colour in colour mode (`#rrggbb`); absent takes white. */
+  color?: string
+  /** The letters' outline colour in colour mode (`#rrggbb`); absent takes black. */
+  outlineColor?: string
+}
+
+/** The colour a text takes in colour mode when it has none of its own, and in luminance mode always. */
+export const DEFAULT_TEXT_COLOUR = '#ffffff'
+
+/** Colours that diffract well, offered first; any other colour can be picked. */
+export const TEXT_COLOUR_PRESETS = ['#ffffff', '#ff0000', '#ff8000', '#ffd60a', '#22c55e', '#00c7be', '#0a84ff', '#bf5af2'] as const
+
+/** The colour a text's outline takes in colour mode when it has none of its own, and in luminance mode always. */
+export const DEFAULT_OUTLINE_COLOUR = '#000000'
+
+/** High-contrast colours that diffract well, offered first; any other colour can be picked. */
+export const OUTLINE_COLOUR_PRESETS = ['#000000', '#ffffff', '#ff0000', '#ff8000', '#ffd60a', '#22c55e', '#00c7be', '#0a84ff'] as const
+
+/** `raw` as a `#rrggbb` colour, lower-cased: undefined when it is not one. */
+export function asTextColour(raw: unknown): string | undefined {
+  return typeof raw === 'string' && /^#[0-9a-f]{6}$/i.test(raw) ? raw.toLowerCase() : undefined
 }
 
 /** Where a text lies, in mm and degrees clockwise from the top. */
@@ -50,15 +71,23 @@ const rad = (deg: number) => (deg * Math.PI) / 180
 export function readDiscText(raw: unknown): DiscText | undefined {
   const t = raw as Partial<DiscText> | null | undefined
   if (typeof t?.text !== 'string' || !t.text.trim()) return undefined
+  const color = asTextColour(t.color)
+  const outlineColor = asTextColour(t.outlineColor)
   return {
     text: [...t.text].slice(0, MAX_TEXT_LENGTH).join(''),
     font: TEXT_FONTS.includes(t.font!) ? t.font! : 'sans',
     outline: Number.isFinite(t.outline) ? Math.min(MAX_TEXT_OUTLINE, Math.max(0, t.outline!)) : 0.1,
+    ...(color ? { color } : {}),
+    ...(outlineColor ? { outlineColor } : {}),
   }
 }
 
-/** Draw the line and keep it as a file: white letters with a black edge on nothing. */
-export async function drawDiscText(t: DiscText): Promise<Pick<Layer, 'path' | 'width' | 'height'>> {
+/**
+ * Draw the line and keep it as a file: letters with an edge on nothing. White with a black
+ * edge in luminance mode, so turning back to it never dims them; the text's own colours in
+ * colour mode.
+ */
+export async function drawDiscText(t: DiscText, colour = false): Promise<Pick<Layer, 'path' | 'width' | 'height'>> {
   const canvas = document.createElement('canvas')
   const g = canvas.getContext('2d')!
   const font = (px: number) => `bold ${px}px ${FAMILIES[t.font]}`
@@ -76,8 +105,8 @@ export async function drawDiscText(t: DiscText): Promise<Pick<Layer, 'path' | 'w
   const at: [string, number, number] = [t.text, canvas.width / 2, (canvas.height + cap.actualBoundingBoxAscent - cap.actualBoundingBoxDescent) / 2]
   g.lineJoin = 'round'
   g.lineWidth = 2 * t.outline * px
-  g.strokeStyle = '#000000'
-  g.fillStyle = '#ffffff'
+  g.strokeStyle = colour ? (asTextColour(t.outlineColor) ?? DEFAULT_OUTLINE_COLOUR) : DEFAULT_OUTLINE_COLOUR
+  g.fillStyle = colour ? (asTextColour(t.color) ?? DEFAULT_TEXT_COLOUR) : DEFAULT_TEXT_COLOUR
   if (t.outline > 0) g.strokeText(...at)
   g.fillText(...at)
   const path = await call<string>('text_picture_save', { png: canvas.toDataURL('image/png') })

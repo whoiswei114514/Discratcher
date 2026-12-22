@@ -97,6 +97,16 @@ export function normalizeCode(text: string) {
   return text.toUpperCase().replace(/[^0-9A-Z]/g, '')
 }
 
+/** A ring code is printed in Latin letters and digits, plus the few marks between them. */
+const DISC_CODE_MAX = 64
+export function sanitizeDiscCode(text: string) {
+  return text.replace(/[^A-Za-z0-9 ._/-]/g, '').slice(0, DISC_CODE_MAX)
+}
+export function isValidDiscCode(text: string) {
+  const s = text.trim()
+  return s.length > 0 && s === text && /^[A-Za-z0-9 ._/-]+$/.test(s) && /[A-Za-z0-9]/.test(s)
+}
+
 /**
  * The library row a calibration made here was shared as: the same calibration, by when it was
  * made and the pitch it measured, not by its printed code, which can be typed in only when sharing.

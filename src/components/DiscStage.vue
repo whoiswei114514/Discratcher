@@ -35,6 +35,8 @@ interface Pose {
 
 const POSE_RATE = 3.6
 const LOOK_RATE = 2.6
+/** Disc diameter changes smoothly instead of snapping when the preview swaps 8/12 cm. */
+const SIZE_RATE = 3.0
 const ART_RATE = 5
 const SPIN_RATE = 2
 /** The lens answers a click at once; the disc's own glides stay slow. */
@@ -72,6 +74,7 @@ const discGeo = computed(() => {
 const state: DiscState = {
   x: 0, y: 0, scale: 1, dim: 1, fx: 1, tiltX: -0.42, tiltY: -0.52, pointerX: 0.3, pointerY: 0.5, spin: 0, time: 0,
   dye: [...look.value.dye], pitch: look.value.pitch, seed: look.value.seed, etchMix: 0, artMix: 0, art: NO_ART, codeLight: 0,
+  discOuterMm: discGeo.value.discOuterMm, dataOuterMm: discGeo.value.dataOuterMm,
 }
 let spinSpeed = IDLE_SPIN
 let leanX = 0
@@ -250,6 +253,7 @@ function advance(now: number, dt: number) {
   const k = 1 - Math.exp(-dt * POSE_RATE)
   const kPlace = settled ? 1 : k
   const kLook = 1 - Math.exp(-dt * LOOK_RATE)
+  const kSize = 1 - Math.exp(-dt * SIZE_RATE)
   const kArt = 1 - Math.exp(-dt * ART_RATE)
   const kSpin = 1 - Math.exp(-dt * SPIN_RATE)
 
@@ -280,8 +284,9 @@ function advance(now: number, dt: number) {
   state.pitch += ((pose.pitch ?? l.pitch) - state.pitch) * kLook
   state.seed += (l.seed - state.seed) * kLook
   state.back = backdropUniform(poseTuner.backdrop[scheme.value])
-  state.discOuterMm = discGeo.value.discOuterMm
-  state.dataOuterMm = discGeo.value.dataOuterMm
+  const geo = discGeo.value
+  state.discOuterMm = (state.discOuterMm ?? geo.discOuterMm) + (geo.discOuterMm - (state.discOuterMm ?? geo.discOuterMm)) * kSize
+  state.dataOuterMm = (state.dataOuterMm ?? geo.dataOuterMm) + (geo.dataOuterMm - (state.dataOuterMm ?? geo.dataOuterMm)) * kSize
   state.art = placement()
   state.artMix += ((hasArt.value && (s.view === 'carve' || revealing()) ? 1 : 0) - state.artMix) * kArt
   lensMix += ((lensWanted() ? 1 : 0) - lensMix) * (1 - Math.exp(-dt * LENS_RATE))

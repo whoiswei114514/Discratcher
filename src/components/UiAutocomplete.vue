@@ -13,6 +13,8 @@
       spellcheck="false"
       autocomplete="off"
       @input="onInput"
+      @compositionstart="composing = true"
+      @compositionend="onCompositionEnd"
       @focus="show"
       @blur="close"
       @keydown="onKey"
@@ -44,7 +46,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch, type CSSProperties } from 'vue'
 
 /** Free text with suggestions: typing filters them, picking one fills the field, anything else typed stays. */
-const props = withDefaults(defineProps<{ modelValue: string; suggestions: readonly string[]; label: string; placeholder?: string }>(), { placeholder: undefined })
+const props = withDefaults(defineProps<{ modelValue: string; suggestions: readonly string[]; label: string; placeholder?: string; sanitize?: (value: string) => string }>(), { placeholder: undefined, sanitize: undefined })
 const emit = defineEmits<{ 'update:modelValue': [string]; pick: [string]; submit: [] }>()
 
 const MAX_SHOWN = 8
@@ -58,6 +60,7 @@ const input = ref<HTMLInputElement | null>(null)
 const list = ref<HTMLElement | null>(null)
 const focused = ref(false)
 const dismissed = ref(false)
+const composing = ref(false)
 const active = ref(-1)
 const placement = ref<CSSProperties>({})
 
@@ -95,15 +98,31 @@ function show() {
 function close() {
   focused.value = false
 }
-function onInput(e: Event) {
-  emit('update:modelValue', (e.target as HTMLInputElement).value)
+function accept(e: Event) {
+  const el = e.target as HTMLInputElement
+  const raw = el.value
+  const clean = props.sanitize ? props.sanitize(raw) : raw
+  if (clean !== raw) el.value = clean
+  emit('update:modelValue', clean)
   dismissed.value = false
   active.value = -1
   nextTick(place)
 }
+function onInput(e: Event) {
+  if (composing.value) {
+    emit('update:modelValue', (e.target as HTMLInputElement).value)
+    return
+  }
+  accept(e)
+}
+function onCompositionEnd(e: Event) {
+  composing.value = false
+  accept(e)
+}
 function pick(o: string) {
-  emit('update:modelValue', o)
-  emit('pick', o)
+  const value = props.sanitize ? props.sanitize(o) : o
+  emit('update:modelValue', value)
+  emit('pick', value)
   dismissed.value = true
 }
 

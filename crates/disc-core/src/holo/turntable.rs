@@ -237,8 +237,9 @@ fn place_normalized_with(norm: &Mesh, obj: &SceneObject, transform: Option<&[f64
     let mut m = model3d::place_normalized_with(norm, obj, transform);
     let at_z = obj.position_mm[2] + transform.map_or(0.0, |t| t[11]);
     settle(&mut m, at_z, thickness_mm);
+    let materials = m.materials.clone();
     let tris = m.tris.into_iter().map(|tri| tri.map(|v| Vertex { pos: turn(v.pos, angle), normal: turn(v.normal, angle), ..v })).collect();
-    Mesh { tris }
+    Mesh { tris, materials }
 }
 
 /// An object's mesh in the disc frame, with an optional scene-space transform `T` applied about
@@ -1859,8 +1860,8 @@ mod tests {
 
     #[test]
     fn a_turned_position_is_upright_and_not_mirrored() {
-        let v = |pos| Vertex { pos, normal: [0.0, 0.0, 1.0], albedo: 1.0 };
-        let m = Mesh { tris: vec![[v([0.0, 1.0, 0.0]), v([1.0, 0.0, 0.0]), v([-1.0, -1.0, 0.0])]] };
+        let v = |pos| Vertex { pos, normal: [0.0, 0.0, 1.0], albedo: 1.0, uv: [0.0; 2], material: model3d::NO_MATERIAL };
+        let m = Mesh::plain(vec![[v([0.0, 1.0, 0.0]), v([1.0, 0.0, 0.0]), v([-1.0, -1.0, 0.0])]]);
         for deg in [0.0f64, 90.0, 200.0] {
             let a = deg.to_radians();
             let p = place(&m, &star(0.0, 41.0), a, 0.0).unwrap();

@@ -122,8 +122,9 @@ export function zonesMaterial(initialCropMap: Texture | null = null): ShaderMate
       }
       float depthAt(vec3 p, vec2 r) {
         float lo = 1e9, hi = -1e9, grMax = 0.0;
-        for (int i = 0; i < 9; i++) {
-          vec2 g = gAt(p, r, span * (float(i) / 4.0 - 1.0));
+        // Five evenly spaced head positions: smooth enough at disc scale, half the fill cost.
+        for (int i = 0; i < 5; i++) {
+          vec2 g = gAt(p, r, span * (float(i) / 2.0 - 1.0));
           lo = min(lo, g.x);
           hi = max(hi, g.x);
           grMax = max(grMax, abs(g.y));
@@ -135,8 +136,8 @@ export function zonesMaterial(initialCropMap: Texture | null = null): ShaderMate
       }
       bool glareAt(vec3 p, vec2 r) {
         float lo = 1e9, hi = -1e9;
-        for (int i = 0; i < 9; i++) {
-          float gt = gAt(p, r, span * (float(i) / 4.0 - 1.0)).x;
+        for (int i = 0; i < 5; i++) {
+          float gt = gAt(p, r, span * (float(i) / 2.0 - 1.0)).x;
           lo = min(lo, gt);
           hi = max(hi, gt);
         }

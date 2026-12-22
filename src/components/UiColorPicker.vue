@@ -41,7 +41,7 @@
       </div>
       <div class="row">
         <span class="preview" :style="{ backgroundColor: hex }" />
-        <input v-model="draft" class="hex mono" spellcheck="false" maxlength="7" :aria-label="label" @change="commitDraft" @keydown.enter.prevent="commitDraft" />
+        <input v-model="draft" class="hex mono" spellcheck="false" maxlength="7" :aria-label="label" @input="onDraftInput" @change="commitDraft" @keydown.enter.prevent="commitDraft" />
       </div>
     </div>
     </Teleport>
@@ -55,7 +55,7 @@
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 const props = defineProps<{ modelValue: string; label: string }>()
-const emit = defineEmits<{ 'update:modelValue': [string] }>()
+const emit = defineEmits<{ 'update:modelValue': [string]; edit: [] }>()
 
 const open = ref(false)
 const trigger = ref<HTMLButtonElement | null>(null)
@@ -63,8 +63,12 @@ const panel = ref<HTMLElement | null>(null)
 const plane = ref<HTMLElement | null>(null)
 const hueTrack = ref<HTMLElement | null>(null)
 const anchor = ref<DOMRect | null>(null)
+/** The measured panel size, so it can open above the trigger when there is no room below. */
+const panelHeight = ref(0)
+const panelWidth = ref(0)
 /** Room between the trigger and the panel, and kept from the window's edge. */
 const GAP_PX = 6
+const EDGE_PX = 8
 /** How far an arrow key moves the plane's cursor or the hue, as a share or in degrees. */
 const STEP = 0.02
 const HUE_STEP = 2
@@ -106,15 +110,30 @@ watch(
 function emitHex() {
   if (hex.value !== props.modelValue.toUpperCase()) emit('update:modelValue', hex.value)
 }
+function setFromText(text: string) {
+  const v = text.startsWith('#') ? text : `#${text}`
+  if (!/^#?[0-9a-f]{6}$/i.test(v)) return false
+  const before = hex.value
+  if (!fromHex(v)) return false
+  if (hex.value !== before) {
+    emit('edit')
+    emitHex()
+    draft.value = hex.value
+  }
+  return true
+}
+function onDraftInput(e: Event) {
+  setFromText((e.target as HTMLInputElement).value)
+}
 function commitDraft() {
-  const v = draft.value.startsWith('#') ? draft.value : `#${draft.value}`
-  if (fromHex(v)) emitHex()
-  else draft.value = hex.value
+  setFromText(draft.value)
+  draft.value = hex.value
 }
 
 // ---- Dragging ----
 function follow(el: HTMLElement | null, e: PointerEvent, apply: (x: number, y: number) => void) {
   if (!el) return
+  emit('edit')
   const at = (ev: PointerEvent) => {
     const r = el.getBoundingClientRect()
     apply(Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width)), Math.min(1, Math.max(0, (ev.clientY - r.top) / r.height)))
@@ -137,14 +156,19 @@ function nudgePlane(e: KeyboardEvent) {
   const d = { ArrowLeft: [-STEP, 0], ArrowRight: [STEP, 0], ArrowUp: [0, STEP], ArrowDown: [0, -STEP] }[e.key]
   if (!d) return
   e.preventDefault()
-  hsv.s = clamp01(hsv.s + d[0])
-  hsv.v = clamp01(hsv.v + d[1])
+  const s = clamp01(hsv.s + d[0])
+  const v = clamp01(hsv.v + d[1])
+  if (s === hsv.s && v === hsv.v) return
+  emit('edit')
+  hsv.s = s
+  hsv.v = v
   emitHex()
 }
 function nudgeHue(e: KeyboardEvent) {
   const d = { ArrowLeft: -HUE_STEP, ArrowDown: -HUE_STEP, ArrowRight: HUE_STEP, ArrowUp: HUE_STEP }[e.key]
   if (d == null) return
   e.preventDefault()
+  emit('edit')
   hsv.h = (hsv.h + d + 360) % 360
   emitHex()
 }
@@ -153,14 +177,33 @@ function nudgeHue(e: KeyboardEvent) {
 const place = computed(() => {
   const r = anchor.value
   if (!r) return {}
-  return { top: `${r.bottom + GAP_PX}px`, right: `${Math.max(GAP_PX, window.innerWidth - r.right)}px` }
+  const h = panelHeight.value
+  const w = panelWidth.value
+  const below = window.innerHeight - r.bottom - GAP_PX - EDGE_PX
+  const above = r.top - GAP_PX - EDGE_PX
+  const flip = h > 0 && below < h && above > below
+  const rawTop = flip ? r.top - GAP_PX - h : r.bottom + GAP_PX
+  const maxTop = Math.max(EDGE_PX, window.innerHeight - h - EDGE_PX)
+  const top = Math.min(Math.max(EDGE_PX, rawTop), maxTop)
+  const right = w > 0
+    ? Math.max(EDGE_PX, Math.min(window.innerWidth - r.right, window.innerWidth - w - EDGE_PX))
+    : Math.max(GAP_PX, window.innerWidth - r.right)
+  return { top: `${top}px`, right: `${right}px` }
 })
+function measure() {
+  const box = panel.value?.getBoundingClientRect()
+  if (!box) return
+  panelHeight.value = box.height
+  panelWidth.value = box.width
+}
 function outside(e: PointerEvent) {
   const t = e.target as Node
   if (!panel.value?.contains(t) && !trigger.value?.contains(t)) close()
 }
 function close(refocus = false) {
   open.value = false
+  panelHeight.value = 0
+  panelWidth.value = 0
   document.removeEventListener('pointerdown', outside, true)
   window.removeEventListener('resize', onResize)
   if (refocus) trigger.value?.focus()
@@ -169,11 +212,15 @@ const onResize = () => close()
 async function toggle() {
   if (open.value) return close()
   anchor.value = trigger.value?.getBoundingClientRect() ?? null
+  panelHeight.value = 0
+  panelWidth.value = 0
   fromHex(props.modelValue)
   draft.value = hex.value
   open.value = true
   document.addEventListener('pointerdown', outside, true)
   window.addEventListener('resize', onResize)
+  await nextTick()
+  measure()
   await nextTick()
   plane.value?.focus()
 }

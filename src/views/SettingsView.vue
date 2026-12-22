@@ -160,14 +160,17 @@
             <div class="setting-row">
               <div class="setting-label">{{ t('settings.version') }}</div>
               <div class="setting-control">
-                <span class="mono muted selectable">{{ appVersion || '—' }}</span>
+                <span class="version-value">
+                  <span class="mono muted selectable">{{ appVersion || '—' }}</span>
+                  <VersionMark :version="appVersion" />
+                </span>
                 <UiButton
                   v-if="update"
                   variant="soft"
                   :disabled="p.status === 'running'"
                   @click="notesOpen = true"
                 >
-                  {{ t('update.available', { version: update.version }) }}
+                  <span class="with-mark">{{ t('update.available', { version: update.version }) }}<VersionMark :version="update.version" /></span>
                 </UiButton>
                 <UiButton
                   v-else
@@ -199,6 +202,7 @@ import UiSegmented from '../components/UiSegmented.vue'
 import UiSelect from '../components/UiSelect.vue'
 import UiSlider from '../components/UiSlider.vue'
 import UiSwitch from '../components/UiSwitch.vue'
+import VersionMark from '../components/VersionMark.vue'
 import { poseTuner } from '../discPose'
 import { locales, missingLocale, preference, setLocale, SYSTEM, t } from '../i18n'
 import { notifyError } from '../notices'
@@ -351,6 +355,16 @@ onMounted(async () => {
   justify-content: flex-end;
   gap: var(--oc-space-sm);
   min-width: 0;
+}
+.version-value {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--oc-space-2xs);
+}
+.with-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--oc-space-2xs);
 }
 
 .control-wide {

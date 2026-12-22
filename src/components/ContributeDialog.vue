@@ -8,7 +8,7 @@
     </label>
     <template #actions>
       <UiButton variant="ghost" @click="$emit('close')">{{ t('share.later') }}</UiButton>
-      <UiButton variant="solid" :disabled="!code.trim() || isMid || !pledged" @click="contribute">{{ t('share.submit') }}</UiButton>
+      <UiButton variant="solid" :disabled="!isValidDiscCode(code.trim()) || isMid || !pledged" @click="contribute">{{ t('share.submit') }}</UiButton>
     </template>
   </UiDialog>
 </template>
@@ -16,7 +16,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { call, isMock, openInBrowser } from '../api'
-import { contributionUrl, issueOf } from '../catalog'
+import { contributionUrl, issueOf, isValidDiscCode, sanitizeDiscCode } from '../catalog'
 import { t } from '../i18n'
 import { notifyError, notifySuccess } from '../notices'
 import { useStudio } from '../stores/studio'
@@ -31,7 +31,7 @@ const props = defineProps<{ preset: DiscGeometryPreset }>()
 const emit = defineEmits<{ close: [] }>()
 const s = useStudio()
 
-const code = ref(props.preset.stamperCode)
+const code = ref(sanitizeDiscCode(props.preset.stamperCode))
 const brand = ref(props.preset.brand || readBrand())
 const color = ref(props.preset.color ?? '')
 const pledged = ref(false)

@@ -713,7 +713,7 @@ pub(crate) fn load_mesh_bytes(app: Option<&AppHandle>, path: &str) -> Result<Vec
 }
 
 /// Load a 3D mesh (OBJ / glTF / GLB or `builtin:star`) into a normalized, size-limited binary
-/// buffer for the 3D scene editor viewport: `[v_count:u32][i_count:u32][positions][normals][indices]`.
+/// buffer for the 3D scene editor viewport, with UVs, groups and base-colour materials/textures.
 #[tauri::command]
 async fn holo_load_mesh(app: AppHandle, path: String) -> Result<tauri::ipc::Response, String> {
     blocking(move || load_mesh_bytes(Some(&app), &path))
@@ -728,7 +728,9 @@ pub(crate) fn solved_scene(
 ) -> Result<disc_core::holo::turntable::Solution, String> {
     use disc_core::holo::{design, turntable};
     static LAST: Mutex<Option<(String, turntable::Solution)>> = Mutex::new(None);
-    let key = serde_json::to_string(&(scene, options, preset)).map_err(|e| e.to_string())?;
+    // A cache hit here bypasses the per-asset modification checks in the solver.
+    let modified: Vec<_> = scene.paths().map(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok()).collect();
+    let key = serde_json::to_string(&(scene, options, preset, modified)).map_err(|e| e.to_string())?;
     if let Some((k, v)) = LAST.lock().unwrap().as_ref() {
         if *k == key {
             return Ok(v.clone());
@@ -742,6 +744,38 @@ pub(crate) fn solved_scene(
     let s = turntable::solve(scene, options, &shared.0, &shared.1, &drawn)?;
     *LAST.lock().unwrap() = Some((key, s.clone()));
     Ok(s)
+}
+
+#[test]
+fn solved_scene_reloads_an_edited_model() {
+    use disc_core::holo::{model3d::Scene, turntable::Options};
+    use std::fs;
+    use std::io::Write;
+    use std::time::Duration;
+
+    let path = std::env::temp_dir().join(format!("discratcher-model-{}.obj", std::process::id()));
+    let scene: Scene = serde_json::from_value(serde_json::json!({
+        "version": 3, "positions": [{"id": "p", "phiDeg": 0, "items": [{
+            "kind": "model", "id": "m", "name": "m", "path": path,
+            "positionMm": [0, 40, 0], "rotationDeg": [0, 0, 0], "scaleMm": 20
+        }]}]
+    })).unwrap();
+    let opts = Options { grid: 64, ..Default::default() };
+    let preset = disc_core::preset::reference_preset();
+    let solve = || solved_scene(&scene, &opts, &preset).unwrap().solved;
+    let mut file = fs::File::create_new(&path).unwrap();
+    file.write_all(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    drop(file);
+    let first = solve();
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, "v 0 0 0\nv 1 0 0\nv 1 1 0\nf 1 2 3\n").unwrap();
+    // Make the edit visible even on filesystems with coarse timestamps.
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(modified + Duration::from_secs(4)).unwrap();
+    drop(file);
+    let edited = solve();
+    fs::remove_file(&path).unwrap();
+    assert!(first.weights != edited.weights);
 }
 
 /// How much the design's files take and where its data ring ends.

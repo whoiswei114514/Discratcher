@@ -93,7 +93,7 @@ import { layerBox, resetPlacement } from '../layers'
 import { fileName, useComposition } from '../stores/composition'
 import { useProcess, type StepContext } from '../stores/process'
 import { useStudio } from '../stores/studio'
-import type { BuiltIso, Layer } from '../types'
+import type { BuiltIso, DiscGeometryPreset, Layer } from '../types'
 
 const s = useStudio()
 const p = useProcess()
@@ -325,9 +325,25 @@ function keydown(e: KeyboardEvent) {
 
 // ---- Build and burn ----
 const jobName = () => (comp.path ? stem(comp.path) : stem(comp.layers[comp.layers.length - 1]?.name ?? 'carved'))
-async function compose(path: string, ctx?: StepContext) {
-  const discImage = discImageFor(s.drive, s.preset)
-  const r = await call<BuiltIso>('build_carved_iso', { config: { ...c, layers: comp.layers, outputIsoPath: path, preset: s.preset }, discImage })
+
+/** Everything a running job reads, frozen before it starts so editing during the job cannot change it. */
+interface CarveJobInputs {
+  layers: Layer[]
+  config: typeof c
+  preset: DiscGeometryPreset
+  discImage: number | undefined
+}
+function snapshot(): CarveJobInputs {
+  const preset = JSON.parse(JSON.stringify(s.preset!)) as DiscGeometryPreset
+  return {
+    layers: comp.layers.map((l) => ({ ...l })),
+    config: { ...c },
+    preset,
+    discImage: discImageFor(s.drive, preset),
+  }
+}
+async function compose(path: string, ctx: StepContext | undefined, snap: CarveJobInputs) {
+  const r = await call<BuiltIso>('build_carved_iso', { config: { ...snap.config, layers: snap.layers, outputIsoPath: path, preset: snap.preset }, discImage: snap.discImage })
   // A foreign byte means the image is not what was asked for: never write that to a disc.
   if (r.audit.foreignBytes) throw t('carve.selfCheckFail', { n: r.audit.foreignBytes, lba: r.audit.worstLba })
   // An over-dark image is a risk the user is allowed to take: warn, then obey.
@@ -338,9 +354,11 @@ async function compose(path: string, ctx?: StepContext) {
 }
 /** A DVD calibration on a CD, or the other way round, can only fail: say so before composing. */
 function burn() {
-  const preset = s.preset!
+  const snap = snapshot()
+  const preset = snap.preset
   const name = jobName()
-  p.openBurn({ title: () => t('carve.burnTitle'), note: () => t('carve.burnNote', { name }), fileName: 'carved.iso', prepareLabel: () => t('carve.compose'), prepare: (path, ctx) => compose(path, ctx),
+  p.openBurn({ title: () => t('carve.burnTitle'), note: () => t('carve.burnNote', { name }), fileName: 'carved.iso', prepareLabel: () => t('carve.compose'), prepare: (path, ctx) => compose(path, ctx, snap),
+    mid: preset.mediaId,
     rateIssue: issueOf(preset.id) ?? undefined,
     shareable: preset.id.startsWith('user-') ? preset : undefined,
     onBurned: () => s.markBurned(preset),
@@ -348,9 +366,10 @@ function burn() {
   })
 }
 async function exportIso() {
+  const snap = snapshot()
   const out = await pickSavePath(`${jobName()}.iso`)
   if (!out) return
-  p.open({ title: () => t('carve.exportTitle'), note: fileName(out), writes: false, doneMessage: () => t('carve.exported', { name: fileName(out) }), steps: [{ label: () => t('carve.compose'), estimate: () => COMPOSE_SECONDS, timing: () => ({ key: 'prepare', scope: 'carved.iso' }), run: (ctx) => compose(out, ctx) }] })
+  p.open({ title: () => t('carve.exportTitle'), note: fileName(out), writes: false, doneMessage: () => t('carve.exported', { name: fileName(out) }), steps: [{ label: () => t('carve.compose'), estimate: () => COMPOSE_SECONDS, timing: () => ({ key: 'prepare', scope: 'carved.iso' }), run: (ctx) => compose(out, ctx, snap) }] })
 }
 
 onMounted(() => {

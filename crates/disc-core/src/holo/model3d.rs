@@ -101,17 +101,47 @@ fn unit3(a: V3) -> Option<V3> {
     }
 }
 
+/// Material index for vertices that carry no authored material: the editor draws them in clay.
+pub const NO_MATERIAL: u32 = u32::MAX;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Vertex {
     pub pos: V3,
     pub normal: V3,
     /// How light its surface is, linear; 1 where the model does not say.
     pub albedo: f32,
+    /// Texture coordinate, top-left origin (v grows down with the image).
+    pub uv: [f32; 2],
+    /// Index into `Mesh::materials`, or `NO_MATERIAL` for the editor's plain clay.
+    pub material: u32,
+}
+
+/// A base-colour material for the editor preview.
+#[derive(Clone, Debug)]
+pub struct MeshMaterial {
+    /// Linear RGBA multiplier (glTF `baseColorFactor`, or OBJ `Kd`/`d`).
+    pub base_color: [f32; 4],
+    /// PNG-encoded base-colour texture, if any.
+    pub texture: Option<Vec<u8>>,
+}
+
+impl Default for MeshMaterial {
+    fn default() -> Self {
+        Self { base_color: [1.0, 1.0, 1.0, 1.0], texture: None }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct Mesh {
     pub tris: Vec<[Vertex; 3]>,
+    pub materials: Vec<MeshMaterial>,
+}
+
+impl Mesh {
+    /// A mesh with no authored materials or texture coordinates.
+    pub fn plain(tris: Vec<[Vertex; 3]>) -> Self {
+        Self { tris, materials: Vec::new() }
+    }
 }
 
 impl Mesh {
@@ -293,7 +323,7 @@ pub fn prepare_mesh(
         .tris
         .iter()
         .map(|tri| {
-            let mut out = [Vertex { pos: [0.0; 3], normal: [0.0, 0.0, 1.0], albedo: 1.0 }; 3];
+            let mut out = [tri[0]; 3];
             for i in 0..3 {
                 let norm_p = scale3(sub3(tri[i].pos, center), 1.0 / extent);
                 let rot_p = rot_xyz(norm_p, params.rotate_x_deg, params.rotate_y_deg, params.rotate_z_deg);
@@ -301,13 +331,13 @@ pub fn prepare_mesh(
                 out[i] = Vertex {
                     pos: add3(scale3(rot_p, scale), world_center),
                     normal: unit3(rot_n).unwrap_or([0.0, 0.0, 1.0]),
-                    albedo: tri[i].albedo,
+                    ..tri[i]
                 };
             }
             out
         })
         .collect();
-    Ok(Mesh { tris })
+    Ok(Mesh { tris, materials: mesh.materials.clone() })
 }
 
 #[inline]
@@ -867,8 +897,14 @@ pub struct Frame {
 pub struct DiscText {
     pub text: String,
     pub font: String,
-    /// The black edge round the letters, as a share of their size.
+    /// The edge round the letters, as a share of their size.
     pub outline: f64,
+    /// The letters' colour in colour mode (`#rrggbb`); absent in files from before it was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// The letters' outline colour in colour mode (`#rrggbb`); absent in files from before it was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "outlineColor")]
+    pub outline_color: Option<String>,
 }
 
 /// Optional viewing / lamp parameters when composing a 3D `Scene` into hologram target views.
@@ -929,18 +965,18 @@ pub fn normalize_mesh(mesh: &Mesh) -> Result<Mesh, String> {
         .tris
         .iter()
         .map(|tri| {
-            let mut out = [Vertex { pos: [0.0; 3], normal: [0.0, 0.0, 1.0], albedo: 1.0 }; 3];
+            let mut out = [tri[0]; 3];
             for i in 0..3 {
                 out[i] = Vertex {
                     pos: scale3(sub3(tri[i].pos, center), inv),
                     normal: unit3(tri[i].normal).unwrap_or([0.0, 0.0, 1.0]),
-                    albedo: tri[i].albedo,
+                    ..tri[i]
                 };
             }
             out
         })
         .collect();
-    Ok(Mesh { tris })
+    Ok(Mesh { tris, materials: mesh.materials.clone() })
 }
 
 /// Load a scene model, simplified to `MAX_SCENE_TRIANGLES`, or the bundled sample for
@@ -1002,15 +1038,16 @@ pub fn simplify_mesh(mesh: Mesh, max_tris: usize) -> Mesh {
 
 fn cluster_mesh(mesh: &Mesh, lo: V3, per_unit: f64) -> Mesh {
     use std::collections::{HashMap, HashSet};
-    let mut ids: HashMap<[i32; 3], u32> = HashMap::new();
-    let mut sums: Vec<(V3, V3, f64, f64)> = Vec::new();
+    // A cluster belongs to one material so a texture does not bleed across material seams.
+    let mut ids: HashMap<([i32; 3], u32), u32> = HashMap::new();
+    let mut sums: Vec<(V3, V3, f64, f64, [f64; 2], u32)> = Vec::new();
     let mut corners: Vec<[u32; 3]> = Vec::with_capacity(mesh.tris.len());
     for tri in &mesh.tris {
         let mut c = [0u32; 3];
         for (slot, v) in c.iter_mut().zip(tri) {
             let cell = [0, 1, 2].map(|a| ((v.pos[a] - lo[a]) * per_unit) as i32);
-            let id = *ids.entry(cell).or_insert_with(|| {
-                sums.push(([0.0; 3], [0.0; 3], 0.0, 0.0));
+            let id = *ids.entry((cell, v.material)).or_insert_with(|| {
+                sums.push(([0.0; 3], [0.0; 3], 0.0, 0.0, [0.0; 2], v.material));
                 (sums.len() - 1) as u32
             });
             let s = &mut sums[id as usize];
@@ -1018,6 +1055,8 @@ fn cluster_mesh(mesh: &Mesh, lo: V3, per_unit: f64) -> Mesh {
             s.1 = add3(s.1, v.normal);
             s.2 += 1.0;
             s.3 += v.albedo as f64;
+            s.4[0] += v.uv[0] as f64;
+            s.4[1] += v.uv[1] as f64;
             *slot = id;
         }
         corners.push(c);
@@ -1040,55 +1079,130 @@ fn cluster_mesh(mesh: &Mesh, lo: V3, per_unit: f64) -> Mesh {
             let s = &sums[i as usize];
             if norm3(s.1) > 0.3 * s.2 { unit3(s.1).unwrap_or(flat) } else { flat }
         });
-        tris.push([0, 1, 2].map(|i| { let s = &sums[c[i] as usize]; Vertex { pos: p[i], normal: n[i], albedo: (s.3 / s.2) as f32 } }));
+        tris.push([0, 1, 2].map(|i| {
+            let s = &sums[c[i] as usize];
+            Vertex {
+                pos: p[i],
+                normal: n[i],
+                albedo: (s.3 / s.2) as f32,
+                uv: [(s.4[0] / s.2) as f32, (s.4[1] / s.2) as f32],
+                material: s.5,
+            }
+        }));
     }
-    Mesh { tris }
+    Mesh { tris, materials: mesh.materials.clone() }
 }
 
 /// Pack a normalized mesh into a compact little-endian binary payload for WebGL display:
-/// `[vertex_count: u32][index_count: u32][positions: f32 * 3V][normals: f32 * 3V][indices: u32 * I]`.
+/// `[version:u32 = 2][v_count:u32][i_count:u32][group_count:u32][material_count:u32]`
+/// `[positions:f32*3V][normals:f32*3V][uvs:f32*2V][indices:u32*I]`
+/// `[groups: (material:u32, start:u32, count:u32)*G]`
+/// `[materials: (base_color:f32*4, png_len:u32, png:u8*N)*M]`
+/// A group material of `NO_MATERIAL` means the editor's plain clay material.
 pub fn mesh_to_display_bytes(mesh: &Mesh) -> Result<Vec<u8>, String> {
     let norm = normalize_mesh(mesh)?;
     let mut positions: Vec<f32> = Vec::with_capacity(norm.tris.len() * 3);
     let mut normals: Vec<f32> = Vec::with_capacity(norm.tris.len() * 3);
+    let mut uvs: Vec<f32> = Vec::with_capacity(norm.tris.len() * 3);
     let mut indices: Vec<u32> = Vec::with_capacity(norm.tris.len() * 3);
-    let mut dedup: std::collections::HashMap<([u32; 3], [u32; 3]), u32> =
+    let mut dedup: std::collections::HashMap<([u32; 3], [u32; 3], [u32; 2], u32), u32> =
         std::collections::HashMap::with_capacity(norm.tris.len());
 
+    // Keep each material's triangles together so WebGL can draw one group per material.
+    let mut buckets: std::collections::BTreeMap<u32, Vec<&[Vertex; 3]>> = std::collections::BTreeMap::new();
     for tri in &norm.tris {
-        for v in tri {
-            let p = [v.pos[0] as f32, v.pos[1] as f32, v.pos[2] as f32];
-            let n = [v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32];
-            let key = (
-                [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()],
-                [n[0].to_bits(), n[1].to_bits(), n[2].to_bits()],
-            );
-            let idx = *dedup.entry(key).or_insert_with(|| {
-                let id = (positions.len() / 3) as u32;
-                positions.extend_from_slice(&p);
-                normals.extend_from_slice(&n);
-                id
-            });
-            indices.push(idx);
+        buckets.entry(tri[0].material).or_default().push(tri);
+    }
+    let mut groups: Vec<(u32, u32, u32)> = Vec::with_capacity(buckets.len());
+    for (material, tris) in buckets {
+        let start = indices.len() as u32;
+        for tri in tris {
+            for v in tri {
+                let p = [v.pos[0] as f32, v.pos[1] as f32, v.pos[2] as f32];
+                let n = [v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32];
+                let uv = v.uv;
+                let key = (
+                    [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()],
+                    [n[0].to_bits(), n[1].to_bits(), n[2].to_bits()],
+                    [uv[0].to_bits(), uv[1].to_bits()],
+                    v.material,
+                );
+                let idx = *dedup.entry(key).or_insert_with(|| {
+                    let id = (positions.len() / 3) as u32;
+                    positions.extend_from_slice(&p);
+                    normals.extend_from_slice(&n);
+                    uvs.extend_from_slice(&uv);
+                    id
+                });
+                indices.push(idx);
+            }
+        }
+        let count = indices.len() as u32 - start;
+        if count > 0 {
+            groups.push((material, start, count));
         }
     }
 
     let v_count = (positions.len() / 3) as u32;
     let i_count = indices.len() as u32;
-    let total_bytes = 8 + positions.len() * 4 + normals.len() * 4 + indices.len() * 4;
-    let mut out = Vec::with_capacity(total_bytes);
-    out.extend_from_slice(&v_count.to_le_bytes());
-    out.extend_from_slice(&i_count.to_le_bytes());
-    for f in &positions {
-        out.extend_from_slice(&f.to_le_bytes());
+    let mut out = Vec::new();
+    for value in [2u32, v_count, i_count, groups.len() as u32, norm.materials.len() as u32] {
+        out.extend_from_slice(&value.to_le_bytes());
     }
-    for f in &normals {
+    for f in positions.iter().chain(normals.iter()).chain(uvs.iter()) {
         out.extend_from_slice(&f.to_le_bytes());
     }
     for idx in &indices {
         out.extend_from_slice(&idx.to_le_bytes());
     }
+    for (material, start, count) in groups {
+        for value in [material, start, count] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    for material in &norm.materials {
+        for c in material.base_color {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        let bytes = material.texture.as_deref().unwrap_or(&[]);
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
     Ok(out)
+}
+
+/// A decoded base-colour texture kept for sampling albedo while loading.
+#[derive(Clone, Debug)]
+struct TextureImage {
+    rgba: RgbaImage,
+    png: Vec<u8>,
+}
+
+fn decode_texture(bytes: &[u8]) -> Option<TextureImage> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let img = if img.width() > 1024 || img.height() > 1024 { img.thumbnail(1024, 1024) } else { img };
+    let rgba = img.to_rgba8();
+    let mut out = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(rgba.clone()).write_to(&mut out, ImageFormat::Png).ok()?;
+    Some(TextureImage { rgba, png: out.into_inner() })
+}
+
+fn sample_texel(tex: &RgbaImage, uv: [f32; 2]) -> [f32; 3] {
+    let n = |v: f32, len: u32| (((v - v.floor()) * len as f32) as u32).min(len.saturating_sub(1));
+    let x = n(uv[0], tex.width());
+    let y = n(uv[1], tex.height());
+    let p = tex.get_pixel(x, y);
+    let lin = |v: u8| (v as f32 / 255.0).powf(2.2);
+    [lin(p[0]), lin(p[1]), lin(p[2])]
+}
+
+fn material_albedo(base: [f32; 4], tex: Option<&RgbaImage>, uv: Option<[f32; 2]>, vertex_color: [f32; 3]) -> f32 {
+    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let mut l = luma([base[0], base[1], base[2]]) * luma(vertex_color);
+    if let (Some(im), Some(q)) = (tex, uv) {
+        l *= luma(sample_texel(im, q));
+    }
+    l
 }
 
 /// Inverse-transpose of the upper-left 3x3 of a row-major 4x4 matrix, or the upper-left 3x3
@@ -1144,7 +1258,7 @@ pub(crate) fn place_normalized_with(norm: &Mesh, obj: &SceneObject, transform: O
         .tris
         .iter()
         .map(|tri| {
-            let mut out = [Vertex { pos: [0.0; 3], normal: [0.0, 0.0, 1.0], albedo: 1.0 }; 3];
+            let mut out = [tri[0]; 3];
             for i in 0..3 {
                 let p = tri[i].pos;
                 let n = tri[i].normal;
@@ -1168,13 +1282,13 @@ pub(crate) fn place_normalized_with(norm: &Mesh, obj: &SceneObject, transform: O
                 out[i] = Vertex {
                     pos: scene_to_disc(scene_p),
                     normal: scene_to_disc(scene_n),
-                    albedo: tri[i].albedo,
+                    ..tri[i]
                 };
             }
             out
         })
         .collect();
-    Mesh { tris }
+    Mesh { tris, materials: norm.materials.clone() }
 }
 
 /// Place a raw mesh according to `obj` and an optional row-major scene-space 4x4 transform
@@ -1581,7 +1695,7 @@ pub fn load_mesh(path: &Path) -> Result<Mesh, String> {
                     let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("glTF JSON 解析失败：{e}"))?;
                     load_gltf_json(&json, path.parent(), None)
                 } else {
-                    load_obj_str(&text)
+                    load_obj_with_dir(&text, path.parent())
                 }
             }
         }
@@ -1590,7 +1704,7 @@ pub fn load_mesh(path: &Path) -> Result<Mesh, String> {
 
 pub fn load_obj(path: &Path) -> Result<Mesh, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("无法读取 OBJ 文件 {}：{e}", path.display()))?;
-    load_obj_str(&text)
+    load_obj_with_dir(&text, path.parent())
 }
 
 fn resolve_obj_index(idx: isize, len: usize) -> Option<usize> {
@@ -1605,11 +1719,129 @@ fn resolve_obj_index(idx: isize, len: usize) -> Option<usize> {
     }
 }
 
-/// Parse Wavefront OBJ text (`v`, `vn`, `f` with positive/negative indices and n-gon fan triangulation).
+fn parse_obj_map_path(rest: &str) -> String {
+    let t = rest.trim();
+    if let Some(stripped) = t.strip_prefix('"') {
+        if let Some(end) = stripped.find('"') {
+            return stripped[..end].to_string();
+        }
+    }
+    let tokens: Vec<&str> = t.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() && tokens[i].starts_with('-') {
+        let flag = tokens[i];
+        i += 1;
+        let args = match flag {
+            "-s" | "-o" => 3,
+            "-mm" => 2,
+            "-bm" | "-boost" | "-texres" | "-clamp" | "-blendu" | "-blendv" | "-imfchan" => 1,
+            _ => 0,
+        };
+        i = (i + args).min(tokens.len());
+    }
+    if i >= tokens.len() {
+        return t.to_string();
+    }
+    tokens[i..].join(" ")
+}
+
+fn load_mtl_into(
+    path: &Path,
+    materials: &mut Vec<MeshMaterial>,
+    textures: &mut Vec<Option<RgbaImage>>,
+    by_name: &mut std::collections::HashMap<String, u32>,
+) {
+    let Ok(src) = std::fs::read_to_string(path) else { return };
+    let dir = path.parent();
+    let mut current: Option<u32> = None;
+    for raw_line in src.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(tag) = parts.next() else { continue };
+        let rest = line[tag.len()..].trim();
+        match tag {
+            "newmtl" => {
+                let name = rest.to_string();
+                if !name.is_empty() {
+                    let id = *by_name.entry(name).or_insert_with(|| {
+                        let id = materials.len() as u32;
+                        materials.push(MeshMaterial::default());
+                        textures.push(None);
+                        id
+                    });
+                    current = Some(id);
+                }
+            }
+            "Kd" => {
+                if let Some(id) = current {
+                    let nums: Vec<f32> = parts.filter_map(|s| s.parse::<f32>().ok()).collect();
+                    if nums.len() >= 3 {
+                        materials[id as usize].base_color[0] = nums[0];
+                        materials[id as usize].base_color[1] = nums[1];
+                        materials[id as usize].base_color[2] = nums[2];
+                    }
+                }
+            }
+            "d" => {
+                if let (Some(id), Some(v)) = (current, parts.next().and_then(|s| s.parse::<f32>().ok())) {
+                    materials[id as usize].base_color[3] = v.clamp(0.0, 1.0);
+                }
+            }
+            "Tr" => {
+                if let (Some(id), Some(v)) = (current, parts.next().and_then(|s| s.parse::<f32>().ok())) {
+                    materials[id as usize].base_color[3] = (1.0 - v).clamp(0.0, 1.0);
+                }
+            }
+            "map_Kd" => {
+                if let (Some(id), Some(dir)) = (current, dir) {
+                    let file = parse_obj_map_path(rest);
+                    if !file.is_empty() {
+                        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+                            if let Some(tex) = decode_texture(&bytes) {
+                                materials[id as usize].texture = Some(tex.png);
+                                textures[id as usize] = Some(tex.rgba);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parse Wavefront OBJ text (`v`, `vt`, `vn`, `f`, `mtllib`, `usemtl` and MTL `Kd`/`d`/`map_Kd`).
+/// Negative indices and n-gon fan triangulation are supported; OBJ UVs are flipped to the
+/// top-left origin used by the editor and glTF.
 pub fn load_obj_str(src: &str) -> Result<Mesh, String> {
+    load_obj_with_dir(src, None)
+}
+
+fn load_obj_with_dir(src: &str, dir: Option<&Path>) -> Result<Mesh, String> {
+    let mut materials: Vec<MeshMaterial> = Vec::new();
+    let mut textures: Vec<Option<RgbaImage>> = Vec::new();
+    let mut material_ids: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    if let Some(dir) = dir {
+        for raw_line in src.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            let mut parts = line.split_whitespace();
+            if parts.next() == Some("mtllib") {
+                for file in parts {
+                    load_mtl_into(&dir.join(file), &mut materials, &mut textures, &mut material_ids);
+                }
+            }
+        }
+    }
+
     let mut positions: Vec<V3> = Vec::new();
+    let mut vcolors: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut normals: Vec<V3> = Vec::new();
     let mut tris: Vec<[Vertex; 3]> = Vec::new();
+    let mut current_material = NO_MATERIAL;
 
     for raw_line in src.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -1620,37 +1852,49 @@ pub fn load_obj_str(src: &str) -> Result<Mesh, String> {
         let Some(tag) = parts.next() else { continue };
         match tag {
             "v" => {
-                let (Some(x), Some(y), Some(z)) = (parts.next(), parts.next(), parts.next()) else {
-                    continue;
-                };
-                if let (Ok(x), Ok(y), Ok(z)) = (x.parse::<f64>(), y.parse::<f64>(), z.parse::<f64>()) {
-                    if x.is_finite() && y.is_finite() && z.is_finite() {
-                        positions.push([x, y, z]);
-                    }
+                let nums: Vec<f64> = parts.filter_map(|s| s.parse::<f64>().ok()).collect();
+                if nums.len() >= 3 && nums[0].is_finite() && nums[1].is_finite() && nums[2].is_finite() {
+                    positions.push([nums[0], nums[1], nums[2]]);
+                    let color = if nums.len() >= 6 { [nums[3] as f32, nums[4] as f32, nums[5] as f32] } else { [1.0; 3] };
+                    vcolors.push(color);
+                }
+            }
+            "vt" => {
+                let nums: Vec<f32> = parts.filter_map(|s| s.parse::<f32>().ok()).collect();
+                if nums.len() >= 2 {
+                    uvs.push([nums[0], 1.0 - nums[1]]);
+                } else if nums.len() == 1 {
+                    uvs.push([nums[0], 0.0]);
                 }
             }
             "vn" => {
-                let (Some(x), Some(y), Some(z)) = (parts.next(), parts.next(), parts.next()) else {
-                    continue;
-                };
-                if let (Ok(x), Ok(y), Ok(z)) = (x.parse::<f64>(), y.parse::<f64>(), z.parse::<f64>()) {
-                    normals.push(unit3([x, y, z]).unwrap_or([0.0, 0.0, 1.0]));
+                let nums: Vec<f64> = parts.filter_map(|s| s.parse::<f64>().ok()).collect();
+                if nums.len() >= 3 {
+                    normals.push(unit3([nums[0], nums[1], nums[2]]).unwrap_or([0.0, 0.0, 1.0]));
                 }
             }
+            "usemtl" => {
+                let rest = line[tag.len()..].trim();
+                current_material = material_ids.get(rest).copied().unwrap_or(NO_MATERIAL);
+            }
             "f" => {
-                let mut poly: Vec<(usize, Option<usize>)> = Vec::new();
+                let mut poly: Vec<(usize, Option<usize>, Option<usize>)> = Vec::new();
                 for tok in parts {
                     let mut segs = tok.split('/');
                     let Some(v_str) = segs.next() else { continue };
                     let Ok(v_raw) = v_str.parse::<isize>() else { continue };
                     let Some(vi) = resolve_obj_index(v_raw, positions.len()) else { continue };
-                    let _vt = segs.next();
+                    let ti = segs
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .and_then(|s| s.parse::<isize>().ok())
+                        .and_then(|t_raw| resolve_obj_index(t_raw, uvs.len()));
                     let ni = segs
                         .next()
                         .filter(|s| !s.is_empty())
                         .and_then(|s| s.parse::<isize>().ok())
                         .and_then(|n_raw| resolve_obj_index(n_raw, normals.len()));
-                    poly.push((vi, ni));
+                    poly.push((vi, ti, ni));
                 }
                 if poly.len() < 3 {
                     continue;
@@ -1663,12 +1907,39 @@ pub fn load_obj_str(src: &str) -> Result<Mesh, String> {
                     let Some(flat_n) = unit3(cross3(sub3(p1, p0), sub3(p2, p0))) else {
                         continue;
                     };
-                    let mut tri = [Vertex { pos: [0.0; 3], normal: flat_n, albedo: 1.0 }; 3];
+                    let mut tri = [Vertex {
+                        pos: p0,
+                        normal: flat_n,
+                        albedo: 1.0,
+                        uv: [0.0; 2],
+                        material: NO_MATERIAL,
+                    }; 3];
                     for k in 0..3 {
+                        let vi = idx3[k].0;
+                        let uv = idx3[k].1.map(|ti| uvs[ti]).unwrap_or([0.0; 2]);
+                        let base = if current_material != NO_MATERIAL {
+                            materials[current_material as usize].base_color
+                        } else {
+                            [1.0; 4]
+                        };
+                        let tex = if current_material != NO_MATERIAL {
+                            textures[current_material as usize].as_ref()
+                        } else {
+                            None
+                        };
+                        let color = vcolors[vi];
+                        let albedo = if current_material != NO_MATERIAL {
+                            material_albedo(base, tex, idx3[k].1.map(|_| uv), color)
+                        } else {
+                            let l = 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2];
+                            l
+                        };
                         tri[k] = Vertex {
-                            pos: positions[idx3[k].0],
-                            normal: idx3[k].1.map(|ni| normals[ni]).unwrap_or(flat_n),
-                            albedo: 1.0,
+                            pos: positions[vi],
+                            normal: idx3[k].2.map(|ni| normals[ni]).unwrap_or(flat_n),
+                            albedo,
+                            uv,
+                            material: current_material,
                         };
                     }
                     tris.push(tri);
@@ -1681,7 +1952,7 @@ pub fn load_obj_str(src: &str) -> Result<Mesh, String> {
     if tris.is_empty() {
         return Err("OBJ 文件中没有找到有效三角形面".into());
     }
-    Ok(Mesh { tris })
+    Ok(Mesh { tris, materials })
 }
 
 // --- glTF 2.0 & GLB loader ---
@@ -1838,35 +2109,41 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<Mesh, String> {
     load_gltf_json(&json, None, bin_bytes)
 }
 
-/// The colour a glTF's materials give its surfaces, as lightness.
+/// glTF base-colour materials and their textures, for both solver albedo and editor display.
+struct GltfMaterial {
+    base: [f32; 4],
+    tex: Option<(usize, u64)>,
+    mesh_material: MeshMaterial,
+}
+
 struct GltfTextures {
-    /// Per material: its own lightness, and the image and texture coordinates that multiply it.
-    materials: Vec<(f32, Option<(usize, u64)>)>,
-    images: Vec<Option<image::GrayImage>>,
+    materials: Vec<GltfMaterial>,
+    images: Vec<Option<TextureImage>>,
 }
 
 impl GltfTextures {
     fn load(json: &serde_json::Value, buffers: &[Vec<u8>], views: &[serde_json::Value], base_dir: Option<&Path>) -> Self {
         let list = |k: &str| json.get(k).and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let textures = list("textures");
+        let texture_defs = list("textures");
+        let image_defs = list("images");
         let mut wanted = std::collections::HashSet::new();
-        let materials: Vec<(f32, Option<(usize, u64)>)> = list("materials")
+        let parsed: Vec<([f32; 4], Option<(usize, u64)>)> = list("materials")
             .iter()
             .map(|m| {
                 let pbr = m.get("pbrMetallicRoughness");
-                let factor = pbr.and_then(|p| p.get("baseColorFactor")).and_then(|v| v.as_array()).map(|a| {
-                    let c = |i: usize| a.get(i).and_then(|v| v.as_f64()).unwrap_or(1.0);
-                    (0.2126 * c(0) + 0.7152 * c(1) + 0.0722 * c(2)) as f32
-                });
+                let base = pbr.and_then(|p| p.get("baseColorFactor")).and_then(|v| v.as_array()).map(|a| {
+                    let c = |i: usize| a.get(i).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                    [c(0), c(1), c(2), c(3)]
+                }).unwrap_or([1.0; 4]);
                 let tex = pbr.and_then(|p| p.get("baseColorTexture")).and_then(|t| {
-                    let source = textures.get(t.get("index")?.as_u64()? as usize)?.get("source")?.as_u64()? as usize;
+                    let source = texture_defs.get(t.get("index")?.as_u64()? as usize)?.get("source")?.as_u64()? as usize;
                     wanted.insert(source);
                     Some((source, t.get("texCoord").and_then(|v| v.as_u64()).unwrap_or(0)))
                 });
-                (factor.unwrap_or(1.0), tex)
+                (base, tex)
             })
             .collect();
-        let images = list("images")
+        let images: Vec<Option<TextureImage>> = image_defs
             .iter()
             .enumerate()
             .map(|(i, im)| {
@@ -1885,25 +2162,37 @@ impl GltfTextures {
                     }
                 };
                 // A picture that cannot be read leaves the surface plain.
-                image::load_from_memory(&bytes).ok().map(|i| i.thumbnail(2048, 2048).to_luma8())
+                decode_texture(&bytes)
+            })
+            .collect();
+        let materials = parsed
+            .into_iter()
+            .map(|(base, tex)| {
+                let texture = tex.and_then(|(i, _)| images.get(i).and_then(|o| o.as_ref()).map(|t| t.png.clone()));
+                GltfMaterial { base, tex, mesh_material: MeshMaterial { base_color: base, texture } }
             })
             .collect();
         GltfTextures { materials, images }
     }
 
     fn texcoord(&self, material: Option<usize>) -> Option<u64> {
-        self.materials.get(material?)?.1.map(|t| t.1)
+        self.materials.get(material?)?.tex.map(|t| t.1)
     }
 
-    fn albedo(&self, material: Option<usize>, uv: Option<[f32; 2]>) -> f32 {
-        let Some((factor, tex)) = material.and_then(|m| self.materials.get(m)) else { return 1.0 };
-        let texel = tex.zip(uv).and_then(|((i, _), uv)| {
-            let im = self.images.get(i)?.as_ref()?;
-            let at = |t: f32, n: u32| (((t - t.floor()) * n as f32) as u32).min(n - 1);
-            let v = im.get_pixel(at(uv[0], im.width()), at(uv[1], im.height()))[0] as f32 / 255.0;
-            Some(v.powf(2.2))
-        });
-        factor * texel.unwrap_or(1.0)
+    fn material_index(&self, material: Option<usize>) -> u32 {
+        material.filter(|&i| i < self.materials.len()).map(|i| i as u32).unwrap_or(NO_MATERIAL)
+    }
+
+    fn albedo(&self, material: Option<usize>, uv: Option<[f32; 2]>, vertex_color: [f32; 3]) -> f32 {
+        let Some(m) = material.and_then(|i| self.materials.get(i)) else {
+            return 0.2126 * vertex_color[0] + 0.7152 * vertex_color[1] + 0.0722 * vertex_color[2];
+        };
+        let tex = m.tex.and_then(|(i, _)| self.images.get(i)?.as_ref()).map(|t| &t.rgba);
+        material_albedo(m.base, tex, uv, vertex_color)
+    }
+
+    fn mesh_materials(&self) -> Vec<MeshMaterial> {
+        self.materials.iter().map(|m| m.mesh_material.clone()).collect()
     }
 }
 
@@ -2029,6 +2318,28 @@ fn load_gltf_json(
             .collect()
     };
 
+    let read_color = |acc_idx: usize| -> Option<Vec<[f32; 3]>> {
+        let (data, count, stride, comp) = read_accessor_slice(acc_idx).ok()?;
+        let ty = accessors.get(acc_idx)?.get("type")?.as_str()?;
+        let comps = match ty { "VEC3" => 3usize, "VEC4" => 4usize, _ => return None };
+        let (size, norm) = match comp { 5126 => (4usize, false), 5123 => (2usize, true), 5121 => (1usize, true), _ => return None };
+        let step = if stride == 0 { size * comps } else { stride };
+        (0..count)
+            .map(|i| {
+                let at = |c: usize| -> Option<f32> {
+                    let b = data.get(i * step + c * size..i * step + (c + 1) * size)?;
+                    Some(match comp {
+                        5126 => f32::from_le_bytes(b.try_into().ok()?),
+                        5123 => u16::from_le_bytes(b.try_into().ok()?) as f32 / 65535.0,
+                        _ => b[0] as f32 / 255.0,
+                    })
+                };
+                let _ = norm;
+                Some([at(0)?, at(1)?, at(2)?])
+            })
+            .collect()
+    };
+
     let mut tris: Vec<[Vertex; 3]> = Vec::new();
     let mut emit_mesh = |mesh_idx: usize, world: &M4| -> Result<(), String> {
         let Some(m) = meshes.get(mesh_idx) else { return Ok(()) };
@@ -2058,7 +2369,15 @@ fn load_gltf_json(
             };
             let material = prim.get("material").and_then(|v| v.as_u64()).map(|v| v as usize);
             let uv = textures.texcoord(material).and_then(|set| prim.get("attributes")?.get(format!("TEXCOORD_{set}"))?.as_u64()).and_then(|a| read_uv(a as usize));
-            let shade = |i: usize| textures.albedo(material, uv.as_ref().and_then(|u| u.get(i)).copied());
+            let colors = prim
+                .get("attributes")
+                .and_then(|a| a.get("COLOR_0"))
+                .and_then(|v| v.as_u64())
+                .and_then(|a| read_color(a as usize));
+            let shade = |i: usize| {
+                let color = colors.as_ref().and_then(|c| c.get(i)).copied().unwrap_or([1.0; 3]);
+                textures.albedo(material, uv.as_ref().and_then(|u| u.get(i)).copied(), color)
+            };
             let indices: Vec<usize> = match prim.get("indices").and_then(|v| v.as_u64()).map(|v| v as usize) {
                 Some(ii) => read_indices(ii)?,
                 None => (0..raw_pos.len()).collect(),
@@ -2079,10 +2398,12 @@ fn load_gltf_json(
                         .and_then(|&n| m4_normal(world, n))
                         .unwrap_or(flat_n)
                 };
+                let uv_of = |idx: usize| uv.as_ref().and_then(|u| u.get(idx)).copied().unwrap_or([0.0; 2]);
+                let mat_idx = textures.material_index(material);
                 tris.push([
-                    Vertex { pos: p0, normal: n_of(i0), albedo: shade(i0) },
-                    Vertex { pos: p1, normal: n_of(i1), albedo: shade(i1) },
-                    Vertex { pos: p2, normal: n_of(i2), albedo: shade(i2) },
+                    Vertex { pos: p0, normal: n_of(i0), albedo: shade(i0), uv: uv_of(i0), material: mat_idx },
+                    Vertex { pos: p1, normal: n_of(i1), albedo: shade(i1), uv: uv_of(i1), material: mat_idx },
+                    Vertex { pos: p2, normal: n_of(i2), albedo: shade(i2), uv: uv_of(i2), material: mat_idx },
                 ]);
             };
 
@@ -2167,7 +2488,7 @@ fn load_gltf_json(
     if tris.is_empty() {
         return Err("glTF/GLB 文件中没有找到有效三角形网格".into());
     }
-    Ok(Mesh { tris })
+    Ok(Mesh { tris, materials: textures.mesh_materials() })
 }
 
 #[cfg(test)]
@@ -2188,6 +2509,27 @@ mod tests {
         let again: Scene = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         assert_eq!(again, s);
         assert_eq!(serde_json::to_value(&s).unwrap()["positions"][0]["items"][1]["kind"], "model");
+    }
+
+    #[test]
+    fn a_texts_colour_reads_back_and_old_texts_without_one_still_read() {
+        let plain: DiscText = serde_json::from_str(r#"{"text":"Disc","font":"sans","outline":0.1}"#).unwrap();
+        assert_eq!(plain.color, None);
+        assert_eq!(plain.outline_color, None);
+        assert!(serde_json::to_value(&plain).unwrap().get("color").is_none());
+        assert!(serde_json::to_value(&plain).unwrap().get("outlineColor").is_none());
+        let coloured: DiscText =
+            serde_json::from_str(r##"{"text":"Disc","font":"sans","outline":0.1,"color":"#ff8000","outlineColor":"#0a84ff"}"##).unwrap();
+        assert_eq!(coloured.color.as_deref(), Some("#ff8000"));
+        assert_eq!(serde_json::to_value(&coloured).unwrap()["color"], "#ff8000");
+        assert_eq!(coloured.outline_color.as_deref(), Some("#0a84ff"));
+        assert_eq!(serde_json::to_value(&coloured).unwrap()["outlineColor"], "#0a84ff");
+        // A text saved with only an outline colour keeps it, and reads back without a text colour.
+        let outlined: DiscText = serde_json::from_str(r##"{"text":"Disc","font":"sans","outline":0.1,"outlineColor":"#000000"}"##).unwrap();
+        assert_eq!(outlined.color, None);
+        assert_eq!(outlined.outline_color.as_deref(), Some("#000000"));
+        assert!(serde_json::to_value(&outlined).unwrap().get("color").is_none());
+        assert_eq!(serde_json::to_value(&outlined).unwrap()["outlineColor"], "#000000");
     }
     use crate::holo::design::{self, DesignInput};
     use crate::preset::reference_preset;
@@ -2311,16 +2653,17 @@ mod tests {
 
         // Flat square pinned strictly to z = 0 in the near band must not move at all across head positions.
         let flat_z0 = Mesh {
+            materials: Vec::new(),
             tris: vec![
                 [
-                    Vertex { pos: [-6.0, -47.0, 0.0], normal: [0.0, 0.0, 1.0], albedo: 1.0 },
-                    Vertex { pos: [6.0, -47.0, 0.0], normal: [0.0, 0.0, 1.0], albedo: 1.0 },
-                    Vertex { pos: [6.0, -35.0, 0.0], normal: [0.0, 0.0, 1.0], albedo: 1.0 },
+                    Vertex { pos: [-6.0, -47.0, 0.0], normal: [0.0, 0.0, 1.0], albedo: 1.0, uv: [0.0; 2], material: NO_MATERIAL },
+                    Vertex { pos: [6.0, -47.0, 0.0], normal: [0.0, 0.0, 1.0], albedo: 1.0, uv: [0.0; 2], material: NO_MATERIAL },
+                    Vertex { pos: [6.0, -35.0, 0.0], normal: [0.0, 0.0, 1.0], albedo: 1.0, uv: [0.0; 2], material: NO_MATERIAL },
                 ],
                 [
-                    Vertex { pos: [-6.0, -47.0, 0.0], normal: [0.0, 0.0, 1.0], albedo: 1.0 },
-                    Vertex { pos: [6.0, -35.0, 0.0], normal: [0.0, 0.0, 1.0], albedo: 1.0 },
-                    Vertex { pos: [-6.0, -35.0, 0.0], normal: [0.0, 0.0, 1.0], albedo: 1.0 },
+                    Vertex { pos: [-6.0, -47.0, 0.0], normal: [0.0, 0.0, 1.0], albedo: 1.0, uv: [0.0; 2], material: NO_MATERIAL },
+                    Vertex { pos: [6.0, -35.0, 0.0], normal: [0.0, 0.0, 1.0], albedo: 1.0, uv: [0.0; 2], material: NO_MATERIAL },
+                    Vertex { pos: [-6.0, -35.0, 0.0], normal: [0.0, 0.0, 1.0], albedo: 1.0, uv: [0.0; 2], material: NO_MATERIAL },
                 ],
             ],
         };
@@ -2363,6 +2706,43 @@ mod tests {
                 assert!((v.normal[2] - 1.0).abs() < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn obj_material_texture_and_uv_reach_display_payload() {
+        let dir = std::env::temp_dir().join(format!("discratcher-obj-mat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("diffuse.png");
+        image::RgbaImage::from_pixel(2, 2, Rgba([200, 50, 20, 255])).save(&png).unwrap();
+        std::fs::write(
+            dir.join("mat.mtl"),
+            "newmtl red\nKd 1 1 1\nmap_Kd diffuse.png\n",
+        )
+        .unwrap();
+        let obj_path = dir.join("quad.obj");
+        std::fs::write(
+            &obj_path,
+            "mtllib mat.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nusemtl red\nf 1/1 2/2 3/3 4/4\n",
+        )
+        .unwrap();
+        let m = load_obj(&obj_path).unwrap();
+        assert_eq!(m.materials.len(), 1);
+        assert!(m.materials[0].texture.is_some());
+        assert_eq!(m.tris.len(), 2);
+        for tri in &m.tris {
+            for v in tri {
+                assert_eq!(v.material, 0);
+                assert!(v.albedo < 0.9, "texture albedo should darken the red face: {}", v.albedo);
+            }
+        }
+        // OBJ v=0 is the bottom of the image; it is flipped for the top-left editor texture.
+        assert!((m.tris[0][0].uv[1] - 1.0).abs() < 1e-6);
+        let bytes = mesh_to_display_bytes(&m).unwrap();
+        let u32_at = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        assert_eq!(u32_at(0), 2);
+        assert_eq!(u32_at(16), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2555,17 +2935,17 @@ mod tests {
         let mut tris = Vec::new();
         let mut add_rect = |x0: f64, y0: f64, x1: f64, y1: f64, z: f64| {
             let n = [0.0, 0.0, 1.0];
-            let v00 = Vertex { pos: [x0, y0, z], normal: n, albedo: 1.0 };
-            let v10 = Vertex { pos: [x1, y0, z], normal: n, albedo: 1.0 };
-            let v11 = Vertex { pos: [x1, y1, z], normal: n, albedo: 1.0 };
-            let v01 = Vertex { pos: [x0, y1, z], normal: n, albedo: 1.0 };
+            let v00 = Vertex { pos: [x0, y0, z], normal: n, albedo: 1.0, uv: [0.0; 2], material: NO_MATERIAL };
+            let v10 = Vertex { pos: [x1, y0, z], normal: n, albedo: 1.0, uv: [0.0; 2], material: NO_MATERIAL };
+            let v11 = Vertex { pos: [x1, y1, z], normal: n, albedo: 1.0, uv: [0.0; 2], material: NO_MATERIAL };
+            let v01 = Vertex { pos: [x0, y1, z], normal: n, albedo: 1.0, uv: [0.0; 2], material: NO_MATERIAL };
             tris.push([v00, v10, v11]);
             tris.push([v00, v11, v01]);
         };
         add_rect(-0.5, -0.5, -0.2, 0.5, 0.0); // spine (left)
         add_rect(-0.2, 0.25, 0.5, 0.5, 0.0);  // top bar (top-right)
         add_rect(-0.2, -0.1, 0.25, 0.1, 0.0); // middle bar
-        Mesh { tris }
+        Mesh::plain(tris)
     }
 
     #[test]
@@ -2689,7 +3069,7 @@ mod tests {
         let at = |u: usize, v: usize| {
             let (a, b) = (u as f64 / nu as f64 * std::f64::consts::TAU, v as f64 / nv as f64 * std::f64::consts::PI);
             let p = [a.cos() * b.sin(), a.sin() * b.sin(), b.cos()];
-            Vertex { pos: p, normal: p, albedo: 1.0 }
+            Vertex { pos: p, normal: p, albedo: 1.0, uv: [0.0; 2], material: NO_MATERIAL }
         };
         let mut tris = Vec::new();
         for u in 0..nu {
@@ -2698,7 +3078,7 @@ mod tests {
                 tris.push([at(u, v), at(u + 1, v + 1), at(u + 1, v)]);
             }
         }
-        let out = simplify_mesh(Mesh { tris }, 50_000);
+        let out = simplify_mesh(Mesh::plain(tris), 50_000);
         assert!(out.tris.len() <= 50_000 && out.tris.len() > 15_000, "{}", out.tris.len());
         for v in out.tris.iter().flatten() {
             assert!((norm3(v.pos) - 1.0).abs() < 0.02);
@@ -2873,14 +3253,22 @@ mod tests {
     fn display_mesh_binary_packing_and_builtin_sample() {
         let star = load_mesh_or_builtin(BUILTIN_SAMPLE_PATH).unwrap();
         let bytes = mesh_to_display_bytes(&star).unwrap();
-        let v_count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-        let i_count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let u32_at = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        assert_eq!(u32_at(0), 2);
+        let v_count = u32_at(4);
+        let i_count = u32_at(8);
+        let group_count = u32_at(12);
+        let material_count = u32_at(16);
         assert_eq!(i_count, star.tris.len() * 3);
         assert!(v_count > 0 && v_count <= i_count);
-        assert_eq!(bytes.len(), 8 + v_count * 12 + v_count * 12 + i_count * 4);
+        assert!(group_count >= 1 && material_count == 0);
+        assert_eq!(
+            bytes.len(),
+            20 + v_count * 12 + v_count * 12 + v_count * 8 + i_count * 4 + group_count * 12
+        );
         // All packed positions must lie within [-0.501, 0.501].
         for i in 0..(v_count * 3) {
-            let off = 8 + i * 4;
+            let off = 20 + i * 4;
             let f = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
             assert!(f.is_finite() && f.abs() <= 0.501, "position out of unit cube: {f}");
         }
@@ -2912,13 +3300,11 @@ mod tests {
     fn place_scene_object_with_applies_scene_transform_and_normal_inverse_transpose() {
         // Unit-size triangle with normal (1, 1, 0)/sqrt(2) before non-uniform scale diag(2, 1, 1).
         let n = unit3([1.0, 1.0, 0.0]).unwrap();
-        let mesh = Mesh {
-            tris: vec![[
-                Vertex { pos: [-0.5, 0.0, 0.0], normal: n, albedo: 1.0 },
-                Vertex { pos: [0.5, 0.0, 0.0], normal: n, albedo: 1.0 },
-                Vertex { pos: [0.0, 1.0, 0.0], normal: n, albedo: 1.0 },
-            ]],
-        };
+        let mesh = Mesh::plain(vec![[
+            Vertex { pos: [-0.5, 0.0, 0.0], normal: n, albedo: 1.0, uv: [0.0; 2], material: NO_MATERIAL },
+            Vertex { pos: [0.5, 0.0, 0.0], normal: n, albedo: 1.0, uv: [0.0; 2], material: NO_MATERIAL },
+            Vertex { pos: [0.0, 1.0, 0.0], normal: n, albedo: 1.0, uv: [0.0; 2], material: NO_MATERIAL },
+        ]]);
         let obj = SceneObject {
             id: "t".into(),
             path: "t.obj".into(),

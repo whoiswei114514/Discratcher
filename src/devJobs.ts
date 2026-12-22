@@ -70,3 +70,25 @@ function testPicture(): DiscPicture {
   }
   return { image: c, halfMm: DISC_PHYSICAL_OUTER_MM }
 }
+
+/** A pretend burn that hits the MID mismatch confirmation, even without a real disc. */
+export function startMockMidCheck() {
+  const want = useStudio().preset?.mediaId || 'CMC MAG. AM3'
+  const have = 'MOCK-OTHER-MID'
+  useProcess().open({
+    title: () => t('holo.burnTitle'),
+    note: 'Dev mock: MID mismatch',
+    writes: false,
+    steps: [
+      {
+        label: () => t('process.writeDisc'),
+        estimate: () => 4,
+        dangerous: () => true,
+        run: async (ctx) => {
+          if (!(await ctx.ask(t('burn.midAsk', { have, want }), t('burn.midContinue')))) throw t('burn.midDeclined')
+          await pretend(3)(ctx)
+        },
+      },
+    ],
+  })
+}

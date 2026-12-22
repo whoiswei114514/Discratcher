@@ -704,7 +704,7 @@ function asPicture(item: unknown): HoloImage | null {
     ...extraProps(raw, KNOWN_PICTURE_KEYS),
     ...l,
     kind: 'picture',
-    colour: !!raw.colour && !text,
+    colour: !!raw.colour && !frames.length,
     ...(text ? { text } : {}),
     ...(typeof raw.exposure === 'number' && Number.isFinite(raw.exposure) ? { exposure: Math.min(2.0, Math.max(0.1, raw.exposure)) } : {}),
     ...(frames.length ? { frames, frameId: crypto.randomUUID() } : {}),

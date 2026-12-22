@@ -568,7 +568,13 @@ mod tests {
         let png = outside.join("text-1.png");
         std::fs::write(&png, [7]).unwrap();
         let mut pic = picture(png.to_str().unwrap(), "t");
-        pic.text = Some(crate::holo::model3d::DiscText { text: "光盘 Disc".into(), font: "serif".into(), outline: 0.1 });
+        pic.text = Some(crate::holo::model3d::DiscText {
+            text: "光盘 Disc".into(),
+            font: "serif".into(),
+            outline: 0.1,
+            color: Some("#ff8000".into()),
+            outline_color: Some("#00c7be".into()),
+        });
         let mut s = bare("unused");
         s.positions.truncate(1);
         s.positions[0].items = vec![Item::Picture(pic.clone())];
@@ -578,6 +584,13 @@ mod tests {
         assert_eq!(reopened.volume_label, s.volume_label);
         let back = reopened.pictures().next().unwrap();
         assert_eq!(back.text, pic.text);
+        assert_eq!(back.text.as_ref().unwrap().outline_color.as_deref(), Some("#00c7be"));
+        let written: serde_json::Value = serde_json::from_slice(&std::fs::read(design.join(DESIGN_FILE)).unwrap()).unwrap();
+        assert_eq!(written["positions"][0]["items"][0]["text"]["outlineColor"], "#00c7be");
+        // A text from before outline colours were saved reads back with none.
+        let legacy: crate::holo::model3d::DiscText =
+            serde_json::from_str(r##"{"text":"Disc","font":"sans","outline":0.1,"color":"#ff8000"}"##).unwrap();
+        assert_eq!(legacy.outline_color, None);
         assert!(Path::new(&back.layer.path).starts_with(design.join(ASSETS_DIR)));
         assert_eq!(std::fs::read(&back.layer.path).unwrap(), [7]);
         let _ = std::fs::remove_dir_all(&design);
