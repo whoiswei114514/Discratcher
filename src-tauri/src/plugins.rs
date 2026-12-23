@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 use zip::ZipArchive;
 
@@ -920,12 +920,65 @@ fn query_runtime_status(
     }
 }
 
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusMode {
+    CachedOnly,
+    ForceRefresh,
+}
+
+#[derive(Clone)]
+struct CachedPluginStatus {
+    version: String,
+    host_path: Option<String>,
+    fetched_at: Instant,
+    status: PluginRuntimeStatus,
+}
+
+static STATUS_CACHE: OnceLock<Mutex<HashMap<String, CachedPluginStatus>>> = OnceLock::new();
+
+fn status_cache() -> &'static Mutex<HashMap<String, CachedPluginStatus>> {
+    STATUS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_runtime_status(id: &str, version: &str, host_path: Option<&str>) -> Option<PluginRuntimeStatus> {
+    let guard = status_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.get(id)?;
+    if entry.fetched_at.elapsed() <= STATUS_CACHE_TTL
+        && entry.version == version
+        && entry.host_path.as_deref() == host_path
+    {
+        Some(entry.status.clone())
+    } else {
+        None
+    }
+}
+
+fn store_runtime_status(id: &str, version: &str, host_path: Option<&str>, status: &PluginRuntimeStatus) {
+    let mut guard = status_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(
+        id.to_string(),
+        CachedPluginStatus {
+            version: version.to_string(),
+            host_path: host_path.map(|s| s.to_string()),
+            fetched_at: Instant::now(),
+            status: status.clone(),
+        },
+    );
+}
+
+fn invalidate_status_cache(id: &str) {
+    let mut guard = status_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(id);
+}
+
 fn build_plugin_info(
     app: &AppHandle,
     plugin_dir: &Path,
     manifest: PluginManifest,
     entry: Option<&PluginPersistEntry>,
-    run_status: bool,
+    status_mode: StatusMode,
 ) -> PluginInfo {
     let os = current_os();
     let configured_host_path = entry.and_then(|e| e.host_path.clone());
@@ -937,8 +990,19 @@ fn build_plugin_info(
 
     let enabled = entry.map_or(true, |e| e.enabled);
     let platform_supported = is_platform_supported(&manifest, os);
-    let status = if run_status && platform_supported {
-        query_runtime_status(app, plugin_dir, &manifest, detected.as_deref())
+    let status = if platform_supported {
+        match status_mode {
+            StatusMode::CachedOnly => {
+                cached_runtime_status(&manifest.id, &manifest.version, detected_str.as_deref())
+            }
+            StatusMode::ForceRefresh => {
+                let probed = query_runtime_status(app, plugin_dir, &manifest, detected.as_deref());
+                if let Some(ref st) = probed {
+                    store_runtime_status(&manifest.id, &manifest.version, detected_str.as_deref(), st);
+                }
+                probed
+            }
+        }
     } else {
         None
     };
@@ -1023,20 +1087,43 @@ pub fn list_plugins(app: &AppHandle, refresh_status: bool) -> Result<Vec<PluginI
     let dir = plugins_dir(app)?;
     let state = read_state(app);
     let manifests = load_installed_manifests(&dir);
-    Ok(manifests
-        .into_iter()
-        .map(|(p, m)| {
-            let entry = state.plugins.get(&m.id);
-            build_plugin_info(app, &p, m, entry, refresh_status)
-        })
-        .collect())
+    if !refresh_status || manifests.len() <= 1 {
+        let mode = if refresh_status {
+            StatusMode::ForceRefresh
+        } else {
+            StatusMode::CachedOnly
+        };
+        return Ok(manifests
+            .into_iter()
+            .map(|(p, m)| {
+                let entry = state.plugins.get(&m.id);
+                build_plugin_info(app, &p, m, entry, mode)
+            })
+            .collect());
+    }
+    let results = std::thread::scope(|scope| {
+        let handles: Vec<_> = manifests
+            .into_iter()
+            .map(|(p, m)| {
+                let entry = state.plugins.get(&m.id).cloned();
+                scope.spawn(move || {
+                    build_plugin_info(app, &p, m, entry.as_ref(), StatusMode::ForceRefresh)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect::<Vec<_>>()
+    });
+    Ok(results)
 }
 
 pub fn refresh_status(app: &AppHandle, id: &str) -> Result<PluginInfo, String> {
     let (dir, manifest) = load_single_plugin(app, id)?;
     let state = read_state(app);
     let entry = state.plugins.get(id);
-    Ok(build_plugin_info(app, &dir, manifest, entry, true))
+    Ok(build_plugin_info(app, &dir, manifest, entry, StatusMode::ForceRefresh))
 }
 
 fn copy_plugin_tree(src: &Path, dst: &Path) -> Result<(), String> {
@@ -1194,8 +1281,9 @@ fn finalize_install(
     };
     state.plugins.insert(manifest.id.clone(), entry.clone());
     write_state(app, &state)?;
+    invalidate_status_cache(&manifest.id);
 
-    Ok(build_plugin_info(app, &target_dir, manifest, Some(&entry), true))
+    Ok(build_plugin_info(app, &target_dir, manifest, Some(&entry), StatusMode::ForceRefresh))
 }
 
 pub fn install_from_path(app: &AppHandle, raw_path: &str) -> Result<PluginInfo, String> {
@@ -1473,6 +1561,7 @@ pub fn remove_plugin(app: &AppHandle, id: &str, uninstall_host: bool) -> Result<
         .map_err(|e| format!("Failed to remove plugin directory: {e}"))?;
     state.plugins.remove(id);
     write_state(app, &state)?;
+    invalidate_status_cache(id);
     Ok(())
 }
 
@@ -1489,7 +1578,13 @@ pub fn set_enabled(app: &AppHandle, id: &str, enabled: bool) -> Result<PluginInf
     entry.enabled = enabled;
     let saved_entry = entry.clone();
     write_state(app, &state)?;
-    Ok(build_plugin_info(app, &dir, manifest, Some(&saved_entry), enabled))
+    invalidate_status_cache(id);
+    let mode = if enabled {
+        StatusMode::ForceRefresh
+    } else {
+        StatusMode::CachedOnly
+    };
+    Ok(build_plugin_info(app, &dir, manifest, Some(&saved_entry), mode))
 }
 
 pub fn set_host_path(app: &AppHandle, id: &str, raw_path: String) -> Result<PluginInfo, String> {
@@ -1505,7 +1600,8 @@ pub fn set_host_path(app: &AppHandle, id: &str, raw_path: String) -> Result<Plug
         entry.host_path = None;
         let saved_entry = entry.clone();
         write_state(app, &state)?;
-        return Ok(build_plugin_info(app, &dir, manifest, Some(&saved_entry), true));
+        invalidate_status_cache(id);
+        return Ok(build_plugin_info(app, &dir, manifest, Some(&saved_entry), StatusMode::ForceRefresh));
     }
 
     let p = PathBuf::from(trimmed);
@@ -1526,7 +1622,8 @@ pub fn set_host_path(app: &AppHandle, id: &str, raw_path: String) -> Result<Plug
     entry.host_path = Some(trimmed.to_string());
     let saved_entry = entry.clone();
     write_state(app, &state)?;
-    Ok(build_plugin_info(app, &dir, manifest, Some(&saved_entry), true))
+    invalidate_status_cache(id);
+    Ok(build_plugin_info(app, &dir, manifest, Some(&saved_entry), StatusMode::ForceRefresh))
 }
 
 pub fn install_host_addon(app: &AppHandle, id: &str) -> Result<PluginInfo, String> {
@@ -1553,7 +1650,8 @@ pub fn install_host_addon(app: &AppHandle, id: &str) -> Result<PluginInfo, Strin
         host_str.as_deref(),
         ActionKind::InstallAddon,
     )?;
-    Ok(build_plugin_info(app, &dir, manifest, entry, true))
+    invalidate_status_cache(id);
+    Ok(build_plugin_info(app, &dir, manifest, entry, StatusMode::ForceRefresh))
 }
 
 pub fn uninstall_host_addon(app: &AppHandle, id: &str) -> Result<PluginInfo, String> {
@@ -1580,7 +1678,8 @@ pub fn uninstall_host_addon(app: &AppHandle, id: &str) -> Result<PluginInfo, Str
         host_str.as_deref(),
         ActionKind::UninstallAddon,
     )?;
-    Ok(build_plugin_info(app, &dir, manifest, entry, true))
+    invalidate_status_cache(id);
+    Ok(build_plugin_info(app, &dir, manifest, entry, StatusMode::ForceRefresh))
 }
 
 pub fn launch_plugin(app: &AppHandle, id: &str, target: &str) -> Result<(), String> {
@@ -1637,14 +1736,16 @@ pub fn run_custom_action_with_args(
         .and_then(|h| detect_host_path_for_os(h, configured, os));
     let host_str = detected.as_ref().map(|p| p.to_string_lossy().into_owned());
 
-    run_action_json(
+    let result = run_action_json(
         app,
         &dir,
         &manifest,
         &action.command,
         host_str.as_deref(),
         ActionKind::Custom { action_id, args },
-    )
+    )?;
+    invalidate_status_cache(id);
+    Ok(result)
 }
 
 pub fn file_importers(app: &AppHandle) -> Result<Vec<PluginFileImporterView>, String> {
@@ -2352,6 +2453,28 @@ mod tests {
         )
         .unwrap();
         assert!(validate_manifest(&bad_mcp).is_err());
+    }
+
+    #[test]
+    fn status_cache_respects_version_host_path_and_invalidation() {
+        let id = "cache-unit-test-plugin";
+        let st = PluginRuntimeStatus {
+            ok: true,
+            host_detected: true,
+            host_path: Some("/opt/host".into()),
+            addon_installed: true,
+            detail: Some("Ready".into()),
+            ..Default::default()
+        };
+        invalidate_status_cache(id);
+        assert!(cached_runtime_status(id, "1.0.0", Some("/opt/host")).is_none());
+        store_runtime_status(id, "1.0.0", Some("/opt/host"), &st);
+        let hit = cached_runtime_status(id, "1.0.0", Some("/opt/host"));
+        assert!(hit.is_some() && hit.unwrap().ok);
+        assert!(cached_runtime_status(id, "1.0.1", Some("/opt/host")).is_none());
+        assert!(cached_runtime_status(id, "1.0.0", Some("/other")).is_none());
+        invalidate_status_cache(id);
+        assert!(cached_runtime_status(id, "1.0.0", Some("/opt/host")).is_none());
     }
 
     #[test]

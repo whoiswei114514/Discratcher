@@ -117,7 +117,7 @@
               icon-only
               variant="ghost"
               :icon="mdiRefresh"
-              :disabled="busyPlugin === pl.manifest.id"
+              :disabled="busyPlugin === pl.manifest.id || probingIds.has(pl.manifest.id)"
               :aria-label="t('settings.pluginsCheckStatus')"
               :data-tooltip="t('settings.pluginsCheckStatus')"
               @click="refreshSinglePlugin(pl)"
@@ -204,6 +204,10 @@
               (pl.status.addonInstalled ? t('settings.pluginsAddonInstalled') : t('settings.pluginsAddonNotInstalled'))
             }}
           </span>
+        </div>
+        <div v-else-if="probingIds.has(pl.manifest.id)" class="plugin-status small muted">
+          <UiIcon :path="mdiRefresh" :size="15" />
+          <span class="grow">{{ t('settings.pluginsCheckStatus') }}…</span>
         </div>
 
         <div v-if="pl.hasInstallHostAddon || pl.hasUninstallHostAddon || pl.launchActions.length || pl.customActions.length" class="plugin-actions">
@@ -394,8 +398,17 @@ const bridgeBusy = ref(false)
 const plugins = ref<PluginInfo[]>([])
 const pluginsBusy = ref(false)
 const busyPlugin = ref<string | null>(null)
+const probingIds = ref<Set<string>>(new Set())
 const installUrl = ref('')
 const pluginError = ref('')
+let refreshSeq = 0
+
+function setProbing(id: string, active: boolean) {
+  const next = new Set(probingIds.value)
+  if (active) next.add(id)
+  else next.delete(id)
+  probingIds.value = next
+}
 
 async function refreshBridge() {
   bridgeBusy.value = true
@@ -408,23 +421,50 @@ async function refreshBridge() {
   }
 }
 
-function upsertPlugin(updated: PluginInfo) {
+function upsertPlugin(updated: PluginInfo, syncStore = true) {
   const idx = plugins.value.findIndex((p) => p.manifest.id === updated.manifest.id)
   if (idx >= 0) plugins.value[idx] = updated
   else plugins.value.push(updated)
-  void s.refreshPlugins()
+  if (syncStore) void s.refreshPlugins()
 }
 
-async function refreshPlugins(refreshStatus = true) {
+async function refreshPlugins(forceRefreshStatus = true) {
+  const seq = ++refreshSeq
   pluginsBusy.value = true
   pluginError.value = ''
   try {
-    plugins.value = await call<PluginInfo[]>('plugins_list', { refreshStatus })
-    await s.refreshPlugins()
+    // Phase 1: render immediately from local manifests + backend TTL status cache.
+    const initial = await call<PluginInfo[]>('plugins_list', { refreshStatus: false })
+    if (seq !== refreshSeq) return
+    plugins.value = initial
+    void s.refreshPlugins()
+    pluginsBusy.value = false
+
+    // Phase 2: probe statuses in parallel without blocking cards.
+    const targets = initial.filter(
+      (pl) => pl.hasStatusAction && pl.platformSupported && (forceRefreshStatus || !pl.status),
+    )
+    if (!targets.length) return
+    await Promise.allSettled(
+      targets.map(async (pl) => {
+        const id = pl.manifest.id
+        setProbing(id, true)
+        try {
+          const updated = await call<PluginInfo>('plugin_refresh_status', { id })
+          if (seq === refreshSeq && plugins.value.some((p) => p.manifest.id === id)) {
+            upsertPlugin(updated, false)
+          }
+        } catch {
+          // Keep plugin card interactive even if one status probe fails.
+        } finally {
+          setProbing(id, false)
+        }
+      }),
+    )
   } catch (e) {
     pluginError.value = String(e)
   } finally {
-    pluginsBusy.value = false
+    if (seq === refreshSeq) pluginsBusy.value = false
   }
 }
 
@@ -638,7 +678,7 @@ async function runCustomAction(pl: PluginInfo, act: PluginCustomActionDescriptor
 
 onMounted(() => {
   void refreshBridge()
-  void refreshPlugins(true)
+  void refreshPlugins(false)
 })
 </script>
 
