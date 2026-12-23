@@ -1801,9 +1801,9 @@ function patchSelectedPictures(patch: Record<string, unknown>) {
 
 const selectedImageZonesSpin = computed<boolean | undefined>(() => {
   const img = selectedImage.value
-  if (!img || !isAnimation(img)) return undefined
+  if (!img || (!isAnimation(img) && !img.colour)) return undefined
   const raw = (img as unknown as Record<string, unknown>).spin
-  return typeof raw === 'boolean' ? raw : undefined
+  return raw === true ? true : undefined
 })
 
 const sceneEyeOffset = computed<[number, number] | undefined>(() => {
