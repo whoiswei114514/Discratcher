@@ -230,6 +230,8 @@ pub struct PluginManifest {
     pub burn_backend: Option<PluginBurnBackendSpec>,
     #[serde(default)]
     pub ui_panels: Vec<PluginUiPanelSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<Value>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -386,6 +388,11 @@ pub fn validate_manifest(m: &PluginManifest) -> Result<(), String> {
     for a in &m.actions.custom {
         if a.id.trim().is_empty() {
             return Err("Plugin actions.custom[].id cannot be empty".into());
+        }
+    }
+    if let Some(mcp) = &m.mcp {
+        if !mcp.is_object() {
+            return Err("Plugin manifest 'mcp' must be a JSON object".into());
         }
     }
     Ok(())
@@ -744,7 +751,7 @@ enum ActionKind<'a> {
     InstallAddon,
     UninstallAddon,
     Launch(&'a str),
-    Custom(&'a str),
+    Custom { action_id: &'a str, args: Option<&'a Value> },
     ImportFile { file_path: &'a str, options: Option<&'a Value> },
 }
 
@@ -797,8 +804,12 @@ fn build_plugin_command(
         ActionKind::Launch(target) => {
             cmd.env("DISCRATCHER_LAUNCH_TARGET", target);
         }
-        ActionKind::Custom(action_id) => {
+        ActionKind::Custom { action_id, args } => {
             cmd.env("DISCRATCHER_ACTION_ID", action_id);
+            if let Some(a) = args {
+                let args_json = serde_json::to_string(a).unwrap_or_else(|_| "{}".into());
+                cmd.env("DISCRATCHER_ACTION_ARGS_JSON", args_json);
+            }
         }
         ActionKind::ImportFile { file_path, options } => {
             cmd.env("DISCRATCHER_INPUT_FILE", file_path);
@@ -1601,6 +1612,15 @@ pub fn launch_plugin(app: &AppHandle, id: &str, target: &str) -> Result<(), Stri
 }
 
 pub fn run_custom_action(app: &AppHandle, id: &str, action_id: &str) -> Result<Value, String> {
+    run_custom_action_with_args(app, id, action_id, None)
+}
+
+pub fn run_custom_action_with_args(
+    app: &AppHandle,
+    id: &str,
+    action_id: &str,
+    args: Option<&Value>,
+) -> Result<Value, String> {
     let (dir, manifest) = load_single_plugin(app, id)?;
     let os = current_os();
     let action = manifest
@@ -1623,7 +1643,7 @@ pub fn run_custom_action(app: &AppHandle, id: &str, action_id: &str) -> Result<V
         &manifest,
         &action.command,
         host_str.as_deref(),
-        ActionKind::Custom(action_id),
+        ActionKind::Custom { action_id, args },
     )
 }
 
@@ -2247,6 +2267,7 @@ mod tests {
             holo_solver: None,
             burn_backend: None,
             ui_panels: vec![],
+            mcp: None,
         }
     }
 
@@ -2288,6 +2309,49 @@ mod tests {
         assert_eq!(with_custom.actions.custom.len(), 1);
         assert!(with_custom.actions.custom[0].refresh_after);
         assert!(validate_manifest(&with_custom).is_ok());
+    }
+
+    #[test]
+    fn manifest_mcp_passthrough_and_validation() {
+        let base = sample_manifest("mcp-empty-test");
+        let encoded_empty = serde_json::to_string(&base).unwrap();
+        assert!(!encoded_empty.contains("\"mcp\""), "default None must be skipped: {encoded_empty}");
+
+        let with_mcp: PluginManifest = serde_json::from_str(
+            r#"{
+                "apiVersion": 1,
+                "id": "mcp-decl-test",
+                "name": "MCP Decl Test",
+                "version": "1.0.0",
+                "mcp": {
+                    "autoDeriveFromUiPanels": true,
+                    "tools": [
+                        {
+                            "name": "demo_run",
+                            "description": "Run demo action",
+                            "inputSchema": { "type": "object", "properties": {} },
+                            "dispatch": { "kind": "pluginAction", "actionId": "run-demo" }
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(validate_manifest(&with_mcp).is_ok());
+        let roundtrip: Value = serde_json::to_value(&with_mcp).unwrap();
+        assert_eq!(roundtrip["mcp"]["tools"][0]["name"], "demo_run");
+
+        let bad_mcp: PluginManifest = serde_json::from_str(
+            r#"{
+                "apiVersion": 1,
+                "id": "mcp-bad-test",
+                "name": "MCP Bad Test",
+                "version": "1.0.0",
+                "mcp": ["not-an-object"]
+            }"#,
+        )
+        .unwrap();
+        assert!(validate_manifest(&bad_mcp).is_err());
     }
 
     #[test]

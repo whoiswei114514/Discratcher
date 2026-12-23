@@ -176,7 +176,14 @@ When installing from `owner/repo` on GitHub without an explicit archive URL, Dis
       "titleZh": "序列扩展参数",
       "controls": []
     }
-  ]
+  ],
+  "mcp": {
+    "autoDeriveFromUiPanels": true,
+    "toolExtensions": {},
+    "parameters": {},
+    "tools": [],
+    "resources": []
+  }
 }
 ```
 
@@ -243,8 +250,82 @@ Any enabled plugin can inject controls into Discratcher's Holo Designer UI slots
 - **Conditional visibility**:
   - `"visibleWhen": { "field": "<key>", "equals"?: ..., "notEquals"?: ..., "in"?: [...] }` evaluates against the live item/scene value or that control's `default`.
   - **Single-field constraint**: `VisibleWhenRule` evaluates **one field only** (it does not support cross-field compound `AND` conditions). Controls tied to an outer mode selector (for example, showing only for specific `multiplex` modes) should gate directly on that outer field rather than chaining onto another conditional sub-field, so they do not stay visible when switching back.
+- **`mcp`**: Optional Schema v1 JSON object for declarative MCP tool/parameter/resource discovery; preserved verbatim in `GET /plugins` so MCP servers (such as `discratcher-mcp-plugin`) require zero merges when plugins change.
 - **Lossless Extension Field Persistence**:
   - Any unknown custom keys added by plugins on `HoloScene`, positions, or items are preserved end-to-end across `design.json` save/open, template save/open, undo/redo (using Vue-Proxy-safe `clonePlain`), live sync, `holoSolver` RPC, and Local HTTP Bridge commands.
+
+### D. `mcp` (Declarative MCP Support & Zero-Merge Extension Contract)
+
+Plugins self-declare their Model Context Protocol (MCP) tools, parameter extensions, and resources directly inside `discratcher-plugin.json`. `discratcher-mcp-plugin` reads these declarations live from `GET /plugins` — adding or updating a plugin **never requires editing or merging into `discratcher-mcp-plugin`**.
+
+1. **Zero-Boilerplate Auto-Derivation from `uiPanels`** (`autoDeriveFromUiPanels`, default `true`):
+   - Controls declared in `uiPanels` automatically project into matching core MCP tool schemas and `discratcher://parameters`:
+     - `model` -> `discratcher_import_model` (`properties`) + `discratcher_update_item` (`patch.properties`)
+     - `picture` -> `discratcher_import_picture` (`properties`) + `discratcher_update_item` (`patch.properties`)
+     - `animation` -> `discratcher_import_sequence` (`properties`) + `discratcher_update_item` (`patch.properties`)
+     - `sceneLighting` -> `discratcher_set_params` + `discratcher_set_lighting` (`properties`); `presetButtons[].patch` entries also populate `discratcher://parameters.lampPresets`
+   - Control mapping: `toggle` -> `boolean`, `slider` -> `number` (with `minimum`/`maximum`), `vec2` -> 2-number `array`, `segmented`/`select` -> inferred `type` + `enum` + option descriptions. `presetButtons` and `_`-prefixed fields are excluded from raw tool inputs.
+
+2. **Explicit `mcp` Manifest Schema**:
+   ```json
+   "mcp": {
+     "autoDeriveFromUiPanels": true,
+     "toolExtensions": {
+       "discratcher_export_iso": {
+         "descriptionAppend": "Optional text appended to core tool description.",
+         "properties": {
+           "customFlag": { "type": "boolean", "description": "Plugin-specific flag." }
+         },
+         "patchProperties": {}
+       }
+     },
+     "parameters": {
+       "myFeature": { "mode": ["fast", "quality"] }
+     },
+     "tools": [
+       {
+         "name": "my_plugin_action",
+         "description": "Invoke a plugin action through Discratcher's Local Bridge.",
+         "inputSchema": {
+           "type": "object",
+           "properties": { "example": { "type": "string" } }
+         },
+         "dispatch": { "kind": "pluginAction", "actionId": "run-demo", "timeoutSec": 60 }
+       }
+     ],
+     "resources": [
+       {
+         "uri": "discratcher://plugin/my-plugin/capabilities",
+         "name": "My Plugin Capabilities",
+         "description": "Structured capability summary.",
+         "mimeType": "application/json",
+         "source": { "kind": "inline", "data": { "version": "1.0.0" } }
+       }
+     ]
+   }
+   ```
+   - `parameters` merges into `discratcher://parameters` under `extensions.<pluginId>` (while `uiPanels` defaults/options also populate `slots.<slot>.<field>`).
+   - `toolExtensions.<coreToolName>` supports `descriptionAppend`, `properties`, and `patchProperties` (merged into `properties.patch.properties`, e.g., for `discratcher_update_item`).
+
+3. **Safe `dispatch` Kinds for `mcp.tools[]`**:
+   All custom tool executions route through Discratcher's loopback HTTP Bridge (never arbitrary host shell execution from MCP):
+   - **`pluginAction`**: `{ "kind": "pluginAction", "actionId": "<actions.custom[].id>", "timeoutSec"?: 120 }` -> `POST /plugins/action` with `{ id, actionId, args }` (delivered via `DISCRATCHER_ACTION_ARGS_JSON`).
+   - **`pluginLaunch`**: `{ "kind": "pluginLaunch", "target": "<actions.launch[].id>" }` -> `POST /plugins/launch` with `{ id, target }`.
+   - **`fileImport`**: `{ "kind": "fileImport", "filePathArg"?: "filePath", "defaultOptions"?: {} }` -> `POST /plugins/import-file` with `{ filePath, options }`.
+   - **`sceneCommand`**: `{ "kind": "sceneCommand", "op": "<op>", "defaults"?: {} }` -> `POST /scene/command` with `{ ...defaults, ...args, op }`.
+   - **`bridgeHttp`**: `{ "kind": "bridgeHttp", "method": "GET"|"POST", "path": "<path>", "defaults"?: {}, "timeoutSec"?: 120 }` — restricted to allowlisted prefixes: `/status`, `/scene`, `/presets`, `/drives`, `/advisor`, `/render-preview`, `/export-iso`, `/burn/`, `/import/`, `/plugins/importers`, `/plugins/import-file`. Paths with `..`, query smuggling, external URLs, or plugin mutation routes (e.g. `/plugins/remove`) are rejected.
+
+4. **`mcp.resources[].source` Kinds**:
+   - **`inline`**: `{ "kind": "inline", "data"?: <json> | "text"?: "<string>" }`
+   - **`pluginAction`**: `{ "kind": "pluginAction", "actionId": "<actions.custom[].id>", "timeoutSec"?: 60 }`
+   - Every declared resource URI **must** start with `discratcher://plugin/<pluginId>/`.
+
+5. **Naming, Priority & Compatibility Guardrails**:
+   - Tool names must match `^[a-z][a-z0-9_]{2,63}$`.
+   - Built-in core `discratcher_*` tool names are reserved and cannot be overridden by plugins.
+   - Duplicate custom tool names or resource URIs resolve deterministically by `(-priority, pluginId)` (using `max(holoSolver.priority, burnBackend.priority, 50)`).
+   - Only `enabled && platformSupported` plugins contribute tools, extensions, and resources.
+   - When talking to older Discratcher hosts that strip unknown manifest fields, `discratcher-mcp-plugin` falls back to reading `"mcp"` directly from `<installDir>/discratcher-plugin.json`.
 
 ---
 
@@ -259,6 +340,7 @@ Discratcher executes every plugin command with:
 - `DISCRATCHER_CACHE_DIR` — Dedicated writable scratch/export folder per plugin
 - `DISCRATCHER_LAUNCH_TARGET` — Present during `launch` (`launch[].id`)
 - `DISCRATCHER_ACTION_ID` — Present during `custom` (`custom[].id`)
+- `DISCRATCHER_ACTION_ARGS_JSON` — Optional JSON object passed via `POST /plugins/action` (`args`) or MCP `pluginAction` dispatch during `custom`
 - `DISCRATCHER_INPUT_FILE` & `DISCRATCHER_IMPORT_OPTIONS_JSON` — Present during `fileImporters`
 
 All action commands MUST print a single UTF-8 JSON object to **stdout** (on Windows PowerShell 5.1 explicitly set `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)`):
@@ -300,7 +382,7 @@ Endpoints exposed on `127.0.0.1:<port>`:
 - `POST /import/model` — Stage & import `.glb`/`.gltf`/`.obj` (`path`, `name`, `colour`, `mode`, `tiltDeg`, `motion`, `positionMm`, `rotationDeg`, `scaleMm`, `sourceKey`, `liveUpdate`, `focusWindow`, plus extension fields)
 - `POST /import/picture` — Stage & import PNG/JPG/WebP (`path`, `name`, `colour`, `exposure`, `sourceKey`, `liveUpdate`, `focusWindow`, plus extension fields)
 - `POST /import/sequence` — Stage & import frame sequence (`frames[]` or `dir`, `name`, `colour`, `tiltDeg`, `exposure`, `sourceKey`, `liveUpdate`, `focusWindow`, plus extension fields)
-- `GET /plugins`, `POST /plugins/{refresh,install,update,remove,enable,host-path,install-addon,uninstall-addon,launch,action}`, `GET /plugins/importers`, `POST /plugins/import-file` — Manage external Schema v1 plugins and custom importers over Local Bridge
+- `GET /plugins`, `POST /plugins/{refresh,install,update,remove,enable,host-path,install-addon,uninstall-addon,launch,action}`, `GET /plugins/importers`, `POST /plugins/import-file` — Manage external Schema v1 plugins and custom importers over Local Bridge (`POST /plugins/action` accepts an optional `args` JSON object forwarded via `DISCRATCHER_ACTION_ARGS_JSON`)
 - `POST /window/focus` / `POST /window/takeover` — Bring the running Discratcher window to front or coordinate desktop handover
 
 ---
@@ -342,12 +424,12 @@ Endpoints exposed on `127.0.0.1:<port>`:
 
 ## 8. Reference Open-Source Plugins
 
-All five companion plugins are maintained independently under `GPL-3.0-or-later`:
+All five companion plugins are maintained independently under SPDX-compatible licenses (e.g., `GPL-3.0-or-later` / `LicenseRef-GPLv3-NC-1.0`):
 
 | Plugin Repository | Hooks Used | Purpose |
 | --- | --- | --- |
-| [`discratcher-holo-solver-plugin`](https://github.com/whoiswei114514/discratcher-holo-solver-plugin) | `holoSolver`, `uiPanels` | Joint multi-frame sequence solver, Uniform & Adaptive Hogel, radial strips, optical advisor & headless preview |
-| [`discratcher-win-burner-plugin`](https://github.com/whoiswei114514/discratcher-win-burner-plugin) | `burnBackend` | Windows direct-SCSI DVD-R DAO burner (aligned buffers, volume locking, `0x5C` buffer gating, `2,295,104` sector cap) |
-| [`discratcher-mcp-plugin`](https://github.com/whoiswei114514/discratcher-mcp-plugin) | `actions.custom`, Local Bridge | Model Context Protocol (MCP) server for AI agent automation and plugin management |
-| [`discratcher-blender-bridge`](https://github.com/whoiswei114514/discratcher-blender-bridge) | `hostApp`, `fileImporters`, Local Bridge | Blender add-on, `.blend` importer & live scene sync |
-| [`discratcher-koikatsu-bridge`](https://github.com/whoiswei114514/discratcher-koikatsu-bridge) | `hostApp`, Local Bridge | Koikatsu Sunshine (`CharaStudio`) BepInEx turntable / sequence export bridge |
+| [`discratcher-holo-solver-plugin`](https://github.com/whoiswei114514/discratcher-holo-solver-plugin) | `holoSolver`, `uiPanels`, `mcp` | Joint multi-frame sequence solver, Uniform & Adaptive Hogel, radial strips, spin solving, optical advisor & headless preview |
+| [`discratcher-win-burner-plugin`](https://github.com/whoiswei114514/discratcher-win-burner-plugin) | `burnBackend`, `mcp` | Windows direct-SCSI DVD-R DAO burner (aligned buffers, volume locking, `0x5C` buffer gating, `2,295,104` sector cap) |
+| [`discratcher-mcp-plugin`](https://github.com/whoiswei114514/discratcher-mcp-plugin) | `actions.custom`, Local Bridge | Model Context Protocol (MCP) server with zero-merge dynamic discovery of plugin-declared tools, parameters, and resources |
+| [`discratcher-blender-bridge`](https://github.com/whoiswei114514/discratcher-blender-bridge) | `hostApp`, `fileImporters`, `mcp`, Local Bridge | Blender add-on, `.blend` importer & live scene sync |
+| [`discratcher-koikatsu-bridge`](https://github.com/whoiswei114514/discratcher-koikatsu-bridge) | `hostApp`, `mcp`, Local Bridge | Koikatsu Sunshine (`CharaStudio`) BepInEx turntable / sequence export bridge |

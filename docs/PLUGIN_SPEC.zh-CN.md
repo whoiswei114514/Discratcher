@@ -176,7 +176,14 @@ my-discratcher-plugin/
       "titleZh": "序列扩展参数",
       "controls": []
     }
-  ]
+  ],
+  "mcp": {
+    "autoDeriveFromUiPanels": true,
+    "toolExtensions": {},
+    "parameters": {},
+    "tools": [],
+    "resources": []
+  }
 }
 ```
 
@@ -246,6 +253,79 @@ Discratcher 挑选已启用且匹配当前系统（支持 `platforms` 过滤）�
 - **扩展字段无损持久化**：
   - 插件向场景、观测组位置或图层条目写入的未知扩展字段，会在 `design.json` 保存/打开、模板保存/打开、撤销/重做（通过兼容 Vue Proxy 的 `clonePlain`）、实时同步、求解器 RPC 与本地 HTTP Bridge 命令之间完整保留。
 
+### D. `mcp`（声明式 MCP 支持与零合并扩展规范）
+
+插件可直接在其 `discratcher-plugin.json` 中自声明 Model Context Protocol（MCP）工具、参数扩展与资源。`discratcher-mcp-plugin` 会从 `GET /plugins` 实时读取并合成这些声明——**新增或更新任何插件都无需再修改或合并 `discratcher-mcp-plugin`**。
+
+1. **从 `uiPanels` 自动推导（零样板代码）**（`autoDeriveFromUiPanels`，默认为 `true`）：
+   - 在 `uiPanels` 中声明的控件会自动投影至对应的核心 MCP 工具 schema 与 `discratcher://parameters`：
+     - `model` → `discratcher_import_model`（`properties`）与 `discratcher_update_item`（`patch.properties`）
+     - `picture` → `discratcher_import_picture`（`properties`）与 `discratcher_update_item`（`patch.properties`）
+     - `animation` → `discratcher_import_sequence`（`properties`）与 `discratcher_update_item`（`patch.properties`）
+     - `sceneLighting` → `discratcher_set_params` 与 `discratcher_set_lighting`（`properties`）；`presetButtons[].patch` 也会自动汇入 `discratcher://parameters.lampPresets`
+   - 控件映射：`toggle` → `boolean`、`slider` → `number`（含 `minimum`/`maximum`）、`vec2` → 含 2 个数字的 `array`、`segmented`/`select` → 自动推断 `type` + `enum` + 选项说明；`presetButtons` 与 `_` 开头的字段不会作为原始工具参数暴露。
+
+2. **显式 `mcp` 清单结构**：
+   ```json
+   "mcp": {
+     "autoDeriveFromUiPanels": true,
+     "toolExtensions": {
+       "discratcher_export_iso": {
+         "descriptionAppend": "追加至核心工具描述末尾的补充说明。",
+         "properties": {
+           "customFlag": { "type": "boolean", "description": "插件专属开关。" }
+         },
+         "patchProperties": {}
+       }
+     },
+     "parameters": {
+       "myFeature": { "mode": ["fast", "quality"] }
+     },
+     "tools": [
+       {
+         "name": "my_plugin_action",
+         "description": "通过 Discratcher 本地桥接调用插件动作。",
+         "inputSchema": {
+           "type": "object",
+           "properties": { "example": { "type": "string" } }
+         },
+         "dispatch": { "kind": "pluginAction", "actionId": "run-demo", "timeoutSec": 60 }
+       }
+     ],
+     "resources": [
+       {
+         "uri": "discratcher://plugin/my-plugin/capabilities",
+         "name": "My Plugin Capabilities",
+         "description": "结构化能力说明。",
+         "mimeType": "application/json",
+         "source": { "kind": "inline", "data": { "version": "1.0.0" } }
+       }
+     ]
+   }
+   ```
+   - `parameters` 会合并至 `discratcher://parameters` 的 `extensions.<pluginId>` 下（同时 `uiPanels` 的默认值与枚举也会写入 `slots.<slot>.<field>`）。
+   - `toolExtensions.<coreToolName>` 支持 `descriptionAppend`、`properties` 与 `patchProperties`（合并至 `properties.patch.properties`，例如 `discratcher_update_item`）。
+
+3. **`mcp.tools[]` 的安全分发类型（`dispatch`）**：
+   所有插件自定义工具均经由 Discratcher 本机回环 HTTP Bridge 转发，绝不从 MCP 进程直接执行任意宿主命令：
+   - **`pluginAction`**：`{ "kind": "pluginAction", "actionId": "<actions.custom[].id>", "timeoutSec"?: 120 }` → `POST /plugins/action`，携带 `{ id, actionId, args }`（通过 `DISCRATCHER_ACTION_ARGS_JSON` 传入）。
+   - **`pluginLaunch`**：`{ "kind": "pluginLaunch", "target": "<actions.launch[].id>" }` → `POST /plugins/launch`，携带 `{ id, target }`。
+   - **`fileImport`**：`{ "kind": "fileImport", "filePathArg"?: "filePath", "defaultOptions"?: {} }` → `POST /plugins/import-file`，携带 `{ filePath, options }`。
+   - **`sceneCommand`**：`{ "kind": "sceneCommand", "op": "<op>", "defaults"?: {} }` → `POST /scene/command`，携带 `{ ...defaults, ...args, op }`。
+   - **`bridgeHttp`**：`{ "kind": "bridgeHttp", "method": "GET"|"POST", "path": "<path>", "defaults"?: {}, "timeoutSec"?: 120 }` — 仅允许白名单前缀：`/status`、`/scene`、`/presets`、`/drives`、`/advisor`、`/render-preview`、`/export-iso`、`/burn/`、`/import/`、`/plugins/importers`、`/plugins/import-file`；含 `..`、查询注入、外部 URL 或插件变更端点（如 `/plugins/remove`）一律拒绝。
+
+4. **`mcp.resources[].source` 数据源类型**：
+   - **`inline`**：`{ "kind": "inline", "data"?: <json> | "text"?: "<string>" }`
+   - **`pluginAction`**：`{ "kind": "pluginAction", "actionId": "<actions.custom[].id>", "timeoutSec"?: 60 }`
+   - 每条资源 URI **必须**以 `discratcher://plugin/<pluginId>/` 开头。
+
+5. **命名、优先级与兼容性约束**：
+   - 工具名必须匹配 `^[a-z][a-z0-9_]{2,63}$`。
+   - 内置核心 `discratcher_*` 工具名为保留名称，插件不得覆盖。
+   - 自定义工具名或资源 URI 冲突时按 `(-priority, pluginId)` 确定性裁决（取 `max(holoSolver.priority, burnBackend.priority, 50)`）。
+   - 仅 `enabled && platformSupported` 的插件会贡献工具、参数扩展与资源。
+   - 若连接到尚未透传 `manifest.mcp` 的旧版 Discratcher 主程序，`discratcher-mcp-plugin` 会自动回退读取 `<installDir>/discratcher-plugin.json` 中的 `"mcp"` 字段。
+
 ---
 
 ## 4. 环境变量与动作标准输出协议
@@ -259,6 +339,7 @@ Discratcher 执行插件命令时会自动注入以下环境变量：
 - `DISCRATCHER_CACHE_DIR` — 为每个插件分配的可写临时/导出目录
 - `DISCRATCHER_LAUNCH_TARGET` — 执行 `launch` 时注入（`launch[].id`）
 - `DISCRATCHER_ACTION_ID` — 执行 `custom` 时注入（`custom[].id`）
+- `DISCRATCHER_ACTION_ARGS_JSON` — 通过 `POST /plugins/action` 的可选 `args`（或 MCP `pluginAction` 分发）传入 `custom` 的 JSON 参数对象
 - `DISCRATCHER_INPUT_FILE` 与 `DISCRATCHER_IMPORT_OPTIONS_JSON` — 执行 `fileImporters` 时注入
 
 所有动作命令必须在 **stdout** 打印一个 UTF-8 JSON 对象（Windows PowerShell 5.1 请显式设置 `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)`）：
@@ -300,7 +381,7 @@ Discratcher 启动后会写入服务发现文件：`%APPDATA%\dev.popcornboom.di
 - `POST /import/model` — 暂存并导入 `.glb`/`.gltf`/`.obj`（支持 `path`、`name`、`colour`、`mode`、`tiltDeg`、`motion`、`positionMm`、`rotationDeg`、`scaleMm`、`sourceKey`、`liveUpdate`、`focusWindow` 及插件扩展字段）
 - `POST /import/picture` — 暂存并导入 PNG/JPG/WebP（支持 `path`、`name`、`colour`、`exposure`、`sourceKey`、`liveUpdate`、`focusWindow` 及扩展字段）
 - `POST /import/sequence` — 暂存并导入帧序列（支持 `frames[]` 或 `dir`、`name`、`colour`、`tiltDeg`、`exposure`、`sourceKey`、`liveUpdate`、`focusWindow` 及扩展字段）
-- `GET /plugins`、`POST /plugins/{refresh,install,update,remove,enable,host-path,install-addon,uninstall-addon,launch,action}`、`GET /plugins/importers`、`POST /plugins/import-file` — 通过本地桥接管理 Schema v1 插件与自定义文件导入器
+- `GET /plugins`、`POST /plugins/{refresh,install,update,remove,enable,host-path,install-addon,uninstall-addon,launch,action}`、`GET /plugins/importers`、`POST /plugins/import-file` — 通过本地桥接管理 Schema v1 插件与自定义文件导入器（`POST /plugins/action` 支持可选 `args` JSON 对象，通过 `DISCRATCHER_ACTION_ARGS_JSON` 传给插件）
 - `POST /window/focus` / `POST /window/takeover` — 将运行中的 Discratcher 窗口前置或协调桌面实例接管
 
 ---
@@ -342,12 +423,12 @@ Discratcher 启动后会写入服务发现文件：`%APPDATA%\dev.popcornboom.di
 
 ## 8. 开源参考插件生态
 
-以下五个配套开源插件均以 `GPL-3.0-or-later` 在独立仓库维护：
+以下五个配套开源插件均以 SPDX 兼容协议（如 `GPL-3.0-or-later` / `LicenseRef-GPLv3-NC-1.0`）在独立仓库维护：
 
 | 插件仓库 | 使用的扩展接口 | 功能说明 |
 | --- | --- | --- |
-| [`discratcher-holo-solver-plugin`](https://github.com/whoiswei114514/discratcher-holo-solver-plugin) | `holoSolver`、`uiPanels` | 多帧联合求解、Uniform / 自适应 Hogel、径向条纹分区、光学物理顾问与无头渲染预览 |
-| [`discratcher-win-burner-plugin`](https://github.com/whoiswei114514/discratcher-win-burner-plugin) | `burnBackend` | Windows 直接 SCSI DVD-R DAO 刻录后端（对齐缓冲区、独占锁卷、`0x5C` 缓冲门控、`2,295,104` 扇区上限） |
-| [`discratcher-mcp-plugin`](https://github.com/whoiswei114514/discratcher-mcp-plugin) | `actions.custom`、Local Bridge | Model Context Protocol (MCP) 服务端，支持 AI 智能体自动编排场景与插件管理 |
-| [`discratcher-blender-bridge`](https://github.com/whoiswei114514/discratcher-blender-bridge) | `hostApp`、`fileImporters`、Local Bridge | Blender 插件集成、`.blend` 文件直接导入与实时场景同步 |
-| [`discratcher-koikatsu-bridge`](https://github.com/whoiswei114514/discratcher-koikatsu-bridge) | `hostApp`、Local Bridge | 恋活 Sunshine（`CharaStudio`）BepInEx 扩展，一键导出转盘与帧序列 |
+| [`discratcher-holo-solver-plugin`](https://github.com/whoiswei114514/discratcher-holo-solver-plugin) | `holoSolver`、`uiPanels`、`mcp` | 多帧联合求解、Uniform / 自适应 Hogel、径向条纹分区、旋转求解、光学物理顾问与无头渲染预览 |
+| [`discratcher-win-burner-plugin`](https://github.com/whoiswei114514/discratcher-win-burner-plugin) | `burnBackend`、`mcp` | Windows 直接 SCSI DVD-R DAO 刻录后端（对齐缓冲区、独占锁卷、`0x5C` 缓冲门控、`2,295,104` 扇区上限） |
+| [`discratcher-mcp-plugin`](https://github.com/whoiswei114514/discratcher-mcp-plugin) | `actions.custom`、Local Bridge | Model Context Protocol (MCP) 服务端，零合并动态发现插件声明的工具、参数与资源 |
+| [`discratcher-blender-bridge`](https://github.com/whoiswei114514/discratcher-blender-bridge) | `hostApp`、`fileImporters`、`mcp`、Local Bridge | Blender 插件集成、`.blend` 文件直接导入与实时场景同步 |
+| [`discratcher-koikatsu-bridge`](https://github.com/whoiswei114514/discratcher-koikatsu-bridge) | `hostApp`、`mcp`、Local Bridge | 恋活 Sunshine（`CharaStudio`）BepInEx 扩展，一键导出转盘与帧序列 |

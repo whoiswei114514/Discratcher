@@ -1092,7 +1092,8 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, bound_port: u16) {
             let res = parse_json_body(&req.body).and_then(|v| {
                 let id = req_str(&v, "id")?;
                 let action_id = req_str(&v, "actionId")?;
-                crate::plugins::run_custom_action(app, &id, &action_id)
+                let args = v.get("args");
+                crate::plugins::run_custom_action_with_args(app, &id, &action_id, args)
             });
             respond_result(&mut stream, res);
         }
