@@ -536,8 +536,10 @@ export const useProcess = defineStore('process', () => {
       // The first word from the write ends the erase step; the picture only follows the
       // write step, so nothing the erase reports can reveal it.
       if (p.phase === 'write') eraseDone?.()
-      // The step's own label says what is happening; the tools' English lines do not.
-      report(p.percent)
+      // Built-in Unix tools print raw English lines, while a burnBackend plugin emits
+      // localized live phase & speed strings (e.g. "写入数据 · 5.1x (7.1 MB/s)").
+      const msg = s.hasPluginCapability('burnBackend') && p.message?.trim() ? p.message : undefined
+      report(p.percent, msg)
     })
   }
 
