@@ -109,7 +109,7 @@ pub(crate) fn list_calibrations_inner(app: &AppHandle) -> Result<Vec<serde_json:
     calibration_log(app)
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PresetMeta {
     #[serde(default)]

@@ -2566,6 +2566,7 @@ mod tests {
             file_importers: vec![],
             holo_solver: None,
             burn_backend: None,
+            calibration_hook: None,
             ui_panels: vec![],
             mcp: None,
         }
