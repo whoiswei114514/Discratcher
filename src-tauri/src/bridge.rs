@@ -975,6 +975,23 @@ fn handle_connection(mut stream: TcpStream, app: &AppHandle, bound_port: u16) {
             let res = crate::user_presets(app).and_then(|p| serde_json::to_value(p).map_err(|e| e.to_string()));
             respond_result(&mut stream, res);
         }
+        ("POST", "/presets/save") => {
+            let res = parse_json_body(&req.body).and_then(|v| {
+                let preset_val = v.get("preset").cloned().ok_or("Missing required 'preset'")?;
+                let preset: DiscGeometryPreset = serde_json::from_value(preset_val)
+                    .map_err(|e| format!("Invalid preset JSON: {e}"))?;
+                let skip_auto = v.get("skipAutoAngleCorrection").and_then(Value::as_bool);
+                crate::save_preset_inner(app, preset.clone(), skip_auto)?;
+                let _ = app.emit("bridge://presets-changed", ());
+                Ok(json!({ "ok": true, "preset": preset }))
+            });
+            respond_result(&mut stream, res);
+        }
+        ("GET", "/calibrations") => {
+            let res = crate::list_calibrations_inner(app)
+                .map(|calibrations| json!({ "ok": true, "calibrations": calibrations }));
+            respond_result(&mut stream, res);
+        }
         ("GET", "/drives") => {
             let drives = drive::list_drives_fresh();
             respond_result(&mut stream, serde_json::to_value(drives).map_err(|e| e.to_string()));

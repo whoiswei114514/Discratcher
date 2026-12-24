@@ -67,6 +67,7 @@ export type View = 'home' | 'models' | 'calibrate' | 'carve' | 'holo' | 'setting
 
 const BURN_SAFETY_KEY = 'discratcher.burnSafety'
 const DESIGN_LOCATION_KEY = 'discratcher.holo.designLocation'
+const DRIVE_KEY = 'discratcher.drive'
 
 function loadBurnSafety() {
   const defaults = { servoSafeDither: true, maxDarkDutyCycle: 0.65 }
@@ -89,6 +90,14 @@ function loadBurnSafety() {
 function loadDesignLocation(): string {
   try {
     return localStorage.getItem(DESIGN_LOCATION_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function loadChosenDrive(): string {
+  try {
+    return localStorage.getItem(DRIVE_KEY) ?? ''
   } catch {
     return ''
   }
@@ -142,7 +151,11 @@ export const useStudio = defineStore('studio', () => {
   /** The drive is busy with a disc it struggles to read and is being left alone a while. */
   const driveBusy = ref(false)
   const presets = ref<DiscGeometryPreset[]>([])
+  /** The drive in use, by `keyOf`: the one the user chose while it is plugged in. */
   const driveKey = ref('')
+  const chosenDrive = ref(loadChosenDrive())
+  /** More than one drive has been plugged in since the app opened, so pages say which one is in use. */
+  const severalDrives = ref(false)
   const presetId = ref('')
   const error = ref('')
   /** Name of the long job in flight; the machine has one drive and one output at a time. */
@@ -271,8 +284,38 @@ export const useStudio = defineStore('studio', () => {
 
   /** The disc in the drive can be written over, so a bad burn costs time rather than a disc. */
 
+  /** Names the drive itself, whatever disc is in it (`OpticalDriveInfo::key`). */
   function keyOf(d: OpticalDriveInfo) {
-    return d.id || `${d.vendor}/${d.product}`
+    return d.key
+  }
+
+  /** The user's own choice of drive, kept for next time. */
+  function chooseDrive(key: string) {
+    driveKey.value = chosenDrive.value = key
+    try {
+      localStorage.setItem(DRIVE_KEY, key)
+    } catch {
+      // Storage unavailable; the choice still holds for this session.
+    }
+  }
+
+  /** Vendor and product of the drive last in use, to know it again should its key change. */
+  let lastModel = ''
+  const modelOf = (d: OpticalDriveInfo) => `${d.vendor} ${d.product}`
+  /** Which drive to use of those found: the chosen one, else the one in use, else the first. */
+  function settleDrive() {
+    const all = drives.value
+    if (all.length > 1) severalDrives.value = true
+    if (job.value) {
+      // A job stays with its drive: another one must never take over halfway. Some systems name
+      // the only drive anew after a burn, and that is still the same drive.
+      if (!drive.value && all.length === 1 && modelOf(all[0]) === lastModel) driveKey.value = keyOf(all[0])
+    } else if (all.some((d) => keyOf(d) === chosenDrive.value)) {
+      driveKey.value = chosenDrive.value
+    } else if (!drive.value && all.length) {
+      driveKey.value = keyOf(all[0])
+    }
+    if (drive.value) lastModel = modelOf(drive.value)
   }
 
   /** Answers in a row without a drive before it counts as gone. */
@@ -316,9 +359,7 @@ export const useStudio = defineStore('studio', () => {
     if (found.length) misses = 0
     drives.value = found
     driveStuck.value = stuck
-    // A real drive's key changes with its disc, and the drive can drop out of the list
-    // for a moment while one is swapped.
-    if (!drive.value && drives.value.length) driveKey.value = keyOf(drives.value[0])
+    settleDrive()
   }
 
   async function refreshPresets() {
@@ -368,5 +409,5 @@ export const useStudio = defineStore('studio', () => {
     }
   }
 
-  return { view, drives, driveStuck, driveBusy, presets, driveKey, presetId, drive, preset, config, designLocation, error, job, carve, holo, carveReady, canBack, back, pendingCode, discPreview, thanksOpen, discZoom, discPan, discRendered, codeFocus, pendingBridgeImports, pendingSceneCommands, uiPanels, pluginCapabilities, refreshPlugins, hasPluginCapability, keyOf, refreshDrives, refreshPresets, markBurned, run }
+  return { view, drives, driveStuck, driveBusy, presets, driveKey, presetId, drive, preset, config, designLocation, error, job, carve, holo, carveReady, canBack, back, pendingCode, discPreview, thanksOpen, discZoom, discPan, discRendered, codeFocus, severalDrives, chooseDrive, pendingBridgeImports, pendingSceneCommands, uiPanels, pluginCapabilities, refreshPlugins, hasPluginCapability, keyOf, refreshDrives, refreshPresets, markBurned, run }
 })

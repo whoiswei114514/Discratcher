@@ -111,8 +111,13 @@ pub fn burn_command(drive_id: &str, iso: &str, speed: u8, verify: bool, disc: Di
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = (drive_id, disc);
+        let _ = disc;
         let mut a = vec!["hdiutil".to_string(), "burn".into(), iso.into(), "-puppetstrings".into(), "-speed".into(), speed.to_string()];
+        // Left to itself hdiutil takes the first drive it finds.
+        if let Some(path) = super::macos::burner_path(drive_id)? {
+            a.push("-device".into());
+            a.push(path);
+        }
         if !verify {
             a.push("-noverifyburn".into());
         }

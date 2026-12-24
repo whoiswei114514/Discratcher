@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/POPCORNBOOM/Discratcher/issues?q=label%3Acalibration"><img src="https://raw.githubusercontent.com/POPCORNBOOM/Discratcher/catalog/library.zh.svg" alt="标定库：标定数量、贡献者人数和更新时间" width="420"></a>
+  <a href="https://github.com/POPCORNBOOM/Discratcher/issues?q=label%3Acalibration"><img src="https://raw.githubusercontent.com/POPCORNBOOM/Discratcher/catalog/library.zh.svg" alt="标定库：标定数量、贡献者人数和更新时间" width="480"></a>
 </p>
 
 <p align="center">
@@ -27,6 +27,13 @@
 </p>
 <p align="center">
   <sub>左：软件里的预览。右：单次自动标定后刻录的结果。</sub>
+</p>
+
+<p align="center">
+  <a href="https://www.bilibili.com/video/BV19i1BzwECE/"><img src="docs/video-cover.webp" alt="在哔哩哔哩观看介绍视频" width="640"></a>
+</p>
+<p align="center">
+  <sub>▶ 点击观看介绍视频（哔哩哔哩，4 分 35 秒）</sub>
 </p>
 
 <p align="center">
@@ -83,6 +90,20 @@
 2. 选择图片，开始刻录。
 3. 未收录的盘型需要标定一次（会消耗一张光盘），完成后可以分享结果。
 4. 刻录 3D 模型或彩色图片：打开「设计器（实验）」，新建设计，添加模型或图片后刻录（目前只支持 DVD）。
+
+接了多台光驱时，页面上会出现光驱选择框，选中的光驱会被记住。
+
+## 设计器的更多用法
+
+- **视频**：添加一段 MP4、MOV 或 WebM，截取的画面会随盘片倾斜播放（灰度）。
+- **立体视差**：选中一张图片，点「生成立体视差」，图片会按远近变成浮雕，随盘片倾斜绕纵轴旋转。首次使用需安装约 95 MB 的深度模型，图片只在本机处理。
+- **导出渲染图**：把刻录效果、设计图或两者的合成图导出为 1024 至 4096 像素的 PNG，也可以导出一组随倾斜变化的序列帧。
+
+## 让 AI 协助设计（MCP）
+
+在「设置 > AI 与模型」打开开关，点「复制配置」并粘贴到支持 MCP 的助手（Claude Code、Cursor 等）。助手可以读取当前设计，添加和调整图片、视频、模型、文字，并看到渲染结果；每次修改都会立即显示，可以撤销。
+
+它不能刻录、擦除、弹出光盘或启动标定，刻录始终由你按下按钮。服务只监听本机，需要令牌才能连接，默认关闭。渲染图和设计内容会发送给你所连接的助手。
 
 ## 更新
 
@@ -147,6 +168,7 @@ Discratcher 通过声明式 **Schema v1（`apiVersion: 1`）**清单（`discratc
 | --- | --- |
 | [`discratcher-holo-solver-plugin`](https://github.com/whoiswei114514/discratcher-holo-solver-plugin) | 多帧联合求解、Uniform / 自适应 Hogel、径向条纹、光学顾问与无头预览 |
 | [`discratcher-win-burner-plugin`](https://github.com/whoiswei114514/discratcher-win-burner-plugin) | Windows 直接 SCSI DVD-R DAO 刻录后端 |
+| [`discratcher-calibration-enhancer`](https://github.com/whoiswei114514/discratcher-calibration-enhancer) | 标定增强：可开关角度修正、异常阶剔除、几何/扭曲微调与安全刻录默认值 |
 | [`discratcher-mcp-plugin`](https://github.com/whoiswei114514/discratcher-mcp-plugin) | 面向 AI 智能体的 MCP 自动化与插件管理服务端 |
 | [`discratcher-blender-bridge`](https://github.com/whoiswei114514/discratcher-blender-bridge) | Blender 扩展、`.blend` 文件导入与实时同步 |
 | [`discratcher-koikatsu-bridge`](https://github.com/whoiswei114514/discratcher-koikatsu-bridge) | 恋活 Sunshine（`CharaStudio`）BepInEx 序列导出联动 |

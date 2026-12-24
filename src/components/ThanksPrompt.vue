@@ -11,7 +11,7 @@
 
 <script setup lang="ts">
 import { mdiFlowerOutline } from '@mdi/js'
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { loadIndex } from '../api'
 import { contributorHere } from '../catalog'
 import { t } from '../i18n'
@@ -54,6 +54,9 @@ watch(
   },
   { immediate: true },
 )
+
+/** Up, so that no other prompt opens over it. */
+defineExpose({ up: computed(() => !!login.value) })
 
 function later() {
   remember()

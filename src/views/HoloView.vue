@@ -142,9 +142,10 @@
             <UiSection name="contents" :icon="mdiLayersOutline" :title="t('holo.contents')">
             <template #actions>
               <UiButton v-if="!position.spin" icon-only variant="ghost" :icon="mdiCubeOutline" :disabled="loadingMesh" :aria-label="t('holo.addModel')" :data-tooltip="t('holo.addModel')" @click="addModelFromPicker" />
-              <UiButton icon-only variant="ghost" :icon="mdiImagePlusOutline" :aria-label="t('holo.addImage')" :data-tooltip="t('holo.addImage')" @click="addImage" />
+              <UiButton icon-only variant="ghost" :icon="mdiImageOutline" :aria-label="t('holo.addImage')" :data-tooltip="t('holo.addImage')" @click="addImage" />
               <UiButton icon-only variant="ghost" :icon="mdiFilePlusOutline" :aria-label="t('holo.addSequenceFiles')" :data-tooltip="t('holo.addSequenceFiles')" @click="addSequenceFromFiles" />
               <UiButton icon-only variant="ghost" :icon="mdiFolderPlusOutline" :aria-label="t('holo.addSequenceFolder')" :data-tooltip="t('holo.addSequenceFolder')" @click="addSequenceFromFolder" />
+              <UiButton v-if="!position.spin" icon-only variant="ghost" :icon="mdiVideoOutline" :aria-label="t('holo.addVideo')" :data-tooltip="t('holo.addVideo')" @click="addVideo" />
               <UiButton icon-only variant="ghost" :icon="mdiFormatText" :aria-label="t('holo.addText')" :data-tooltip="t('holo.addText')" @click="addText" />
             </template>
             <div ref="itemList" class="obj-list" role="listbox" :aria-label="t('holo.contents')">
@@ -261,6 +262,14 @@
                 <template v-if="selectedFrame === null">
                   <p class="small muted">{{ t('holo.framesHint') }}</p>
                   <HoloTiltSlider v-if="!position.spin" :tilt-deg="selectedImage.tiltDeg" @pointerdown="beginControlEdit" @change="selectedImage.tiltDeg = $event" />
+                  <div v-if="selectedRelief" class="image-controls">
+                    <UiSlider :model-value="selectedRelief.angleDeg" :label="t('depth.angle')" v-bind="RELIEF_ANGLE" :format="degInt" @update:model-value="changeRelief(selectedImage.id, { angleDeg: $event })" />
+                    <p v-if="selectedRelief.angleDeg > WIDE_RELIEF_DEG" class="small muted">{{ t('depth.wide') }}</p>
+                    <UiAdvanced>
+                      <UiSlider :model-value="selectedRelief.focus" :label="t('depth.focus')" :min="0" :max="1" :step="0.05" :ends="[t('depth.focusFar'), t('depth.focusNear')]" @update:model-value="changeRelief(selectedImage.id, { focus: $event })" />
+                      <UiSlider :model-value="selectedRelief.frames" :label="t('video.frames')" :min="5" :max="MAX_ANIMATION_FRAMES" :step="1" :format="(n) => String(n)" @update:model-value="changeRelief(selectedImage.id, { frames: $event })" />
+                    </UiAdvanced>
+                  </div>
                   <PluginUiPanels
                     v-if="s.uiPanels.length"
                     :panels="s.uiPanels"
@@ -272,6 +281,7 @@
                   />
                 </template>
               </section>
+              <UiButton v-else-if="!position.spin && pickedPictures.length < 2" :icon="mdiLayersTripleOutline" :busy="reliefBusy" :data-tooltip="t('depth.hint')" @click="giveDepth(selectedImage.id)">{{ t('depth.make') }}</UiButton>
               <UiSegmented
                 v-if="!isAnimation(selectedImage) || s.hasPluginCapability('holoSolver')"
                 :model-value="selectedImage.colour ? 'colour' : 'mono'"
@@ -453,6 +463,7 @@
           <UiButton icon-only variant="ghost" :icon="mdiFolderOpenOutline" :aria-label="t('holo.openDesign')" :data-tooltip="`${t('holo.openDesign')} (${modKey}O)`" @click="guardUnsaved(openDesign)" />
           <UiButton icon-only variant="ghost" :icon="mdiContentSaveOutline" :aria-label="t('holo.saveDesign')" :data-tooltip="`${t('holo.saveDesign')} (${modKey}S)`" @click="saveDesign()" />
           <UiButton icon-only variant="ghost" :icon="mdiShapePlusOutline" :aria-label="t('holo.saveAsTemplate')" :data-tooltip="t('holo.saveAsTemplate')" @click="saveAsTemplate()" />
+          <UiButton icon-only variant="ghost" :icon="mdiCameraOutline" :disabled="!hasPreviewSource" :aria-label="t('render.title')" :data-tooltip="t('render.title')" @click="renderOpen = true" />
           <UiButton icon-only variant="ghost" :icon="mdiEarthArrowUp" :aria-label="t('holo.submitTemplate')" :data-tooltip="t('holo.submitTemplate')" @click="submitTemplate" />
         </div>
 
@@ -565,7 +576,7 @@
           :positions="scene.positions"
           :position-id="positionId"
           :meshes="meshCache"
-          :selected-id="selectedId"
+          :selected-id="rendering ? null : selectedId"
           :group-ids="itemPicks"
           :mode="gizmoMode"
           :snap="snap"
@@ -579,9 +590,9 @@
           :eye-offset-mm="sceneEyeOffset"
           :images="drawnPictures"
           :thumbnails="thumbnails"
-          :selected-image-id="selectedImageId"
-          :selected-crop-id="selectedCropId"
-          :isolate="isolate"
+          :selected-image-id="rendering ? null : selectedImageId"
+          :selected-crop-id="rendering ? null : selectedCropId"
+          :isolate="isolate && !rendering"
           :zones="zones"
           :zones-spin="selectedImageZonesSpin"
           :dead-zone-carriers="!!scene.deadZoneCarriers"
@@ -638,6 +649,9 @@
       </div>
       </Transition>
     </div>
+    <AddVideoDialog v-if="videoPath" :path="videoPath" @close="videoPath = ''" @add="takeVideo" />
+    <DepthModelDialog v-if="depthFor" @close="depthFor = ''" @install="installForDepth" />
+    <RenderDialog v-if="renderOpen" :preview="renderPreview" :tilt-deg="previewMode.tiltDeg" :busy="renderBusy" @close="renderOpen = false" @save="saveRender" />
     <NewDesignDialog v-if="wizardOpen" :create="startDesign" :pick="wizardPick" @close="wizardOpen = false; wizardPick = undefined" />
     <UiDialog v-if="templateOverwrite" :title="t('holo.templateOverwriteTitle')" @close="templateOverwrite = ''">
       <p>{{ t('holo.templateOverwriteBody', { name: templateOverwrite }) }}</p>
@@ -678,12 +692,15 @@
 <script setup lang="ts">
 import { composeThumb, THUMB_DISC } from '../holo/designThumb'
 import { thanksScene } from '../holo/thanksDisc'
-import { mdiAlertOctagonOutline, mdiAlertOutline, mdiArrowTopRight, mdiAxisArrow, mdiChevronDown, mdiClose, mdiCloseBoxOutline, mdiContentCopy, mdiContentCut, mdiContentSaveOutline, mdiCrosshairsGps, mdiCubeOutline, mdiCursorDefaultOutline, mdiCursorMove, mdiEarthArrowUp, mdiEyeOffOutline, mdiEyeOutline, mdiFire, mdiFolderOpenOutline, mdiFilePlusOutline, mdiFileOutline, mdiFolderPlusOutline, mdiFormatText, mdiGrid, mdiHarddisk, mdiImageFilterCenterFocus, mdiImageOutline, mdiImagePlusOutline, mdiLayersOutline, mdiLightbulbOutline, mdiMouse, mdiMouseLeftClickOutline, mdiMouseRightClickOutline, mdiMouseScrollWheel, mdiPencilOutline, mdiPlus, mdiRedo, mdiResize, mdiRestore, mdiRotateOrbit, mdiShapePlusOutline, mdiTrashCanOutline, mdiUndo } from '@mdi/js'
+import { mdiAlertOctagonOutline, mdiAlertOutline, mdiArrowTopRight, mdiAxisArrow, mdiCameraOutline, mdiChevronDown, mdiClose, mdiCloseBoxOutline, mdiContentCopy, mdiContentCut, mdiContentSaveOutline, mdiCrosshairsGps, mdiCubeOutline, mdiCursorDefaultOutline, mdiCursorMove, mdiEarthArrowUp, mdiEyeOffOutline, mdiEyeOutline, mdiFileOutline, mdiFilePlusOutline, mdiFire, mdiFolderOpenOutline, mdiFolderPlusOutline, mdiFormatText, mdiGrid, mdiHarddisk, mdiImageFilterCenterFocus, mdiImageOutline, mdiLayersOutline, mdiLayersTripleOutline, mdiLightbulbOutline, mdiMouse, mdiMouseLeftClickOutline, mdiMouseRightClickOutline, mdiMouseScrollWheel, mdiPencilOutline, mdiPlus, mdiRedo, mdiResize, mdiRestore, mdiRotateOrbit, mdiShapePlusOutline, mdiTrashCanOutline, mdiUndo, mdiVideoOutline } from '@mdi/js'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, shallowRef, watch } from 'vue'
-import { call, on, defaultDesignLocation, pickDesign, pickFolder, pickImage, pickImages, pickModel, pickSavePath, revealPath, openInBrowser } from '../api'
+import { call, on, defaultDesignLocation, pickDesign, pickImage, pickImages, pickModel, pickPngSave, pickFolder, pickSavePath, pickVideo, CANCELLED, revealPath, openInBrowser } from '../api'
 import { discImageFor } from '../disc'
 import type { LocalTemplate } from '../holo/templates'
 import type { ZoneKind } from '../holo/usability'
+import AddVideoDialog from '../components/AddVideoDialog.vue'
+import DepthModelDialog from '../components/DepthModelDialog.vue'
+import RenderDialog, { type RenderChoice } from '../components/RenderDialog.vue'
 import HoloCdHint from '../components/HoloCdHint.vue'
 import HoloCropSettings from '../components/HoloCropSettings.vue'
 import HoloModelSettings from '../components/HoloModelSettings.vue'
@@ -796,6 +813,13 @@ import { fileName, makeLayer, nudge, readLayer, resetPlacement } from '../layers
 import { placedGroup, useListDrag } from '../holo/listDrag'
 import { frameAt, frameRows, frameTilt, frameTime, framesOf, isAnimation, MAX_ANIMATION_FRAMES, setFrames, wholeOf } from '../holo/animation'
 import { drawDiscText, layText, textPlace, type DiscText } from '../holo/discText'
+import { createAiTools, saveShots } from '../holo/aiTools'
+import { DEFAULT_RELIEF, RELIEF_ANGLE, useRelief, WIDE_RELIEF_DEG } from '../holo/relief'
+import { tiltsAcross, useRenders, type RenderLook } from '../holo/renders'
+import type { SimulatedLook } from '../holo/simulatedDisc'
+import { takeFrames, VIDEO_EXT_RE, type OpenVideo, type VideoClip } from '../holo/video'
+import { installDepthModel, readDepthModel } from '../depthModel'
+import { designerTools } from '../mcp'
 import { CROP_ICONS, cropLabel } from '../holo/cropWords'
 import { useDataRing } from '../holo/dataRing'
 import { designNameError } from '../holo/designFolder'
@@ -1528,7 +1552,7 @@ const zones = computed<ZoneKind>(() => {
 const isCropped = computed(() => hasActiveCrop(position.value))
 /** Thumbnails and tone hints, by path. */
 const pictures = ref<Record<string, ArtworkAnalysis>>({})
-const thumbnails = computed(() => Object.fromEntries(Object.entries(pictures.value).map(([p, a]) => [p, a.thumbnail])))
+const thumbnails = computed(() => ({ ...Object.fromEntries(Object.entries(pictures.value).map(([p, a]) => [p, a.thumbnail])), ...sharp.value }))
 const allImagePaths = computed(() => [...new Set(filesIn(scene.value.positions).pictures.map((f) => f.path))])
 watch(() => allImagePaths.value.join('\n'), async (joined) => {
   for (const path of joined ? joined.split('\n') : []) {
@@ -1576,6 +1600,78 @@ async function addImagePaths(files: string[]) {
   } catch (e) {
     notifyError(String(e))
   }
+}
+
+// ---- A video, as a tilt animation ----
+/** The video whose part is being picked. */
+const videoPath = ref('')
+async function addVideo() {
+  const file = await pickVideo()
+  if (file) openVideoDialog(file)
+}
+function openVideoDialog(file: string) {
+  if (position.value.spin) notifyError(t('video.spin'))
+  else videoPath.value = file
+}
+/** Take the frames, on the page every long job runs on, then add them where the user was. */
+function takeVideo(video: OpenVideo, clip: VideoClip) {
+  videoPath.value = ''
+  const into = positionId.value
+  p.open({
+    title: () => t('video.title'),
+    note: video.name,
+    writes: false,
+    steps: [{
+      label: () => t('video.taking'),
+      estimate: () => clip.frames * 0.25,
+      run: async (ctx) => {
+        const frames = await takeFrames(video, clip, (done, of) => {
+          if (p.stopping) throw CANCELLED
+          ctx.report((100 * done) / of)
+        })
+        const read = await readPictures(frames.map((f) => f.path))
+        const q = scene.value.positions.find((x) => x.id === into && !x.spin) ?? position.value
+        pushHistory()
+        const img: HoloImage = { ...makeLayer(frames[0].path, read[0], !q.items.some(isPicture)), name: video.name, invert: false, kind: 'picture', colour: false }
+        const [lead] = frameRows(img)
+        setFrames(img, frames.map((f) => ({ ...lead, ...f, id: crypto.randomUUID() })))
+        q.items.unshift(img)
+        goToPosition(q.id)
+        choosePicture(img.id)
+        openPositionPart('contents')
+        tab.value = 'edit'
+      },
+    }],
+    cleanup: async () => video.close(),
+    onDone: () => p.close(),
+  })
+}
+
+// ---- Depth: a still picture that shifts as the disc tilts ----
+const { reliefOf, makeRelief, changeRelief, reliefBusy } = useRelief({
+  find: (id) => scenePictures.value.find((i) => i.id === id),
+  read: readPictures,
+  step: pushHistory,
+  failed: (e) => notifyError(String(e)),
+})
+const selectedRelief = computed(() => (selectedImage.value ? reliefOf(selectedImage.value) : null))
+/** The picture waiting for the depth model to be installed. */
+const depthFor = ref('')
+async function giveDepth(id: string) {
+  if (!(await readDepthModel())) {
+    depthFor.value = id
+    return
+  }
+  try {
+    await makeRelief(id, DEFAULT_RELIEF)
+  } catch (e) {
+    notifyError(String(e))
+  }
+}
+function installForDepth(from: string | null) {
+  const id = depthFor.value
+  depthFor.value = ''
+  installDepthModel(from, () => void giveDepth(id))
 }
 
 // ---- Text ----
@@ -2298,6 +2394,72 @@ async function settledWeights(): Promise<ArrayBuffer | null> {
   return weights.value
 }
 
+/** What the solved disc at `q` is drawn from, once the solve has caught up; null with nothing to solve. */
+async function solvedLook(q: HoloPosition): Promise<SimulatedLook | null> {
+  const solved = await settledWeights()
+  if (solveError) throw solveError
+  return solved && tables.value
+    ? { weights: solved, tables: tables.value, innerRadiusMm: radii.value.inner, outerRadiusMm: radii.value.outer, turnDeg: q.spin ? 0 : q.phiDeg, lampMm: opts.lampMm, distanceMm: opts.distanceMm, ...(sceneEyeOffset.value ? { eyeOffsetMm: sceneEyeOffset.value } : {}) }
+    : null
+}
+
+// ---- Renders: the disc as a picture of any size, or a sequence across its tilt ----
+const { renders, rendering, sharp } = useRenders({
+  viewport: viewportRef,
+  solved: solvedLook,
+  pictures: () => drawnPictures.value,
+})
+const renderOpen = ref(false)
+const renderBusy = ref(false)
+/** The dialog's own picture, px square: sharp on any screen. */
+const RENDER_PREVIEW_PX = 500
+async function renderPreview(look: RenderLook): Promise<string> {
+  for await (const shot of renders(position.value, { look, px: RENDER_PREVIEW_PX })) return shot.toDataURL('image/png')
+  throw t('render.noView')
+}
+async function saveRender({ look, px, frames }: RenderChoice) {
+  const name = `${designName.value}-${t(`render.${look}`)}`
+  const q = position.value
+  if (frames) {
+    const parent = await pickFolder()
+    if (!parent) return
+    renderOpen.value = false
+    const tiltsDeg = tiltsAcross(lookOf(q).tiltDeg, frames)
+    let folder = ''
+    p.open({
+      title: () => t('render.sequence'),
+      note: name,
+      writes: false,
+      doneMessage: () => t('render.sequenceDone', { n: frames, name: fileName(folder) }),
+      steps: [{
+        label: () => t('render.drawing'),
+        estimate: () => (frames * px * px) / 1.5e7,
+        run: async (ctx) => {
+          await saveShots(renders(q, { look, px, tiltsDeg }), parent, name, (done, dir) => {
+            folder = dir
+            if (p.stopping) throw CANCELLED
+            ctx.report((100 * done) / frames)
+          })
+        },
+      }],
+      onDone: () => void revealPath(folder),
+    })
+    return
+  }
+  const out = await pickPngSave(`${name}.png`)
+  if (!out) return
+  renderBusy.value = true
+  try {
+    for await (const shot of renders(q, { look, px })) await call('render_save', { path: out, png: shot.toDataURL('image/png') })
+    renderOpen.value = false
+    notifySuccess(t('render.saved', { name: fileName(out) }))
+  } catch (e) {
+    notifyError(String(e))
+  } finally {
+    renderBusy.value = false
+  }
+}
+
 /** The design's picture (holo/designThumb), `px` square, as a PNG data URL; null before the view is up. */
 async function designThumb(px: number): Promise<string | null> {
   const shot = await designShots(Math.round(px * THUMB_DISC))
@@ -2306,12 +2468,7 @@ async function designThumb(px: number): Promise<string | null> {
 
 /** The design's disc face on, `px` square: as designed, and as solved and seen once the solve is done. */
 async function designShots(px: number) {
-  const solved = await settledWeights()
-  const q = position.value
-  const look = solved && tables.value
-    ? { weights: solved, tables: tables.value, innerRadiusMm: radii.value.inner, outerRadiusMm: radii.value.outer, turnDeg: q.spin ? 0 : q.phiDeg, lampMm: opts.lampMm, distanceMm: opts.distanceMm }
-    : null
-  return viewportRef.value?.portraits(px, look) ?? null
+  return viewportRef.value?.portraits(px, await solvedLook(position.value).catch(() => null)) ?? null
 }
 
 /** A saved design's two thumbnails, one disc each, made once its solve is done; a failure only leaves the old ones. */
@@ -2513,7 +2670,7 @@ async function applyLoadedScene(loaded: HoloScene, dir: string | null) {
 // ---- Drag & drop (HTML5 + Tauri native file drop) ----
 const MODEL_EXT_RE = /\.(obj|glb|gltf)$/i
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|bmp|tiff?)$/i
-/** Dropped files go in as models or pictures by their extensions, the pictures together; anything else is ignored. */
+/** Dropped files go in as models, pictures or a video by their extensions, the pictures together; anything else is ignored. */
 async function addDropped(files: { path: string; name?: string }[]) {
   for (const f of files) {
     if (MODEL_EXT_RE.test(f.path)) await addModelPath(f.path, f.name)
@@ -2521,6 +2678,8 @@ async function addDropped(files: { path: string; name?: string }[]) {
   }
   const images = files.map((f) => f.path).filter((p) => IMAGE_EXT_RE.test(p)).sort(byName)
   if (images.length) await addImagePaths(images)
+  const video = files.find((f) => VIDEO_EXT_RE.test(f.path))
+  if (video) openVideoDialog(video.path)
 }
 function onDragOver(e: DragEvent) {
   if (e.dataTransfer?.types.includes('Files')) dropHover.value = true
@@ -2597,11 +2756,14 @@ const GRID = 512
 let sceneVersion = 0
 let solvedVersion = -1
 let solving = false
+/** Why the last solve failed; empty when it did not. */
+let solveError = ''
 
 /** Solves the scene as it is now, coarse first; a change on the way starts over. */
 async function solveScene() {
   if (solving) return
   solving = true
+  solveError = ''
   try {
     while (solvedVersion !== sceneVersion) {
       const version = sceneVersion
@@ -2636,7 +2798,8 @@ async function solveScene() {
     }
   } catch (e) {
     solvedVersion = sceneVersion
-    notifyError(String(e))
+    solveError = String(e)
+    notifyError(solveError)
   } finally {
     solving = false
     previewBusy.value = false
@@ -3685,6 +3848,48 @@ async function exportDesignIso() {
   })
 }
 
+// ---- An AI assistant's way in (holo/aiTools, mcp.ts) ----
+designerTools.value = createAiTools({
+  scene, home, dirty, position,
+  name: () => designName.value,
+  folder: () => designDir.value,
+  radii: () => radii.value,
+  readPictures,
+  readFiles: async (sc) => {
+    const missing = await ensureMeshesLoaded(allModels(sc))
+    const unread = [...new Set(filesIn(sc.positions).pictures.map((f) => f.path))].filter((path) => !pictures.value[path])
+    await Promise.all(unread.map((path) => readPictures([path]).catch(() => missing.push(path))))
+    return missing
+  },
+  replace: (next) => {
+    pushHistory()
+    scene.value = next
+    settleSelection()
+    if (selectedImageId.value && !scenePictures.value.some((i) => i.id === selectedImageId.value)) selectedImageId.value = null
+  },
+  canUndo: () => undoStack.value.length > 0,
+  undo,
+  start: async (name, size) => {
+    const fresh = emptyScene(size)
+    fresh.lampMm = [...LAMP_HELD_MM] as Vec3
+    fresh.distanceMm = DEFAULT_DISTANCE_MM
+    await applyLoadedScene(fresh, null)
+    if (!designNameError(name)) draftName.value = name
+    enterDesign()
+    await nextTick()
+  },
+  goTo: goToPosition,
+  show: () => {
+    // Not over a burn page or a running job: what is going on there matters more.
+    if (s.view !== 'process' && !s.job) s.view = 'holo'
+  },
+  hasDepthModel: readDepthModel,
+  makeRelief,
+  tiltDeg: (q) => lookOf(q).tiltDeg,
+  renders,
+})
+onBeforeUnmount(() => (designerTools.value = null))
+
 // ---- Keyboard shortcuts ----
 function isTypingTarget(el: EventTarget | null): boolean {
   if (!(el instanceof HTMLElement)) return false
@@ -3827,6 +4032,9 @@ onBeforeUnmount(() => {
 .design-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .design-name { display: flex; align-items: center; gap: var(--oc-space-sm); min-width: 0; }
 .design-name .unsaved { flex: none; color: var(--oc-fg-warning); }
+/* The pencils stay quiet until their line is pointed at, or reached with the keyboard. */
+.design-name .btn { opacity: 0; transition: opacity var(--oc-duration-quick) var(--oc-ease); }
+.design-name:hover .btn, .design-name:focus-within .btn { opacity: 1; }
 .design-name .placeholder { color: var(--oc-fg-subtle); }
 .design-name .edit-input { flex: 1; height: var(--oc-size-md); }
 .disc-size-row { margin-top: var(--oc-space-xs); }

@@ -1,6 +1,6 @@
 [package]
 name = "discratcher"
-version = "0.3.13"
+version = "0.3.14"
 description = "DVD-R data-side carving and drive-timing calibration studio."
 edition = "2021"
 license = "GPL-3.0-or-later"
@@ -21,6 +21,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri-plugin-process = "2"
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+sha2 = "0.10"
+tiny_http = "0.12"
+getrandom = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }

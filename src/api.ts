@@ -77,6 +77,28 @@ export async function pickImages(): Promise<string[]> {
   return Array.isArray(r) ? r : typeof r === 'string' ? [r] : []
 }
 
+/** What the page can play: a file of these kinds may still hold a codec it cannot. */
+export const VIDEO_EXTENSIONS = ['mp4', 'm4v', 'mov', 'webm']
+
+export async function pickVideo(): Promise<string | null> {
+  if (mock) return '/Users/demo/clip.webm'
+  const r = await open({ multiple: false, filters: [{ name: t('dialog.videoFilter'), extensions: VIDEO_EXTENSIONS }] })
+  return typeof r === 'string' ? r : null
+}
+
+/** A depth model the user already has. */
+export async function pickDepthModel(): Promise<string | null> {
+  if (mock) return '/Users/demo/depthanythingv2.onnx'
+  const r = await open({ multiple: false, filters: [{ name: 'ONNX', extensions: ['onnx'] }] })
+  return typeof r === 'string' ? r : null
+}
+
+/** Where to write a rendered picture. */
+export async function pickPngSave(defaultPath: string): Promise<string | null> {
+  if (mock) return `/Users/demo/${defaultPath}`
+  return save({ defaultPath, filters: [{ name: 'PNG', extensions: ['png'] }] })
+}
+
 let mockModels = 0
 
 export async function pickModel(extraExtensions: string[] = []): Promise<string | null> {

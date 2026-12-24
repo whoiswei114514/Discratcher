@@ -89,6 +89,8 @@ const disc = (size: number, dark: number) => {
   g.beginPath(); g.arc(0, 0, s * 0.25, 0, 7); g.fill()
   return c.toDataURL()
 }
+// Set from the console to plug in a second, empty drive.
+declare global { var __mockSecondDrive: boolean | undefined }
 // Set from the console to try a failed connection.
 declare global { var __mockOffline: boolean | undefined; var __mockCalibrationFails: boolean | undefined }
 /** Contributions "opened on GitHub" while in the browser, so the library can return them. */
@@ -130,6 +132,14 @@ export const openUrl = (url: string) => {
     // A malformed form is the caller's bug; the flow itself still succeeded.
   }
 }
+/** What the page has kept or been given to draw, by path: thumbnails for `analyze_artwork`. */
+const keptPictures: Record<string, string> = {}
+let mockDepth = false
+let mockMcp = false
+const mcpStateNow = () => ({ enabled: mockMcp, running: mockMcp, url: 'http://127.0.0.1:41837/mcp', token: 'mock-token', trouble: null })
+declare global { var __mockVideo: ArrayBuffer | undefined; var __mockRenders: Record<string, string> | undefined; var __mockReplies: unknown[] | undefined; var __mockAsk: ((name: string, args?: unknown) => void) | undefined }
+// From the console: call a tool as an assistant would, and read `__mockReplies`.
+globalThis.__mockAsk = (name, args = {}) => emit('mcp://call', { id: Date.now(), name, args })
 /** Pictures drawn from texts, by the path they were given. */
 const drawnTexts: Record<string, string> = {}
 export async function call(cmd: string, a: Record<string, any>): Promise<unknown> {
@@ -140,7 +150,8 @@ export async function call(cmd: string, a: Record<string, any>): Promise<unknown
       const totalSectors = m === 'cd' ? 359843 : m === 'mini' ? 713936 : 2295104
       // As disc-core sizes it on macOS: a CD leaves 64 sectors at the outer edge.
       const imageSectors = m === 'none' || probing ? 0 : m === 'cd' ? totalSectors - 64 : totalSectors
-      return [{ id: '', vendor: 'HL-DT-ST', product: 'DVDRAM GUD1N', revision: '1.01', mediaPresent: m !== 'none', mediaType: m === 'none' ? 'None' : m === 'cd' ? 'CD-R' : m === 'rw' || probing ? 'DVD+RW' : 'DVD-R', mediaId: m === 'none' || probing ? '' : 'CMC MAG. AM3', totalSectors, isBlank: m === 'blank' || m === 'mini' || m === 'cd', writeSpeeds: probing ? [] : m === 'cd' ? [10, 16, 24] : m === 'rw' ? [2, 4] : undefined, supported: m !== 'none' && !probing, disc: m === 'none' || probing ? 'none' : m === 'rw' ? 'erasable' : 'blank', rewritable: m === 'rw', probing, imageSectors }]
+      const others = globalThis.__mockSecondDrive ? [{ key: 'mock-2', id: '', vendor: 'PIONEER', product: 'BD-RW BDR-XD07', revision: '1.00', mediaPresent: false, mediaType: 'None', mediaId: '', totalSectors: 0, isBlank: false, supported: false, disc: 'none', rewritable: false, probing: false, imageSectors: 0 }] : []
+      return [{ key: 'mock-1', id: '', vendor: 'HL-DT-ST', product: 'DVDRAM GUD1N', revision: '1.01', mediaPresent: m !== 'none', mediaType: m === 'none' ? 'None' : m === 'cd' ? 'CD-R' : m === 'rw' || probing ? 'DVD+RW' : 'DVD-R', mediaId: m === 'none' || probing ? '' : 'CMC MAG. AM3', totalSectors, isBlank: m === 'blank' || m === 'mini' || m === 'cd', writeSpeeds: probing ? [] : m === 'cd' ? [10, 16, 24] : m === 'rw' ? [2, 4] : undefined, supported: m !== 'none' && !probing, disc: m === 'none' || probing ? 'none' : m === 'rw' ? 'erasable' : 'blank', rewritable: m === 'rw', probing, imageSectors }, ...others]
     }
     case 'eject_disc': setMockDisc('none'); return null
     case 'user_locales': return { dir: '/Users/demo/Library/Application Support/discratcher/locales', files: globalThis.__mockLocales ?? [], problems: [] }
@@ -176,7 +187,41 @@ export async function call(cmd: string, a: Record<string, any>): Promise<unknown
       drawnTexts[path] = a.png
       return path
     }
+    case 'frame_save': {
+      const path = `/cache/frames/video-${Object.keys(keptPictures).length + 1}.jpg`
+      keptPictures[path] = a.picture
+      return path
+    }
+    case 'read_video':
+      if (!globalThis.__mockVideo) throw '无法读取文件'
+      return globalThis.__mockVideo
+    case 'picture_url': return keptPictures[a.imagePath] ?? disc(1024, 30)
+    case 'render_folder': return `${a.parent ?? '/cache/renders'}/${a.name}`
+    case 'render_save': (globalThis.__mockRenders ??= {})[a.path] = a.png; return null
+    case 'depth_model': return mockDepth ? 99060839 : null
+    case 'depth_model_install':
+      stop = false
+      for (let p = 0; p <= 100; p += 10) {
+        if (stop) { stop = false; throw '已取消' }
+        emit('job://progress', p)
+        await wait(80)
+      }
+      mockDepth = true
+      return null
+    case 'depth_model_remove': mockDepth = false; return null
+    case 'relief_frames': {
+      await wait(150)
+      const frames = Array.from({ length: a.relief.frames }, (_, k) => `/cache/frames/relief-${a.relief.angleDeg}-${a.relief.focus}-${k + 1}.jpg`)
+      return { source: a.imagePath, width: 1024, height: 1024, frames }
+    }
+    case 'scene_check': return null
+    case 'plugin_calibration_prepare': return null
+    case 'plugin_calibration_post_measure': return null
+    case 'mcp_state': return mcpStateNow()
+    case 'mcp_enable': mockMcp = !!a.on; return mcpStateNow()
+    case 'mcp_reply': (globalThis.__mockReplies ??= []).push(a); return null
     case 'analyze_artwork':
+      if (keptPictures[a.imagePath]) return { width: 640, height: 360, darkRatio: 0.3, suggestInvert: false, maxBlackRunPx: 10, thumbnail: keptPictures[a.imagePath] }
       if (drawnTexts[a.imagePath]) return { width: 1200, height: 288, darkRatio: 0.1, suggestInvert: false, maxBlackRunPx: 10, thumbnail: drawnTexts[a.imagePath] }
       return { width: 2048, height: String(a.imagePath).includes('wide') ? 1024 : 2048, darkRatio: 0.41, suggestInvert: true, maxBlackRunPx: 86, thumbnail: disc(256, 30) }
     case 'preview_texture': {

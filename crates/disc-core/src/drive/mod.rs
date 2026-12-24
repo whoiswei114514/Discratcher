@@ -21,7 +21,13 @@ use std::sync::atomic::AtomicBool;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpticalDriveInfo {
+    /// What the drive is opened by. On macOS it names the disc, so it changes with the disc and
+    /// is empty without one.
     pub id: String,
+    /// The drive itself, the same whatever disc is in it: what a user's choice of drive is kept
+    /// by. Filled in by `list_drives` where a backend has nothing better than the `id`.
+    #[serde(default)]
+    pub key: String,
     pub vendor: String,
     pub product: String,
     pub revision: String,
@@ -284,6 +290,9 @@ pub fn list_drives_fresh() -> Vec<OpticalDriveInfo> {
 
 fn decorate(mut v: Vec<OpticalDriveInfo>) -> Vec<OpticalDriveInfo> {
     for d in &mut v {
+        if d.key.is_empty() {
+            d.key = if d.id.is_empty() { format!("{}/{}", d.vendor, d.product) } else { d.id.clone() };
+        }
         d.supported = d.media_present && is_supported_media(&d.media_type);
         d.disc = if d.probing {
             DiscUse::None

@@ -1,4 +1,6 @@
 export interface OpticalDriveInfo {
+  /** The drive itself, the same whatever disc is in it; `id` is what it is opened by now. */
+  key: string
   id: string; vendor: string; product: string; revision: string
   mediaPresent: boolean; mediaType: string; mediaId: string
   totalSectors: number; isBlank: boolean

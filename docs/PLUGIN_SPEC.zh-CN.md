@@ -240,7 +240,9 @@ Discratcher 挑选已启用且匹配当前系统（支持 `platforms` 过滤）�
   - `"animation"` — 动画／序列设置内部（patch 选中的序列 `HoloImage`）
   - `"picture"` — 图片设置内部（patch 选中的单张 `HoloImage`）
   - `"sceneLighting"` — 场景光照设置内部（patch `lampMm`、`distanceMm` 或 `eyeOffsetMm`、`fiducial` 等场景级扩展字段）
+  - `"calibration"` — 标定高级设置内部（`CalibrateView.vue`，写入持久化 `discratcher.calibration.pluginOptions` 并传入 `calibrationHook`）
 - **支持的控件 `type`**：
+  - `"heading"`（分组分隔线与标题，支持 `help` 提示）
   - `"toggle"`（`boolean`）
   - `"segmented"`（`options: [{ value, label, labelZh?, help?, helpZh? }]`）
   - `"select"`（`options: [{ value, label, labelZh?, help?, helpZh? }]`）
@@ -248,8 +250,11 @@ Discratcher 挑选已启用且匹配当前系统（支持 `platforms` 过滤）�
   - `"vec2"`（`[number, number]`，渲染为 X / Y 双滑块）
   - `"presetButtons"`（`buttons: [{ id, label, labelZh?, patch: {...} }]`）
 - **条件显示 `visibleWhen`**：
-  - `"visibleWhen": { "field": "<key>", "equals"?: ..., "notEquals"?: ..., "in"?: [...] }` 基于当前对象/场景字段值（若未定义则取该控件 `default`）进行显隐判断。
-  - **单字段约束**：`VisibleWhenRule` 仅检查**单个字段**，不支持跨字段复合 `AND` 条件。因此依赖外层模式选择器的控件（例如仅在特定 `multiplex` 模式下出现的开关）应直接绑定该外层字段，避免在切换回其他模式时出现残留控件。
+  - `"visibleWhen": { "field": "<key>", "equals"?: ..., "notEquals"?: ..., "in"?: [...], "all"?: [...] }` 基于当前对象/场景/选项值（若未定义则取该控件 `default`）进行显隐判断；`all` 支持复合 AND 条件。
+
+### C2. `calibrationHook`（标定前后处理扩展）
+
+声明 `calibrationHook` 的插件可在刻录标定盘前调整安全默认值/外缘留白（`prepareBurn`），并在测量完成后对 `(result, points, options)` 执行角度修正拟合、异常阶剔除或手动几何微调（`postMeasure`）。宿主在保存前会强制重新校验 `Spiral::new`、`calib::correction::check` 与 `disc_check::spec_problem`；若返回 `"skipAutoAngleCorrection": true`，宿主会将其记录到 `preset-meta.json`，防止 `correct_from_records` 在下次加载时重新自动覆盖。同时本地 Bridge 提供 `GET /calibrations` 与 `POST /presets/save`（触发 `bridge://presets-changed`）。
 - **扩展字段无损持久化**：
   - 插件向场景、观测组位置或图层条目写入的未知扩展字段，会在 `design.json` 保存/打开、模板保存/打开、撤销/重做（通过兼容 Vue Proxy 的 `clonePlain`）、实时同步、求解器 RPC 与本地 HTTP Bridge 命令之间完整保留。
 
@@ -429,6 +434,7 @@ Discratcher 启动后会写入服务发现文件：`%APPDATA%\dev.popcornboom.di
 | --- | --- | --- |
 | [`discratcher-holo-solver-plugin`](https://github.com/whoiswei114514/discratcher-holo-solver-plugin) | `holoSolver`、`uiPanels`、`mcp` | 多帧联合求解、Uniform / 自适应 Hogel、径向条纹分区、旋转求解、光学物理顾问与无头渲染预览 |
 | [`discratcher-win-burner-plugin`](https://github.com/whoiswei114514/discratcher-win-burner-plugin) | `burnBackend`、`mcp` | Windows 直接 SCSI DVD-R DAO 刻录后端（对齐缓冲区、独占锁卷、`0x5C` 缓冲门控、`2,295,104` 扇区上限） |
+| [`discratcher-calibration-enhancer`](https://github.com/whoiswei114514/discratcher-calibration-enhancer) | `calibrationHook`、`uiPanels`、`customActions`、`mcp` | 标定增强：按需开关角度修正、核宽/异常阶剔除、手动扭曲/几何微调、刻录安全默认值与历史预设回溯重拟合 |
 | [`discratcher-mcp-plugin`](https://github.com/whoiswei114514/discratcher-mcp-plugin) | `actions.custom`、Local Bridge | Model Context Protocol (MCP) 服务端，零合并动态发现插件声明的工具、参数与资源 |
 | [`discratcher-blender-bridge`](https://github.com/whoiswei114514/discratcher-blender-bridge) | `hostApp`、`fileImporters`、`mcp`、Local Bridge | Blender 插件集成、`.blend` 文件直接导入与实时场景同步 |
 | [`discratcher-koikatsu-bridge`](https://github.com/whoiswei114514/discratcher-koikatsu-bridge) | `hostApp`、`mcp`、Local Bridge | 恋活 Sunshine（`CharaStudio`）BepInEx 扩展，一键导出转盘与帧序列 |

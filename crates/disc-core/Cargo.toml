@@ -14,6 +14,7 @@ memmap2 = "0.9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
 base64 = "0.22"
 sha2 = "0.10"
+tract-onnx = { version = "0.23", default-features = false }
 zip = { version = "9", default-features = false }
 
 [target.'cfg(unix)'.dependencies]

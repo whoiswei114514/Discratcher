@@ -158,6 +158,20 @@ export interface FlatPictureState {
 export function createFlatPictures(groupFor: (positionId: string) => Group, redraw: () => void) {
   const entries = new Map<string, Entry>()
   const loader = new TextureLoader()
+  /** Pictures on their way to the graphics card. */
+  const coming = new Set<Promise<void>>()
+  function load(url: string): Texture {
+    let texture!: Texture
+    const here: Promise<void> = new Promise<void>((done) => {
+      texture = loader.load(url, () => (redraw(), done()), undefined, () => done())
+    }).then(() => void coming.delete(here))
+    coming.add(here)
+    return texture
+  }
+  /** Once every picture asked for so far can be drawn. */
+  const loaded = async () => {
+    while (coming.size) await Promise.all(coming)
+  }
   const square = new BufferGeometry().setAttribute('position', new Float32BufferAttribute([-0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0], 3))
   // Transparent, so `renderOrder` puts it over the (transparent) pictures.
   const outlineMaterial = tint(new LineBasicMaterial({ transparent: true, depthTest: false }), '--oc-accent')
@@ -206,7 +220,7 @@ export function createFlatPictures(groupFor: (positionId: string) => Group, redr
       }
       if (e.url !== url) {
         e.texture?.dispose()
-        e.texture = url ? loader.load(url, redraw) : null
+        e.texture = url ? load(url) : null
         e.url = url
       }
       if (e.texture) {
@@ -267,5 +281,5 @@ export function createFlatPictures(groupFor: (positionId: string) => Group, redr
     outlineMaterial.dispose()
   }
 
-  return { sync, place, meshOf, pickable, dispose }
+  return { sync, place, meshOf, pickable, loaded, dispose }
 }

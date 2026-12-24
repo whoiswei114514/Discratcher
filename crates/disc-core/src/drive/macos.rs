@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 extern "C" {
     fn ds_open(bsd: *const c_char, err: *mut c_int) -> *mut c_void;
     fn ds_close(h: *mut c_void);
+    fn ds_list(out: *mut c_char, cap: usize) -> c_int;
+    fn ds_path(bsd: *const c_char, out: *mut c_char, cap: usize) -> c_int;
     fn ds_exec(
         h: *mut c_void,
         cdb: *const u8,
@@ -261,7 +263,15 @@ pub fn open(id: &str) -> Result<Box<dyn TimedDrive>, String> {
 /// and one left unmounted.
 pub fn eject(id: &str) -> Result<(), String> {
     let by_diskutil = !id.is_empty() && Command::new("diskutil").args(["eject", id]).output().is_ok_and(|o| o.status.success());
-    if by_diskutil || drutil(&["eject"]).is_some_and(|o| o.status.success()) {
+    let by_drutil = || -> Result<bool, String> {
+        let which = drutil_index(id)?.map(|n| n.to_string());
+        let mut args = vec!["eject"];
+        if let Some(n) = which.as_deref() {
+            args.extend(["-drive", n]);
+        }
+        Ok(drutil(&args).is_some_and(|o| o.status.success()))
+    };
+    if by_diskutil || by_drutil()? {
         Ok(())
     } else if stuck() {
         Err(STUCK_MESSAGE.into())
@@ -378,6 +388,7 @@ pub fn parse_drutil(text: &str) -> Option<OpticalDriveInfo> {
 
     Some(OpticalDriveInfo {
         id: device,
+        key: String::new(),
         vendor,
         product,
         revision,
@@ -449,13 +460,17 @@ pub fn busy() -> bool {
     HUNG.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|h| h.at.elapsed() < h.rest)
 }
 
-/// Runs drutil, giving up after `DRUTIL_TIMEOUT`. Its output is a few kB, well inside what
-/// the pipe holds, so waiting for exit before reading cannot deadlock.
 fn drutil(args: &[&str]) -> Option<Output> {
+    ask("drutil", args)
+}
+
+/// Runs a tool that asks the drives something, giving up after `DRUTIL_TIMEOUT`. Its output is a
+/// few kB, well inside what the pipe holds, so waiting for exit before reading cannot deadlock.
+fn ask(tool: &str, args: &[&str]) -> Option<Output> {
     if busy() || stuck() {
         return None;
     }
-    let mut child = Command::new("drutil").args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut child = Command::new(tool).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let began = Instant::now();
     loop {
         match child.try_wait() {
@@ -601,6 +616,7 @@ pub fn apply_probing(mut drives: Vec<OpticalDriveInfo>, media: &[RegistryMedia])
             let (vendor, product) = split_media_name(&pm.name);
             drives.push(OpticalDriveInfo {
                 id: pm.bsd_name.clone(),
+                key: String::new(),
                 vendor,
                 product,
                 revision: String::new(),
@@ -626,23 +642,211 @@ pub fn apply_probing(mut drives: Vec<OpticalDriveInfo>, media: &[RegistryMedia])
 /// The XML status of the disc `text` describes. The app asks every few seconds, and for a
 /// rewritable disc each ask makes the drive look at the disc again; the same disc answers the
 /// same, so the second command is only run when the first one's answer has changed.
-fn status_xml(text: &str) -> Option<String> {
-    static LAST: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// `which` is the drive's place in drutil's list, None for the only drive.
+fn status_xml(text: &str, which: Option<usize>) -> Option<String> {
+    static LAST: Mutex<Vec<(Option<usize>, String, String)>> = Mutex::new(Vec::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((seen, xml)) = last.as_ref() {
-        if seen == text {
-            return Some(xml.clone());
+    if let Some((_, _, xml)) = last.iter().find(|(w, seen, _)| *w == which && seen == text) {
+        return Some(xml.clone());
+    }
+    let xml = String::from_utf8_lossy(&drutil_status(which, &["-xml"])?.stdout).into_owned();
+    last.retain(|(w, _, _)| *w != which);
+    last.push((which, text.to_string(), xml.clone()));
+    Some(xml)
+}
+
+/// `drutil status` of one drive.
+fn drutil_status(which: Option<usize>, extra: &[&str]) -> Option<Output> {
+    let n = which.map(|n| n.to_string());
+    let mut args = vec!["status"];
+    if let Some(n) = n.as_deref() {
+        args.extend(["-drive", n]);
+    }
+    args.extend(extra);
+    drutil(&args)
+}
+
+/// A drive as the IOKit registry has it, whether or not it holds a disc.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Burner {
+    /// Vendor and product, one space between words.
+    pub name: String,
+    /// Its registry path. It follows the port the drive is plugged into, so it stays the same as
+    /// discs come and go and tells two drives of one model apart.
+    pub path: String,
+}
+
+fn one_spaced(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Every drive attached. Asks the drives nothing.
+fn attached() -> Vec<Burner> {
+    let mut buf = vec![0u8; 16 * 1024];
+    unsafe { ds_list(buf.as_mut_ptr().cast(), buf.len()) };
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(0);
+    let mut all: Vec<Burner> = Vec::new();
+    for l in String::from_utf8_lossy(&buf[..end]).lines() {
+        let mut f = l.split('\t');
+        let path = f.next().unwrap_or_default().to_string();
+        if !path.is_empty() && !all.iter().any(|b| b.path == path) {
+            all.push(Burner { name: one_spaced(&f.collect::<Vec<_>>().join(" ")), path });
         }
     }
-    let xml = String::from_utf8_lossy(&drutil(&["status", "-xml"])?.stdout).into_owned();
-    *last = Some((text.to_string(), xml.clone()));
-    Some(xml)
+    all
+}
+
+/// The registry path of the drive holding the disc `bsd`.
+fn path_of_disc(bsd: &str) -> Option<String> {
+    let name = CString::new(bsd).ok()?;
+    let mut buf = vec![0u8; 2048];
+    if unsafe { ds_path(name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0)?;
+    String::from_utf8(buf[..end].to_vec()).ok()
+}
+
+/// Parse `hdiutil burn -list`: each drive's name, then its registry path on a line of its own.
+/// The drives come in the order drutil numbers them.
+pub fn parse_burners(text: &str) -> Vec<Burner> {
+    let mut name = String::new();
+    let mut all = Vec::new();
+    for l in text.lines().filter(|l| !l.trim().is_empty()) {
+        match l.trim() {
+            path if path.starts_with("IOService:") => all.push(Burner { name: std::mem::take(&mut name), path: path.to_string() }),
+            other => name = one_spaced(other.rsplit_once(" via ").map_or(other, |(n, _)| n)),
+        }
+    }
+    all
+}
+
+/// The registry path of each drive in `found`, drutil's drives in its order. A disc the registry
+/// knows says which drive it is in; the rest go by drutil's order, and then by name. Empty where
+/// nothing fits.
+pub fn match_burners(found: &[OpticalDriveInfo], burners: &[Burner], by_disc: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut paths: Vec<String> = found.iter().map(|d| if d.id.is_empty() { None } else { by_disc(&d.id) }.unwrap_or_default()).collect();
+    let name = |d: &OpticalDriveInfo| one_spaced(&format!("{} {}", d.vendor, d.product));
+    for in_order in [true, false] {
+        for (i, d) in found.iter().enumerate() {
+            if !paths[i].is_empty() {
+                continue;
+            }
+            let fits = |k: usize, b: &Burner| b.name == name(d) && !paths.contains(&b.path) && (!in_order || k == i);
+            if let Some((_, b)) = burners.iter().enumerate().find(|(k, b)| fits(*k, b)) {
+                paths[i] = b.path.clone();
+            }
+        }
+    }
+    paths
+}
+
+/// The drives as last asked, when there is more than one.
+struct Several {
+    /// The drives and the discs in them; empty while a disc is still being read.
+    seen: String,
+    drives: Vec<OpticalDriveInfo>,
+    /// Each drive's registry path, in drutil's order.
+    order: Vec<String>,
+    at: Instant,
+    ttl: Duration,
+}
+static SEVERAL: Mutex<Option<Several>> = Mutex::new(None);
+
+/// What tells one set of drives and discs from another. Empty while a disc has no name yet.
+fn several_key(drives: &[Burner], media: &[RegistryMedia]) -> String {
+    if media.iter().any(|m| m.probing || m.bsd_name.is_empty()) {
+        return String::new();
+    }
+    let discs = media.iter().map(|m| format!("{}/{}", m.bsd_name, m.size));
+    drives.iter().map(|b| b.path.clone()).chain(discs).collect::<Vec<_>>().join("\n")
+}
+
+/// `list` for more than one drive: each is asked by its number.
+fn list_several(attached: &[Burner], media: Vec<RegistryMedia>, force: bool) -> Vec<OpticalDriveInfo> {
+    let seen = several_key(attached, &media);
+    let known = |stale: bool| {
+        let held = SEVERAL.lock().unwrap_or_else(|e| e.into_inner());
+        held.as_ref().filter(|s| !seen.is_empty() && s.seen == seen && (stale || s.at.elapsed() <= s.ttl)).map(|s| s.drives.clone())
+    };
+    if let Some(v) = known(false).filter(|_| !force) {
+        return v;
+    }
+    let _one = PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = known(false).filter(|_| !force) {
+        return v;
+    }
+    if busy() {
+        if let Some(v) = known(true) {
+            return v;
+        }
+    }
+    let began = Instant::now();
+    let burners = ask("hdiutil", &["burn", "-list"]).map(|o| parse_burners(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default();
+    let mut found = Vec::new();
+    for n in 1..=attached.len() {
+        // One that does not answer would shift the rest off their numbers.
+        let Some(d) = probe(Some(n)) else { break };
+        found.push(d);
+    }
+    let order = match_burners(&found, &burners, path_of_disc);
+    for (d, path) in found.iter_mut().zip(&order) {
+        d.key = path.clone();
+    }
+    // A disc the registry has and no drive reported is still being read.
+    let reading: Vec<RegistryMedia> = media
+        .into_iter()
+        .map(|m| RegistryMedia { probing: m.probing || (!m.bsd_name.is_empty() && !found.iter().any(|d| d.id == m.bsd_name)), ..m })
+        .collect();
+    let settled = !seen.is_empty() && found.len() == attached.len() && !reading.iter().any(|m| m.probing);
+    let mut v = apply_probing(found, &reading);
+    for d in v.iter_mut().filter(|d| d.key.is_empty() && !d.id.is_empty()) {
+        d.key = path_of_disc(&d.id).unwrap_or_default();
+    }
+    let ttl = if began.elapsed() > SLOW_ANSWER * attached.len() as u32 { SLOW_TTL } else { FAST_TTL };
+    let seen = if settled { seen } else { String::new() };
+    *SEVERAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Several { seen, drives: v.clone(), order, at: Instant::now(), ttl });
+    v
+}
+
+/// The registry path of the drive holding disc `id`, for a tool that has to be told which of
+/// several drives to use. None with one drive, where there is nothing to tell apart.
+pub fn burner_path(id: &str) -> Result<Option<String>, String> {
+    if attached().len() < 2 {
+        return Ok(None);
+    }
+    let held = SEVERAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Better no burn than one in a drive nobody chose.
+    let path = held.as_ref().and_then(|s| s.drives.iter().find(|d| !id.is_empty() && d.id == id)).map(|d| d.key.clone());
+    path.filter(|p| p.starts_with("IOService:")).map(Some).ok_or_else(|| format!("接了多台光驱，但无法确定 {id} 在哪一台里。请只保留要用的光驱再试"))
+}
+
+/// drutil's number for the drive holding disc `id`; None with one drive.
+fn drutil_index(id: &str) -> Result<Option<usize>, String> {
+    let Some(path) = burner_path(id)? else { return Ok(None) };
+    let held = SEVERAL.lock().unwrap_or_else(|e| e.into_inner());
+    let at = held.as_ref().and_then(|s| s.order.iter().position(|p| *p == path));
+    at.map(|i| Some(i + 1)).ok_or_else(|| format!("找不到光驱 {id}"))
 }
 
 /// Lists the drives. `force` asks the drive about the disc even when it is the one already
 /// known: only a user's own refresh or the end of a job is worth that.
 pub fn list(force: bool) -> Vec<OpticalDriveInfo> {
     let media = registry_media();
+    let attached = attached();
+    if attached.len() > 1 {
+        return list_several(&attached, media, force);
+    }
+    let mut v = list_one(media, force);
+    if let [only] = attached.as_slice() {
+        for d in &mut v {
+            d.key = only.path.clone();
+        }
+    }
+    v
+}
+
+fn list_one(media: Vec<RegistryMedia>, force: bool) -> Vec<OpticalDriveInfo> {
     let key = registry_media_key(&media);
     if !key.is_empty() && !force {
         if let Some(c) = cached(&key) {
@@ -664,7 +868,7 @@ pub fn list(force: bool) -> Vec<OpticalDriveInfo> {
         }
     }
     let began = Instant::now();
-    let found = probe();
+    let found: Vec<OpticalDriveInfo> = probe(None).into_iter().collect();
     // The registry has a disc but drutil saw none, or did not answer: the system is still
     // reading it (the filesystem probes come after the kernel has matched the disc, and they
     // wait on the same drive). Show the disc as being read rather than no drive at all.
@@ -701,14 +905,15 @@ fn cached(key: &str) -> Option<OpticalDriveInfo> {
     Some(c.info.clone())
 }
 
-fn probe() -> Vec<OpticalDriveInfo> {
-    let Some(out) = drutil(&["status"]) else { return Vec::new() };
+/// Asks a drive about itself and its disc: `which` is its number in drutil's list, None for the only one.
+fn probe(which: Option<usize>) -> Option<OpticalDriveInfo> {
+    let out = drutil_status(which, &[])?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut drive = parse_drutil(&text);
     let reported_max = parse_speed_multiplier(&field(&text, "Max Write")).or_else(|| parse_speed_multiplier(&field(&text, "Cur Write")));
     if let Some(ref mut d) = drive {
         if d.media_present && (d.is_blank || is_rewritable(&d.media_type)) {
-            if let Some(xml) = status_xml(&text) {
+            if let Some(xml) = status_xml(&text, which) {
                 let (xml_speeds, xml_max) = parse_burn_speeds_xml(&xml);
                 // The framework's own flag, in case the text it printed was in another
                 // language than the one this parser reads.
@@ -727,7 +932,7 @@ fn probe() -> Vec<OpticalDriveInfo> {
             }
         }
     }
-    drive.into_iter().collect()
+    drive
 }
 
 #[cfg(test)]
@@ -949,6 +1154,38 @@ mod tests {
         assert_eq!(synth[0].media_type, "DVD+RW");
         assert_eq!(synth[0].vendor, "HL-DT-ST");
         assert_eq!(synth[0].product, "DVDRAM GUD1N");
+    }
+
+    /// `hdiutil burn -list` as macOS 27 prints it for the GUD1N, and a second drive after it.
+    #[test]
+    fn the_burner_list_names_each_drive_and_its_path() {
+        let t = "HL-DT-ST DVDRAM GUD1N via USB (DRDeviceSupportLevelUnsupported)\n\tIOService:/a/USB2.0 Hub@1/IODVDServices\t\nPIONEER BD-RW   BDR-XD07 via USB (DRDeviceSupportLevelUnsupported)\n\tIOService:/b/IOBDServices\t\n";
+        let b = parse_burners(t);
+        assert_eq!(b.len(), 2);
+        assert_eq!((b[0].name.as_str(), b[0].path.as_str()), ("HL-DT-ST DVDRAM GUD1N", "IOService:/a/USB2.0 Hub@1/IODVDServices"));
+        assert_eq!((b[1].name.as_str(), b[1].path.as_str()), ("PIONEER BD-RW BDR-XD07", "IOService:/b/IOBDServices"));
+        assert!(parse_burners("").is_empty());
+    }
+
+    /// Two drives keep their own identity through a swap of discs, two of one model included.
+    #[test]
+    fn each_drive_keeps_its_path_whatever_disc_is_in_it() {
+        let drive = |product: &str, id: &str| OpticalDriveInfo { id: id.into(), vendor: "HL-DT-ST".into(), product: product.into(), ..Default::default() };
+        let burner = |product: &str, path: &str| Burner { name: format!("HL-DT-ST {product}"), path: path.into() };
+        let nothing = |_: &str| None;
+
+        // Different models are told apart by name even in another order.
+        let burners = [burner("A", "pa"), burner("B", "pb")];
+        assert_eq!(match_burners(&[drive("B", ""), drive("A", "")], &burners, nothing), ["pb", "pa"]);
+
+        // One model twice: by drutil's order, unless the disc itself says otherwise.
+        let twins = [burner("A", "p1"), burner("A", "p2")];
+        assert_eq!(match_burners(&[drive("A", ""), drive("A", "disk9")], &twins, nothing), ["p1", "p2"]);
+        let disc = |id: &str| (id == "disk9").then(|| "p1".to_string());
+        assert_eq!(match_burners(&[drive("A", ""), drive("A", "disk9")], &twins, disc), ["p2", "p1"]);
+
+        // A drive nobody lists is left without one rather than given another's.
+        assert_eq!(match_burners(&[drive("C", "")], &twins, nothing), [""]);
     }
 
     #[test]

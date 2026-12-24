@@ -26,14 +26,15 @@ interface PresetButtonSpec {
 }
 
 interface VisibleWhenRule {
-  field: string
+  field?: string
   equals?: unknown
   notEquals?: unknown
   in?: unknown[]
+  all?: VisibleWhenRule[]
 }
 
 interface UiControlSpec {
-  type: 'toggle' | 'segmented' | 'select' | 'slider' | 'vec2' | 'presetButtons'
+  type: 'heading' | 'toggle' | 'segmented' | 'select' | 'slider' | 'vec2' | 'presetButtons'
   field: string
   label: string
   labelZh?: string
@@ -77,15 +78,21 @@ function defaultOfField(allControls: UiControlSpec[], field: string): unknown {
   return allControls.find((x) => x.field === field)?.default
 }
 
-function isControlVisible(c: UiControlSpec, allControls: UiControlSpec[]): boolean {
-  const rule = c.visibleWhen
-  if (!rule) return true
+function evalRule(rule: VisibleWhenRule, allControls: UiControlSpec[]): boolean {
+  if (Array.isArray(rule.all) && rule.all.length > 0) {
+    return rule.all.every((sub) => evalRule(sub, allControls))
+  }
+  if (!rule.field) return true
   const raw = props.target[rule.field]
   const cur = raw !== undefined ? raw : defaultOfField(allControls, rule.field)
   if (rule.equals !== undefined && cur !== rule.equals) return false
   if (rule.notEquals !== undefined && cur === rule.notEquals) return false
   if (Array.isArray(rule.in) && !rule.in.includes(cur)) return false
   return true
+}
+
+function isControlVisible(c: UiControlSpec, allControls: UiControlSpec[]): boolean {
+  return c.visibleWhen ? evalRule(c.visibleWhen, allControls) : true
 }
 
 function readValue(c: UiControlSpec): unknown {
@@ -167,7 +174,20 @@ function isPresetActive(btn: PresetButtonSpec, allControls: UiControlSpec[]): bo
     <div class="plugin-ui-panel">
       <template v-for="ctrl in (panel.controls as unknown as UiControlSpec[])" :key="ctrl.field">
         <template v-if="isControlVisible(ctrl, panel.controls as unknown as UiControlSpec[])">
-          <div v-if="ctrl.type === 'toggle'" class="row plugin-ui-row">
+          <div v-if="ctrl.type === 'heading'" class="row plugin-ui-heading">
+            <span class="grow small plugin-ui-heading-label">{{ pickText(ctrl.label, ctrl.labelZh) }}</span>
+            <span
+              v-if="pickText(ctrl.help, ctrl.helpZh)"
+              class="muted info-tip"
+              tabindex="0"
+              :aria-label="pickText(ctrl.help, ctrl.helpZh)"
+              :data-tooltip="pickText(ctrl.help, ctrl.helpZh)"
+            >
+              <UiIcon :path="mdiInformationOutline" :size="15" />
+            </span>
+          </div>
+
+          <div v-else-if="ctrl.type === 'toggle'" class="row plugin-ui-row">
             <span class="grow small muted">{{ pickText(ctrl.label, ctrl.labelZh) }}</span>
             <span
               v-if="pickText(ctrl.help, ctrl.helpZh)"
@@ -202,6 +222,7 @@ function isPresetActive(btn: PresetButtonSpec, allControls: UiControlSpec[]): bo
             <UiSegmented
               :model-value="encodeOption(readValue(ctrl))"
               :options="selectOptionsOf(ctrl)"
+              :disabled="disabled"
               @update:model-value="updateField(ctrl.field, decodeOption(ctrl, $event))"
             />
           </div>
@@ -223,6 +244,7 @@ function isPresetActive(btn: PresetButtonSpec, allControls: UiControlSpec[]): bo
               :model-value="encodeOption(readValue(ctrl))"
               :label="pickText(ctrl.label, ctrl.labelZh)"
               :options="selectOptionsOf(ctrl)"
+              :disabled="disabled"
               @update:model-value="updateField(ctrl.field, decodeOption(ctrl, $event))"
             />
           </div>
@@ -234,6 +256,7 @@ function isPresetActive(btn: PresetButtonSpec, allControls: UiControlSpec[]): bo
             :min="ctrl.min ?? 0"
             :max="ctrl.max ?? 10"
             :step="ctrl.step ?? 0.1"
+            :disabled="disabled"
             :format="(v: number) => formatSlider(ctrl, v)"
             @pointerdown="emit('edit')"
             @update:model-value="updateContinuousField(ctrl.field, $event)"
@@ -303,6 +326,19 @@ function isPresetActive(btn: PresetButtonSpec, allControls: UiControlSpec[]): bo
   flex-direction: row;
   align-items: center;
   gap: 8px;
+}
+.plugin-ui-heading {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding-top: 8px;
+  margin-top: 4px;
+  border-top: 1px solid var(--oc-border-muted);
+}
+.plugin-ui-heading-label {
+  font-weight: 600;
+  color: var(--oc-fg-default);
 }
 .plugin-preset-row {
   display: flex;

@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/POPCORNBOOM/Discratcher/issues?q=label%3Acalibration"><img src="https://raw.githubusercontent.com/POPCORNBOOM/Discratcher/catalog/library.en.svg" alt="Calibration library: number of calibrations, contributors and last update" width="420"></a>
+  <a href="https://github.com/POPCORNBOOM/Discratcher/issues?q=label%3Acalibration"><img src="https://raw.githubusercontent.com/POPCORNBOOM/Discratcher/catalog/library.en.svg" alt="Calibration library: number of calibrations, contributors and last update" width="480"></a>
 </p>
 
 <p align="center">
@@ -27,6 +27,13 @@
 </p>
 <p align="center">
   <sub>Left: the preview in the app. Right: the result after a single automatic calibration.</sub>
+</p>
+
+<p align="center">
+  <a href="https://www.bilibili.com/video/BV19i1BzwECE/"><img src="docs/video-cover.webp" alt="Watch the introduction on Bilibili" width="640"></a>
+</p>
+<p align="center">
+  <sub>▶ Click to watch the introduction (Bilibili, in Chinese, 4:35)</sub>
 </p>
 
 <p align="center">
@@ -83,6 +90,20 @@ The core logic does not depend on a window framework, and drive access is implem
 2. Pick an image and press burn.
 3. If your disc is not listed, calibrate it once (this uses up a disc), then share the result.
 4. For 3D models or colour pictures: open Designer (experimental), start a new design, add models or pictures, and burn (DVD only).
+
+With more than one drive attached, a drive picker appears on the page, and your choice is remembered.
+
+## More from the designer
+
+- **Video**: add an MP4, MOV or WebM, and the part you pick plays as the disc is tilted (in grey).
+- **Depth**: select a picture and press "Give it depth"; it is raised into a relief that turns about its upright as the disc is tilted. The first use installs a depth model of about 95 MB. Pictures are worked on locally.
+- **Export a render**: save the burned look, the design, or both together as a PNG of 1024 to 4096 px, or as a frame sequence across the tilt.
+
+## Let an AI assistant help design (MCP)
+
+Turn it on in Settings > AI and models, press "Copy settings", and paste them into an assistant that speaks MCP (Claude Code, Cursor and others). It can read the open design, add and adjust pictures, videos, models and text, and look at renders. Every change shows at once and can be undone.
+
+It cannot burn, erase, eject or calibrate: burning always takes you pressing the button. The server listens on this computer only, needs a token, and is off by default. Renders and the design's contents are sent to the assistant you connect.
 
 ## Updates
 
@@ -147,6 +168,7 @@ Reference open-source (`GPL-3.0-or-later`) companion plugins:
 | --- | --- |
 | [`discratcher-holo-solver-plugin`](https://github.com/whoiswei114514/discratcher-holo-solver-plugin) | Joint multi-frame sequence solver, Uniform & Adaptive Hogel, radial strips, advisor & headless preview |
 | [`discratcher-win-burner-plugin`](https://github.com/whoiswei114514/discratcher-win-burner-plugin) | Windows direct-SCSI DVD-R DAO burn backend |
+| [`discratcher-calibration-enhancer`](https://github.com/whoiswei114514/discratcher-calibration-enhancer) | Calibration enhancer: toggleable angle correction, outlier filtering, geometry/twist trim & burn safeguards |
 | [`discratcher-mcp-plugin`](https://github.com/whoiswei114514/discratcher-mcp-plugin) | MCP server for AI agent automation & plugin management |
 | [`discratcher-blender-bridge`](https://github.com/whoiswei114514/discratcher-blender-bridge) | Blender add-on, `.blend` importer & live scene sync |
 | [`discratcher-koikatsu-bridge`](https://github.com/whoiswei114514/discratcher-koikatsu-bridge) | Koikatsu Sunshine (`CharaStudio`) BepInEx sequence bridge |

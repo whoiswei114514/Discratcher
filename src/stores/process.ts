@@ -8,6 +8,7 @@ import { useEta } from '../eta'
 import { burnSeconds, COMPOSE_SECONDS, isCd } from '../etaModel'
 import { driveScope, learnedSeconds, recordRun } from '../timings'
 import { notifySuccess } from '../notices'
+import { countForStar } from '../starPrompt'
 import { removeTask, setTask } from '../tasks'
 import type { BurnProgress, CarveProgress, DiscGeometryPreset } from '../types'
 import type { HoloMode } from '../holo/scene'
@@ -73,6 +74,8 @@ export interface ProcessRequest {
   note: Text
   /** Touches the disc: waits on the page until the user presses 开始刻录. */
   writes: boolean
+  /** Counts towards the star prompt without writing a disc: measuring a calibration disc. */
+  counts?: boolean
   /** What to do instead of walking away when this fails, when that can still help: one
    *  offer for the whole job, or one per step that failed. */
   redo?: ProcessRedo | ((failedStep: number) => ProcessRedo | undefined)
@@ -278,6 +281,8 @@ export const useProcess = defineStore('process', () => {
   function openBurn(plan: BurnPlan) {
     let path = ''
     let overwriteId: string | undefined
+    /** The drive the user saw when pressing Start: no other one may be written to. */
+    let driveKey = ''
     // In-place overwrites use a single write step. A separate erase starts the same
     // backend call early and hands it to the write step when the phase changes.
     let burning: Promise<unknown> | null = null
@@ -286,6 +291,7 @@ export const useProcess = defineStore('process', () => {
         const p = (async () => {
           // Again at the write: the disc may have been changed while the image was made.
           checkFamily(plan)
+          if (s.drive?.key !== driveKey) throw t('process.driveChanged')
           if (!(await confirmMid(plan.mid, s.drive?.mediaId))) throw t('burn.midDeclined')
           return call('burn_iso_to_drive', { driveId: s.drive!.id, isoPath: path, speed: burnSettings.speed, verify: burnSettings.verify, overwriteId })
         })().catch((e) => {
@@ -322,6 +328,7 @@ export const useProcess = defineStore('process', () => {
       run: async (ctx) => {
         // Before minutes of making an image for the wrong disc.
         checkFamily(plan)
+        if (s.drive?.key !== driveKey) throw t('process.driveChanged')
         if (s.drive?.overwriteId !== overwriteId) throw t('process.discReplaced')
         if (!(await confirmMid(plan.mid, s.drive?.mediaId))) throw t('burn.midDeclined')
         path = await call<string>('cache_iso_path', { name: plan.fileName })
@@ -340,6 +347,7 @@ export const useProcess = defineStore('process', () => {
     const restep = async () => {
       // Keep the disc the user saw when pressing Start or Retry, not a replacement.
       overwriteId = s.drive?.overwriteId
+      driveKey = s.drive?.key ?? ''
       await s.refreshDrives(true)
       const now = stepsFor()
       return { steps: now, writeStep: now.indexOf(writeStep) }
@@ -470,6 +478,7 @@ export const useProcess = defineStore('process', () => {
         drive: captureDrive(s.drive),
       })
       if (burned.value) req.onBurned?.()
+      if (wrote || req.counts) countForStar()
       req.onDone?.()
     } else if (stopping.value && !req.steps[stepIndex.value]?.dangerous?.()) {
       // Stopped while nothing was being written: a cancel, whatever ran before it.
@@ -532,6 +541,7 @@ export const useProcess = defineStore('process', () => {
 
   function listen() {
     on<CarveProgress>('carve://progress', (p) => report(p.percent))
+    on<number>('job://progress', (p) => report(p))
     on<BurnProgress>('burn://progress', (p) => {
       // The first word from the write ends the erase step; the picture only follows the
       // write step, so nothing the erase reports can reveal it.

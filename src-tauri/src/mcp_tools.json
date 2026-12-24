@@ -1,0 +1,461 @@
+[
+ {
+  "name": "get_design",
+  "title": "Read the design",
+  "description": "The design open in the app: name, whether it is saved, disc size, the usable ring in mm, which view group is shown, and the whole scene as JSON with every item's id and settings. Call this first.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "get_setup",
+  "title": "Read drives and calibration",
+  "description": "The drives attached, the disc in each, and the calibration chosen. For information: nothing here can be changed.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "new_design",
+  "title": "Start a new design",
+  "description": "Start an empty design in the app. Refused when the design open has unsaved changes: ask the person to save or close it first.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string",
+     "description": "Its name."
+    },
+    "discSizeCm": {
+     "type": "integer",
+     "description": "Disc size.",
+     "enum": [
+      12,
+      8
+     ]
+    }
+   },
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "add_item",
+  "title": "Add a picture, video, model or text",
+  "description": "Add one item on top of a view group and return its id and settings. Pictures, videos and models are read from absolute paths on this computer.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "kind": {
+     "type": "string",
+     "description": "What to add. A video becomes a grey tilt animation.",
+     "enum": [
+      "picture",
+      "video",
+      "model",
+      "text"
+     ]
+    },
+    "path": {
+     "type": "string",
+     "description": "Absolute path: PNG, JPEG, WebP, BMP or TIFF; MP4, MOV or WebM; OBJ, GLB or glTF."
+    },
+    "words": {
+     "type": "object",
+     "description": "For text: what it says and how it is drawn.",
+     "properties": {
+      "text": {
+       "type": "string",
+       "description": "The words, one line."
+      },
+      "font": {
+       "type": "string",
+       "description": "Typeface.",
+       "enum": [
+        "sans",
+        "serif",
+        "mono"
+       ]
+      },
+      "outline": {
+       "type": "number",
+       "description": "Outline width as a share of the letter height, 0 to 0.3."
+      },
+      "color": {
+       "type": "string",
+       "description": "Letter colour as #RRGGBB, shown when `colour` is true."
+      },
+      "outlineColor": {
+       "type": "string",
+       "description": "Outline colour as #RRGGBB."
+      }
+     },
+     "required": [
+      "text"
+     ]
+    },
+    "place": {
+     "type": "object",
+     "description": "For text: where it goes and how big it is.",
+     "properties": {
+      "sizeMm": {
+       "type": "number",
+       "description": "Letter height, mm."
+      },
+      "radiusMm": {
+       "type": "number",
+       "description": "Bend along a circle of this radius about the disc's centre; 0 is straight."
+      },
+      "deg": {
+       "type": "number",
+       "description": "Straight: its turn, clockwise. Bent: the angle its middle is at, 0 at the top, clockwise."
+      },
+      "inward": {
+       "type": "boolean",
+       "description": "Bent: letters' tops face the centre."
+      }
+     }
+    },
+    "video": {
+     "type": "object",
+     "description": "For a video: which part of it to take.",
+     "properties": {
+      "startS": {
+       "type": "number",
+       "description": "From, seconds."
+      },
+      "endS": {
+       "type": "number",
+       "description": "To, seconds."
+      },
+      "frames": {
+       "type": "integer",
+       "description": "How many frames, evenly spaced. Default 40, one for every tilt solved, or as many as the part holds.",
+       "minimum": 2,
+       "maximum": 40
+      }
+     }
+    },
+    "set": {
+     "type": "object",
+     "description": "Settings to give it over the defaults, as in the scene: x, y, size, rotationDeg, colour, contrast, brightness, invert for a picture; positionMm, rotationDeg, scaleMm, mode, tiltDeg, style for a model."
+    },
+    "group": {
+     "type": "string",
+     "description": "The view group to add to, by id. Default: the one shown."
+    }
+   },
+   "required": [
+    "kind"
+   ],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "update_item",
+  "title": "Change an item",
+  "description": "Change settings of one item; what is not named stays. For a text, `words` and `place` draw it again.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "The item's id."
+    },
+    "set": {
+     "type": "object",
+     "description": "Settings to change, as in the scene."
+    },
+    "words": {
+     "type": "object",
+     "description": "For text: what to change about the words.",
+     "properties": {
+      "text": {
+       "type": "string",
+       "description": "The words, one line."
+      },
+      "font": {
+       "type": "string",
+       "description": "Typeface.",
+       "enum": [
+        "sans",
+        "serif",
+        "mono"
+       ]
+      },
+      "outline": {
+       "type": "number",
+       "description": "Outline width as a share of the letter height, 0 to 0.3."
+      },
+      "color": {
+       "type": "string",
+       "description": "Letter colour as #RRGGBB, shown when `colour` is true."
+      },
+      "outlineColor": {
+       "type": "string",
+       "description": "Outline colour as #RRGGBB."
+      }
+     }
+    },
+    "place": {
+     "type": "object",
+     "description": "For text: where it goes and how big it is.",
+     "properties": {
+      "sizeMm": {
+       "type": "number",
+       "description": "Letter height, mm."
+      },
+      "radiusMm": {
+       "type": "number",
+       "description": "Bend along a circle of this radius about the disc's centre; 0 is straight."
+      },
+      "deg": {
+       "type": "number",
+       "description": "Straight: its turn, clockwise. Bent: the angle its middle is at, 0 at the top, clockwise."
+      },
+      "inward": {
+       "type": "boolean",
+       "description": "Bent: letters' tops face the centre."
+      }
+     }
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "remove_items",
+  "title": "Remove items",
+  "description": "Take items out of the design. Their files are left alone, and the person can undo it.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "ids": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "minItems": 1,
+     "description": "The items' ids."
+    }
+   },
+   "required": [
+    "ids"
+   ],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "set_design",
+  "title": "Replace the whole scene",
+  "description": "Replace the scene with the one given, as one step the person can undo. For changes the other tools do not cover: view groups, crops, the lamp, the order of items. Take the scene from `get_design`, change it and give all of it back; what is left out is removed.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "scene": {
+     "type": "object",
+     "description": "The whole scene, in the form `get_design` gives."
+    }
+   },
+   "required": [
+    "scene"
+   ],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "make_parallax",
+  "title": "Give a picture depth",
+  "description": "Estimate the depth of a still picture and make it a grey tilt animation: the picture, raised into a relief, turns about the upright as the disc tilts. Works best on photos with a clear subject. Needs the depth model, which only the person can install.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "The picture's id."
+    },
+    "angleDeg": {
+     "type": "number",
+     "description": "How far the relief turns over the whole tilt, degrees. Default 15; past about 30 the parts never pictured look drawn out.",
+     "minimum": 1,
+     "maximum": 60
+    },
+    "focus": {
+     "type": "number",
+     "description": "How near the part is that stays still: 0 the farthest, 1 the nearest. Default 0.5.",
+     "minimum": 0,
+     "maximum": 1
+    },
+    "frames": {
+     "type": "integer",
+     "description": "How many views across the turn. Default 40, one for every tilt solved.",
+     "minimum": 3,
+     "maximum": 40
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "undo",
+  "title": "Undo",
+  "description": "Take back the last change to the design, whoever made it.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "render",
+  "title": "Look at the design",
+  "description": "Render the disc and return it as an image, or several across the tilt. Waits for the design to be solved.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "look": {
+     "type": "string",
+     "description": "`design`: the design as drawn. `simulated`: the solved disc as it would be seen. Default simulated.",
+     "enum": [
+      "design",
+      "simulated"
+     ]
+    },
+    "group": {
+     "type": "string",
+     "description": "The view group to look at, by id. Default: the one the person is on."
+    },
+    "tiltDeg": {
+     "type": "number",
+     "description": "Simulated: tilt the disc this far, degrees, negative to the left.",
+     "minimum": -30,
+     "maximum": 30
+    },
+    "size": {
+     "type": "integer",
+     "description": "Side in pixels. Default 640.",
+     "minimum": 128,
+     "maximum": 1536
+    },
+    "frames": {
+     "type": "integer",
+     "description": "Simulated: this many images evenly across the design's tilt, instead of one.",
+     "minimum": 2,
+     "maximum": 8
+    }
+   },
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "export_render",
+  "title": "Render to files",
+  "description": "Render the disc at a high resolution to PNG files with a clear background, in the app's own folder, and return their paths. With `frames`, a numbered sequence across the tilt.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "look": {
+     "type": "string",
+     "description": "`design`: the design as drawn. `simulated`: the solved disc as it would be seen. Default simulated.",
+     "enum": [
+      "design",
+      "simulated"
+     ]
+    },
+    "group": {
+     "type": "string",
+     "description": "The view group to look at, by id. Default: the one the person is on."
+    },
+    "tiltDeg": {
+     "type": "number",
+     "description": "Simulated: tilt the disc this far, degrees, negative to the left.",
+     "minimum": -30,
+     "maximum": 30
+    },
+    "size": {
+     "type": "integer",
+     "description": "Side in pixels. Default 2048.",
+     "minimum": 256,
+     "maximum": 4096
+    },
+    "frames": {
+     "type": "integer",
+     "description": "Simulated: a sequence of this many frames.",
+     "minimum": 2,
+     "maximum": 120
+    }
+   },
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ }
+]

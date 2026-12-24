@@ -61,5 +61,11 @@ Text on the disc and naming the disc come from colorfulLCAT3's pull request #116
 The text was reimplemented here as a picture the app draws, bent along an arc by
 the rings pictures already use.
 
+Giving a picture depth runs Depth Anything V2 Small, by Lihe Yang and others
+(Apache-2.0): https://github.com/DepthAnything/Depth-Anything-V2
+It is not part of this program: the user installs it, as the ONNX file published
+at https://huggingface.co/onnx-community/depth-anything-v2-small
+It is run with tract (Apache-2.0 or MIT): https://github.com/sonos/tract
+
 The source code of Discratcher and of these changes is available at
 https://github.com/POPCORNBOOM/Discratcher

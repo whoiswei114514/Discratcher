@@ -240,7 +240,9 @@ Any enabled plugin can inject controls into Discratcher's Holo Designer UI slots
   - `"animation"` — inside Animation/Sequence Settings (patches selected sequence `HoloImage`s)
   - `"picture"` — inside Picture/Image Settings (patches selected still `HoloImage`s)
   - `"sceneLighting"` — inside Scene Lighting Settings (patches `lampMm`, `distanceMm`, or custom scene-level fields such as `eyeOffsetMm` / `fiducial`)
+  - `"calibration"` — inside Calibration Advanced settings (`CalibrateView.vue`, patches persisted `discratcher.calibration.pluginOptions` passed to `calibrationHook`)
 - **Control `type` values**:
+  - `"heading"` (section divider + title, optional `help` tooltip; used for grouping controls inside a panel)
   - `"toggle"` (`boolean`)
   - `"segmented"` (`options: [{ value, label, labelZh?, help?, helpZh? }]`)
   - `"select"` (`options: [{ value, label, labelZh?, help?, helpZh? }]`)
@@ -248,8 +250,28 @@ Any enabled plugin can inject controls into Discratcher's Holo Designer UI slots
   - `"vec2"` (`[number, number]`, renders X / Y sliders)
   - `"presetButtons"` (`buttons: [{ id, label, labelZh?, patch: {...} }]`)
 - **Conditional visibility**:
-  - `"visibleWhen": { "field": "<key>", "equals"?: ..., "notEquals"?: ..., "in"?: [...] }` evaluates against the live item/scene value or that control's `default`.
-  - **Single-field constraint**: `VisibleWhenRule` evaluates **one field only** (it does not support cross-field compound `AND` conditions). Controls tied to an outer mode selector (for example, showing only for specific `multiplex` modes) should gate directly on that outer field rather than chaining onto another conditional sub-field, so they do not stay visible when switching back.
+  - `"visibleWhen": { "field": "<key>", "equals"?: ..., "notEquals"?: ..., "in"?: [...], "all"?: [...] }` evaluates against the live item/scene/option value or that control's `default`. `all` combines nested rules with logical AND.
+
+### C2. `calibrationHook` (Pre-Burn & Post-Measure Calibration Extension)
+
+Plugins declaring `calibrationHook` can adjust calibration burn defaults/margins before burning (`prepareBurn`) and post-process/refit `(result, points, options)` after measurement (`postMeasure`, e.g., custom angle correction smoothing, outlier rejection, twist/geometry trim):
+
+```json
+"calibrationHook": {
+  "priority": 100,
+  "platforms": ["windows", "macos", "linux"],
+  "command": {
+    "windows": ["${pluginDir}/my-calib.exe", "hook"],
+    "unix": ["${pluginDir}/my-calib", "hook"]
+  },
+  "supports": ["prepareBurn", "postMeasure"]
+}
+```
+
+- Receives one JSON line on **stdin** (`DISCRATCHER_CALIBRATION_STAGE` set to `prepareBurn` or `postMeasure`) and prints one JSON line `{ "ok": true, ... }` on **stdout** within 30 seconds.
+- On `postMeasure`, Discratcher re-validates returned `preset` via `Spiral::new`, `calib::correction::check`, and `disc_check::spec_problem` before accepting it.
+- Returning `"skipAutoAngleCorrection": true` with an empty `angleCorrection` persists an opt-out in `preset-meta.json` (and on the calibration record) so `correct_from_records` never silently re-adds the curve.
+- Retroactive preset tooling can also use `GET /calibrations` and `POST /presets/save` on the Local HTTP Bridge (emitting `bridge://presets-changed` to refresh the UI).
 - **`mcp`**: Optional Schema v1 JSON object for declarative MCP tool/parameter/resource discovery; preserved verbatim in `GET /plugins` so MCP servers (such as `discratcher-mcp-plugin`) require zero merges when plugins change.
 - **Lossless Extension Field Persistence**:
   - Any unknown custom keys added by plugins on `HoloScene`, positions, or items are preserved end-to-end across `design.json` save/open, template save/open, undo/redo (using Vue-Proxy-safe `clonePlain`), live sync, `holoSolver` RPC, and Local HTTP Bridge commands.
@@ -430,6 +452,7 @@ All five companion plugins are maintained independently under SPDX-compatible li
 | --- | --- | --- |
 | [`discratcher-holo-solver-plugin`](https://github.com/whoiswei114514/discratcher-holo-solver-plugin) | `holoSolver`, `uiPanels`, `mcp` | Joint multi-frame sequence solver, Uniform & Adaptive Hogel, radial strips, spin solving, optical advisor & headless preview |
 | [`discratcher-win-burner-plugin`](https://github.com/whoiswei114514/discratcher-win-burner-plugin) | `burnBackend`, `mcp` | Windows direct-SCSI DVD-R DAO burner (aligned buffers, volume locking, `0x5C` buffer gating, `2,295,104` sector cap) |
+| [`discratcher-calibration-enhancer`](https://github.com/whoiswei114514/discratcher-calibration-enhancer) | `calibrationHook`, `uiPanels`, `customActions`, `mcp` | Toggleable angle correction tuning (`auto`/`force`/`off`, kernel/MAD outlier filter), manual twist & geometry trim, burn safeguards, and retroactive preset refitting |
 | [`discratcher-mcp-plugin`](https://github.com/whoiswei114514/discratcher-mcp-plugin) | `actions.custom`, Local Bridge | Model Context Protocol (MCP) server with zero-merge dynamic discovery of plugin-declared tools, parameters, and resources |
 | [`discratcher-blender-bridge`](https://github.com/whoiswei114514/discratcher-blender-bridge) | `hostApp`, `fileImporters`, `mcp`, Local Bridge | Blender add-on, `.blend` importer & live scene sync |
 | [`discratcher-koikatsu-bridge`](https://github.com/whoiswei114514/discratcher-koikatsu-bridge) | `hostApp`, `mcp`, Local Bridge | Koikatsu Sunshine (`CharaStudio`) BepInEx turntable / sequence export bridge |

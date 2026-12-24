@@ -24,6 +24,14 @@
         <UiSlider v-model="reads" :label="t('cal.reads')" :min="16" :max="60" :step="4" :disabled="level !== 'custom'" :format="String" :ends="[t('cal.faster'), t('cal.finer')]" />
         <UiSlider v-model="lo" :label="t('cal.lo')" :min="1" :max="10" :step="1" :disabled="level !== 'custom'" :format="(v) => `${v}%`" />
         <UiSlider v-model="hi" :label="t('cal.hi')" :min="80" :max="98" :step="1" :disabled="level !== 'custom'" :format="(v) => `${v}%`" />
+        <PluginUiPanels
+          v-if="hasCalibrationPanels"
+          :panels="s.uiPanels"
+          slot="calibration"
+          :target="calibPluginOpts"
+          :disabled="!!s.job"
+          @patch="patchCalibPluginOpts"
+        />
       </UiAdvanced>
 
     </div>
@@ -32,13 +40,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { call, CANCELLED, isMock, mockDev, on } from '../api'
 import { calibrationSeconds, CalibrationPlan, CD_MEASURE_FACTOR, isCd, REFERENCE_SHARE } from '../etaModel'
 import { driveScope, learnedSeconds } from '../timings'
 import { captureDrive, recordDiag, recordFailure } from '../diag'
 import { t } from '../i18n'
 import DrivePicker from '../components/DrivePicker.vue'
+import PluginUiPanels from '../components/PluginUiPanels.vue'
 import UiAdvanced from '../components/UiAdvanced.vue'
 import UiButton from '../components/UiButton.vue'
 import UiSegmented from '../components/UiSegmented.vue'
@@ -59,11 +68,65 @@ const CHECK_SECONDS = 20
 
 const s = useStudio()
 const p = useProcess()
+const CALIB_PLUGIN_OPTS_KEY = 'discratcher.calibration.pluginOptions'
+interface CalibrationPrepareOut {
+  ok: boolean
+  imageSectors?: number | null
+  burnSpeed?: number | null
+  burnVerify?: boolean | null
+  notes?: string[]
+}
+interface CalibrationPostMeasureOut {
+  ok: boolean
+  preset?: DiscGeometryPreset
+  suspect?: boolean
+  specProblem?: string | null
+  skipAutoAngleCorrection?: boolean
+  summary?: Record<string, unknown>
+}
+function loadCalibPluginOpts(): Record<string, unknown> {
+  try {
+    const raw = localStorage.getItem(CALIB_PLUGIN_OPTS_KEY)
+    const parsed = raw ? JSON.parse(raw) : {}
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+const calibPluginOpts = reactive<Record<string, unknown>>(loadCalibPluginOpts())
+const hasCalibrationPanels = computed(() =>
+  s.uiPanels.some((panel) => panel.slot === 'calibration' && Array.isArray(panel.controls) && panel.controls.length > 0),
+)
+watch(
+  () => s.uiPanels,
+  (panels) => {
+    for (const panel of panels) {
+      if (panel.slot !== 'calibration' || !Array.isArray(panel.controls)) continue
+      for (const ctrl of panel.controls) {
+        const field = typeof ctrl.field === 'string' ? ctrl.field : ''
+        if (!field || field.startsWith('_')) continue
+        if (calibPluginOpts[field] === undefined && ctrl.default !== undefined) {
+          calibPluginOpts[field] = ctrl.default
+        }
+      }
+    }
+  },
+  { immediate: true },
+)
+function patchCalibPluginOpts(patch: Record<string, unknown>) {
+  Object.assign(calibPluginOpts, patch)
+  try {
+    localStorage.setItem(CALIB_PLUGIN_OPTS_KEY, JSON.stringify({ ...calibPluginOpts }))
+  } catch {
+    // Storage unavailable; options still apply for this session.
+  }
+}
+
 const rungs = ref(56)
 const reads = ref(40)
 const lo = ref(2)
 const hi = ref(96)
-async function record(entry: Omit<CalibrationRecord, 'id' | 'durationSeconds' | 'startedAt' | 'rungsMeasured' | 'points' | 'rungs' | 'reads' | 'rangePct'>, began: Date) {
+async function record(entry: Omit<CalibrationRecord, 'id' | 'durationSeconds' | 'startedAt' | 'rungsMeasured' | 'points' | 'rungs' | 'reads' | 'rangePct'> & { skipAutoAngleCorrection?: boolean }, began: Date) {
   const full: CalibrationRecord = {
     ...entry,
     id: `calibration-${began.getTime()}`,
@@ -264,7 +327,44 @@ const checkStep: ProcessStep = {
 const measureStep: ProcessStep = { label: () => t('cal.measureStep'), estimate: () => seconds.value, timing: measureTiming, run: measure }
 
 /** Burns a calibration disc, reads it back and measures it, in one job. */
-function burnCalibration() {
+async function burnCalibration() {
+  // Let an optional calibrationHook plugin adjust burn defaults or outer margin before opening the burn job.
+  let effectiveImageSectors = imageSectors.value
+  if (hasCalibrationPanels.value || s.hasPluginCapability('calibrationHook')) {
+    try {
+      const prepared = await call<CalibrationPrepareOut | null>('plugin_calibration_prepare', {
+        payload: {
+          stage: 'prepareBurn',
+          mediaType: mediaType.value,
+          imageSectors: imageSectors.value,
+          discSectors: discSectors.value,
+          rungs: rungs.value,
+          reads: reads.value,
+          rangePct: range.value,
+          burnSettings: { speed: p.burnSettings.speed, verify: p.burnSettings.verify },
+          options: { ...calibPluginOpts },
+        },
+      })
+      if (prepared) {
+        if (typeof prepared.burnSpeed === 'number' && Number.isFinite(prepared.burnSpeed) && prepared.burnSpeed > 0) {
+          p.burnSettings.speed = prepared.burnSpeed
+        }
+        if (typeof prepared.burnVerify === 'boolean') {
+          p.burnSettings.verify = prepared.burnVerify
+        }
+        if (typeof prepared.imageSectors === 'number' && Number.isFinite(prepared.imageSectors) && prepared.imageSectors > 0 && prepared.imageSectors <= imageSectors.value) {
+          const floored = Math.floor(prepared.imageSectors)
+          effectiveImageSectors = isCd(s.drive) ? floored : Math.floor(floored / 16) * 16
+        }
+        if (prepared.notes?.length) {
+          recordDiag('calibrate', 'pluginPrepareBurn', { notes: prepared.notes, effectiveImageSectors, burnSpeed: p.burnSettings.speed, burnVerify: p.burnSettings.verify })
+        }
+      }
+    } catch (e) {
+      notifyError(String(e))
+      recordFailure('calibrate', e, { phase: 'pluginPrepareBurn' })
+    }
+  }
   // The image is sized for the disc in the drive, so that disc is what it must be written to.
   let madeFor: DiscFamily | null = null
   p.openBurn({
@@ -275,7 +375,7 @@ function burnCalibration() {
     prepare: (outputPath) => {
       madeFor = isCd(s.drive) ? 'CD' : 'DVD'
       // Sized by disc-core for this disc and this platform's burner, never guessed here.
-      return call('generate_calibration_iso', { outputPath, totalSectors: imageSectors.value })
+      return call('generate_calibration_iso', { outputPath, totalSectors: effectiveImageSectors })
     },
     family: () => madeFor,
     doneMessage: () => t('cal.measureDone'),
@@ -292,8 +392,8 @@ function measureCalibration() {
   const redo = (failedStep: number) =>
     steps[failedStep] === measureStep
       ? { label: () => t('cal.remeasure'), note: () => t('cal.remeasureNote'), run: measureCalibration }
-      : { label: () => t('cal.reburn'), note: () => t('cal.reburnNote'), writes: true, run: burnCalibration }
-  p.open({ title: () => t('cal.title'), note: '', writes: false, doneMessage: () => t('cal.measureDone'), redo, steps })
+      : { label: () => t('cal.reburn'), note: () => t('cal.reburnNote'), writes: true, run: () => void burnCalibration() }
+  p.open({ title: () => t('cal.title'), note: '', writes: false, counts: true, doneMessage: () => t('cal.measureDone'), redo, steps })
 }
 
 /** The one button: decided the same way as the line above it, from the disc as it is now. */
@@ -324,7 +424,7 @@ async function decide() {
       })
     : null
   const a = actionFor(d, k)
-  if (a === 'burn' || a === 'erase') burnCalibration()
+  if (a === 'burn' || a === 'erase') await burnCalibration()
   else if (a === 'measure') measureCalibration()
   else {
     recordDiag('calibrate', 'refused', { action: a, found: k ?? 'none', drive: captureDrive(d) })
@@ -364,6 +464,29 @@ async function measure(step: StepContext) {
     else recordFailure('calibrate', e, { ...config, durationSeconds: elapsed() })
     throw e
   }
+  let skipAutoAngleCorrection = false
+  if (hasCalibrationPanels.value || s.hasPluginCapability('calibrationHook')) {
+    try {
+      const enhanced = await call<CalibrationPostMeasureOut | null>('plugin_calibration_post_measure', {
+        payload: {
+          stage: 'postMeasure',
+          result: r,
+          points,
+          options: { ...calibPluginOpts },
+        },
+      })
+      if (enhanced) {
+        if (enhanced.preset) r.preset = enhanced.preset
+        if (typeof enhanced.suspect === 'boolean') r.suspect = enhanced.suspect
+        if (enhanced.specProblem !== undefined) r.specProblem = enhanced.specProblem
+        skipAutoAngleCorrection = !!enhanced.skipAutoAngleCorrection
+        recordDiag('calibrate', 'pluginPostMeasure', enhanced.summary ?? {})
+      }
+    } catch (e) {
+      notifyError(String(e))
+      recordFailure('calibrate', e, { phase: 'pluginPostMeasure' })
+    }
+  }
   if (r.suspect) {
     await record({ ...about, status: 'suspect', message: t('cal.suspectMsg'), rmsDeg: r.cubicRmsDeg, preset: null }, began)
     recordFailure('calibrate', t('cal.suspectErr'), {
@@ -401,10 +524,10 @@ async function measure(step: StepContext) {
     driveModel: about.driveModel,
     createdAt: new Date().toISOString(),
   }
-  await call('save_preset', { preset })
+  await call('save_preset', { preset, skipAutoAngleCorrection })
   await s.refreshPresets()
   s.presetId = preset.id
-  await record({ ...about, status: 'success', message: '', rmsDeg: r.cubicRmsDeg, preset }, began)
+  await record({ ...about, status: 'success', message: '', rmsDeg: r.cubicRmsDeg, preset, ...(skipAutoAngleCorrection ? { skipAutoAngleCorrection: true } : {}) }, began)
   s.pendingCode = ''
   recordDiag('calibrate', 'done', {
     ...config,

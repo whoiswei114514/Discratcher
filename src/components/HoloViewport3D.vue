@@ -2073,12 +2073,9 @@ function readTarget(target: WebGLRenderTarget, px: number): HTMLCanvasElement {
   return out
 }
 
-/**
- * The disc face on, `px` square on nothing, upright as the current position is: as designed, with
- * what helps to edit it left out, and with `look`, as solved and seen. Null before the view is up.
- */
-function portraits(px: number, look: SimulatedLook | null): { design: HTMLCanvasElement; simulated: HTMLCanvasElement | null } | null {
-  if (!renderer || !scene) return null
+/** Draws off the screen, `px` square on nothing, with the screen's own drawing put back after. */
+function offscreen<T>(px: number, work: (shoot: (stage: Scene) => HTMLCanvasElement) => T): T {
+  const r = renderer!
   // Narrow, so that the disc is seen nearly flat, and framed to its rim.
   const fov = 12
   const cam = new PerspectiveCamera(fov, 1, 1, 8000)
@@ -2088,49 +2085,86 @@ function portraits(px: number, look: SimulatedLook | null): { design: HTMLCanvas
   // Each picture its own target: read back after a second render into the same multisampled
   // target, three hands over the first picture again.
   const shoot = (stage: Scene) => {
-    const target = new WebGLRenderTarget(px, px, { samples: 4, colorSpace: renderer!.outputColorSpace as ColorSpace })
+    const target = new WebGLRenderTarget(px, px, { samples: 4, colorSpace: r.outputColorSpace as ColorSpace })
     try {
-      renderer!.setRenderTarget(target)
-      renderer!.clear()
-      renderer!.render(stage, cam)
+      r.setRenderTarget(target)
+      r.clear()
+      r.render(stage, cam)
       return readTarget(target, px)
     } finally {
       target.dispose()
     }
   }
-  const helpers = [usabilityMesh, markers, lampMesh, lamp?.cone, eyeCamera?.group, dropLine, dropDot, pictureFrame?.root, ...gizmoList().map((g) => g.getHelper())]
-  const shown = helpers.map((o) => o?.visible ?? false)
-  const clear = renderer.getClearColor(new Color())
-  const clearAlpha = renderer.getClearAlpha()
-  const was = renderer.getRenderTarget()
-  let sim: SimulatedDisc | null = null
+  const clear = r.getClearColor(new Color())
+  const clearAlpha = r.getClearAlpha()
+  const was = r.getRenderTarget()
   try {
-    for (const o of helpers) if (o) o.visible = false
-    renderer.setClearColor(0x000000, 0)
-    const design = shoot(scene)
-    let simulated: HTMLCanvasElement | null = null
-    if (look) {
-      sim = createSimulatedDisc()
-      sim.setWeights(look.weights)
-      sim.setTables(look.tables)
-      sim.setRing(look.innerRadiusMm, look.outerRadiusMm)
-      sim.group.rotation.set(0, 0, MathUtils.degToRad(look.turnDeg))
-      const [ox, oy] = look.eyeOffsetMm ?? [0, 0]
-      sim.aim([ox, oy, look.distanceMm], look.lampMm)
-      const stage = new Scene()
-      stage.add(sim.group)
-      simulated = shoot(stage)
-    }
-    return { design, simulated }
+    r.setClearColor(0x000000, 0)
+    return work(shoot)
   } finally {
-    helpers.forEach((o, i) => o && (o.visible = shown[i]))
-    renderer.setRenderTarget(was)
-    renderer.setClearColor(clear, clearAlpha)
-    sim?.dispose()
+    r.setRenderTarget(was)
+    r.setClearColor(clear, clearAlpha)
   }
 }
 
-defineExpose({ resetCamera, focusSelected, faceOn, faceOff, portraits })
+/** The disc as designed, with what helps to edit it left out. */
+function shootDesign(shoot: (stage: Scene) => HTMLCanvasElement): HTMLCanvasElement {
+  const helpers = [usabilityMesh, markers, lampMesh, lamp?.cone, eyeCamera?.group, dropLine, dropDot, pictureFrame?.root, ...gizmoList().map((g) => g.getHelper())]
+  const shown = helpers.map((o) => o?.visible ?? false)
+  // Upright now, not once the turn to this position has been watched.
+  if (turnLeft() !== 0) {
+    shownPhi = currentPhi()
+    turnGroups()
+  }
+  try {
+    for (const o of helpers) if (o) o.visible = false
+    return shoot(scene!)
+  } finally {
+    helpers.forEach((o, i) => o && (o.visible = shown[i]))
+  }
+}
+
+/** The disc as solved and seen, once for each tilt, degrees: a picture at a time, so a long run holds only one. */
+function* seenAt(px: number, look: SimulatedLook, tiltsDeg: number[]): Generator<HTMLCanvasElement> {
+  const sim = createSimulatedDisc()
+  try {
+    sim.setWeights(look.weights)
+    sim.setTables(look.tables)
+    sim.setRing(look.innerRadiusMm, look.outerRadiusMm)
+    const stage = new Scene()
+    stage.add(sim.group)
+    for (const tilt of tiltsDeg) {
+      // The page may have been left between two pictures.
+      if (!renderer) return
+      sim.group.rotation.set(0, MathUtils.degToRad(tilt), MathUtils.degToRad(look.turnDeg), 'YXZ')
+      const [ox, oy] = look.eyeOffsetMm ?? [0, 0]
+      sim.aim([ox, oy, look.distanceMm], look.lampMm)
+      yield offscreen(px, (shoot) => shoot(stage))
+    }
+  } finally {
+    sim.dispose()
+  }
+}
+
+/**
+ * The disc face on, `px` square on nothing, upright as the current position is: as designed, with
+ * what helps to edit it left out, and with `look`, as solved and seen. Null before the view is up.
+ */
+function portraits(px: number, look: SimulatedLook | null): { design: HTMLCanvasElement; simulated: HTMLCanvasElement | null } | null {
+  if (!renderer || !scene) return null
+  const design = offscreen(px, shootDesign)
+  return { design, simulated: look ? [...seenAt(px, look, [0])][0] : null }
+}
+
+/** The largest picture the graphics card draws, px a side. */
+const maxPx = () => (renderer ? Math.min(renderer.capabilities.maxTextureSize, renderer.getContext().getParameter(renderer.getContext().MAX_RENDERBUFFER_SIZE)) : 0)
+
+/** Once every picture and model texture asked for so far can be drawn. */
+async function loaded(): Promise<void> {
+  await Promise.all([pictures?.loaded(), ...texturePromises.values()])
+}
+
+defineExpose({ resetCamera, focusSelected, faceOn, faceOff, portraits, seenAt, loaded, maxPx })
 </script>
 
 <style scoped>

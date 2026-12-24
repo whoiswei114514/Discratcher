@@ -165,6 +165,18 @@ pub struct PluginBurnBackendSpec {
     pub cancel_signal: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCalibrationHookSpec {
+    #[serde(default = "default_priority")]
+    pub priority: i32,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    pub command: PlatformCmd,
+    #[serde(default)]
+    pub supports: Vec<String>,
+}
+
 fn default_priority() -> i32 {
     50
 }
@@ -228,6 +240,8 @@ pub struct PluginManifest {
     pub holo_solver: Option<PluginHoloSolverSpec>,
     #[serde(default)]
     pub burn_backend: Option<PluginBurnBackendSpec>,
+    #[serde(default)]
+    pub calibration_hook: Option<PluginCalibrationHookSpec>,
     #[serde(default)]
     pub ui_panels: Vec<PluginUiPanelSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1964,6 +1978,187 @@ pub fn has_burn_backend(app: &AppHandle) -> bool {
     active_burn_backend(app).is_some()
 }
 
+fn select_best_calibration_hook<'a>(
+    candidates: impl IntoIterator<Item = &'a (PathBuf, PluginManifest)>,
+    enabled_of: impl Fn(&str) -> bool,
+    os: &str,
+    stage: &str,
+) -> Option<(&'a PathBuf, &'a PluginManifest, &'a PluginCalibrationHookSpec)> {
+    let mut best: Option<(i32, &str, &PathBuf, &PluginManifest, &PluginCalibrationHookSpec)> = None;
+    for (pdir, m) in candidates {
+        if !enabled_of(&m.id) || !is_platform_supported(m, os) {
+            continue;
+        }
+        let Some(hook) = m.calibration_hook.as_ref() else {
+            continue;
+        };
+        if !hook.platforms.is_empty() && !hook.platforms.iter().any(|p| p.eq_ignore_ascii_case(os)) {
+            continue;
+        }
+        if !hook.supports.is_empty() && !hook.supports.iter().any(|s| s == stage) {
+            continue;
+        }
+        if hook.command.resolve_for_os(os).is_none() {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some((bp, bid, _, _, _)) => hook.priority > bp || (hook.priority == bp && m.id.as_str() < bid),
+        };
+        if replace {
+            best = Some((hook.priority, m.id.as_str(), pdir, m, hook));
+        }
+    }
+    best.map(|(_, _, pdir, m, h)| (pdir, m, h))
+}
+
+pub fn run_calibration_hook(
+    app: &AppHandle,
+    stage: &str,
+    payload: Value,
+) -> Result<Option<Value>, String> {
+    let os = current_os();
+    let state = read_state(app);
+    let installed = read_installed_manifests(app);
+    let Some((plugin_dir, manifest, hook)) = select_best_calibration_hook(
+        installed.iter(),
+        |id| state.plugins.get(id).map_or(true, |e| e.enabled),
+        os,
+        stage,
+    ) else {
+        return Ok(None);
+    };
+    let spec = hook
+        .command
+        .resolve_for_os(os)
+        .ok_or_else(|| format!("Plugin '{}' defines no calibrationHook command for OS '{os}'", manifest.name))?;
+    let expanded = expand_command_spec(plugin_dir, spec, &[]);
+    validate_command_safety(plugin_dir, &expanded)?;
+    let prog_raw = expanded[0].trim();
+    let p = Path::new(prog_raw);
+    let prog_path = if p.is_absolute() {
+        p.to_path_buf()
+    } else if prog_raw.contains('/') || prog_raw.contains('\\') || prog_raw.starts_with('.') {
+        plugin_dir.join(p)
+    } else {
+        PathBuf::from(prog_raw)
+    };
+    let cache_dir = crate::cache_root(app)?.join("plugins").join(&manifest.id);
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let bridge_url = app
+        .state::<crate::Studio>()
+        .bridge()
+        .current_url()
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", crate::bridge::DEFAULT_PORT));
+    let bridge_json = crate::bridge::bridge_file_path(app)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let mut cmd = Command::new(&prog_path);
+    cmd.current_dir(plugin_dir)
+        .args(&expanded[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("DISCRATCHER_PLUGIN_DIR", plugin_dir)
+        .env("DISCRATCHER_BRIDGE_URL", &bridge_url)
+        .env("DISCRATCHER_BRIDGE_JSON", &bridge_json)
+        .env("DISCRATCHER_CACHE_DIR", &cache_dir)
+        .env("DISCRATCHER_CALIBRATION_STAGE", stage);
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn calibrationHook '{}': {e}", spec[0]))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut line = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+        line.push(b'\n');
+        stdin
+            .write_all(&line)
+            .map_err(|e| format!("Failed to write calibrationHook stdin: {e}"))?;
+        let _ = stdin.flush();
+    }
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut out) = stdout_pipe.take() {
+            let _ = std::io::Read::read_to_string(&mut out, &mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut err) = stderr_pipe.take() {
+            let _ = std::io::Read::read_to_string(&mut err, &mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("calibrationHook '{}' timed out after 30s", manifest.id));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("Failed waiting for calibrationHook: {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    let parsed = parse_json_stdout(&stdout);
+
+    if !status.success() {
+        if let Some(ref val) = parsed {
+            if let Some(err) = val.get("error").and_then(Value::as_str) {
+                return Err(err.to_string());
+            }
+        }
+        return Err(format!(
+            "calibrationHook exited with {:?}: {} {}",
+            status.code(),
+            stderr.trim(),
+            stdout.trim()
+        ));
+    }
+
+    match parsed {
+        Some(val) if val.get("ok").and_then(Value::as_bool) == Some(true) => Ok(Some(val)),
+        Some(val) => {
+            let err = val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("calibrationHook reported failure");
+            Err(err.to_string())
+        }
+        None => Err(format!(
+            "calibrationHook did not output valid JSON. stdout='{}' stderr='{}'",
+            stdout.trim(),
+            stderr.trim()
+        )),
+    }
+}
+
 pub fn list_ui_panels(app: &AppHandle) -> Vec<UiPanelInfo> {
     let os = current_os();
     let state = read_state(app);
@@ -1977,11 +2172,15 @@ pub fn list_ui_panels(app: &AppHandle) -> Vec<UiPanelInfo> {
         if !enabled || !is_platform_supported(&manifest, os) {
             continue;
         }
-        let prio = manifest
-            .holo_solver
-            .as_ref()
-            .map(|s| s.priority)
-            .unwrap_or(50);
+        let prio = [
+            manifest.holo_solver.as_ref().map(|s| s.priority),
+            manifest.burn_backend.as_ref().map(|s| s.priority),
+            manifest.calibration_hook.as_ref().map(|s| s.priority),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(50);
         for panel in manifest.ui_panels {
             out.push(UiPanelInfo {
                 plugin_id: manifest.id.clone(),
@@ -2663,5 +2862,42 @@ mod tests {
             pick_release_zip_for_platform(&universal, "discratcher-blender-bridge", "windows", "x86_64"),
             Some("https://example.com/blender.zip")
         );
+    }
+
+    #[test]
+    fn calibration_hook_manifest_parses_and_selects_highest_priority() {
+        let mk = |id: &str, prio: i32, supports: &str| {
+            let json = format!(
+                r#"{{
+                    "apiVersion": 1,
+                    "id": "{id}",
+                    "name": "Calib {id}",
+                    "version": "1.0.0",
+                    "capabilities": ["calibrationHook", "uiPanels"],
+                    "calibrationHook": {{
+                        "priority": {prio},
+                        "command": {{ "default": ["${{pluginDir}}/calib${{exeExt}}", "hook"] }},
+                        "supports": [{supports}]
+                    }},
+                    "uiPanels": [
+                        {{ "slot": "calibration", "controls": [{{ "type": "heading", "field": "_h", "label": "Angle" }}] }}
+                    ]
+                }}"#
+            );
+            let m: PluginManifest = serde_json::from_str(&json).unwrap();
+            assert!(validate_manifest(&m).is_ok());
+            (PathBuf::from(format!("/tmp/{id}")), m)
+        };
+        let list = vec![
+            mk("beta-calib", 80, "\"prepareBurn\", \"postMeasure\""),
+            mk("alpha-calib", 100, "\"postMeasure\""),
+            mk("gamma-calib", 100, "\"postMeasure\""),
+        ];
+        let picked_post = select_best_calibration_hook(list.iter(), |_| true, "windows", "postMeasure").unwrap();
+        assert_eq!(picked_post.1.id, "alpha-calib");
+        let picked_prep = select_best_calibration_hook(list.iter(), |_| true, "windows", "prepareBurn").unwrap();
+        assert_eq!(picked_prep.1.id, "beta-calib");
+        let picked_disabled = select_best_calibration_hook(list.iter(), |id| id != "alpha-calib", "windows", "postMeasure").unwrap();
+        assert_eq!(picked_disabled.1.id, "gamma-calib");
     }
 }

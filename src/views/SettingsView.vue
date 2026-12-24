@@ -153,6 +153,60 @@
 
         <section class="card">
           <header class="card-header">
+            <UiIcon :path="mdiCreationOutline" :size="16" class="card-icon" />
+            <span>{{ t('settings.ai') }}</span>
+          </header>
+          <div class="card-body">
+            <div class="setting-row">
+              <div class="setting-label">
+                <span>{{ t('settings.mcp') }}</span>
+                <span class="small muted">{{ t('settings.mcpHint') }}</span>
+                <span v-if="mcp?.enabled && mcp.trouble" class="small danger-text selectable">{{ t('settings.mcpTrouble', { why: mcp.trouble }) }}</span>
+              </div>
+              <div class="setting-control">
+                <UiButton v-if="mcp?.running" variant="soft" :icon="mdiContentCopy" @click="copy(mcpConfig)">{{ t('settings.mcpCopy') }}</UiButton>
+                <UiSwitch :model-value="!!mcp?.enabled" :disabled="!mcp" :aria-label="t('settings.mcp')" @update:model-value="setMcp($event)" />
+              </div>
+            </div>
+            <UiAdvanced v-if="mcp?.running">
+              <div class="setting-row">
+                <div class="setting-label">
+                  <span>{{ t('settings.mcpAddress') }}</span>
+                  <span class="mono small muted selectable">{{ mcp.url }}</span>
+                </div>
+                <div class="setting-control">
+                  <UiButton variant="soft" :icon="mdiConsole" @click="copy(mcpCommand)">{{ t('settings.mcpCopyCommand') }}</UiButton>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-label">
+                  <span>{{ t('settings.mcpToken') }}</span>
+                  <span class="small muted">{{ t('settings.mcpTokenHint') }}</span>
+                </div>
+                <div class="setting-control">
+                  <UiButton variant="ghost" :icon="mdiKeyChange" @click="setMcp(true, true)">{{ t('settings.mcpRenew') }}</UiButton>
+                </div>
+              </div>
+            </UiAdvanced>
+
+            <div class="setting-row">
+              <div class="setting-label">
+                <span>{{ t('settings.depth') }}</span>
+                <span class="small muted">{{ depthModel ? t('settings.depthInstalled', { n: Math.round(depthModel / 2 ** 20) }) : t('settings.depthHint', { n: DEPTH_MODEL_MB }) }}</span>
+              </div>
+              <div class="setting-control">
+                <UiButton v-if="depthModel" variant="ghost" :icon="mdiTrashCanOutline" @click="dropDepthModel">{{ t('settings.depthRemove') }}</UiButton>
+                <template v-else>
+                  <UiButton icon-only variant="ghost" :icon="mdiFolderOpenOutline" :aria-label="t('depth.fromFile')" :disabled="p.status === 'running'" @click="depthFromFile" />
+                  <UiButton variant="soft" :icon="mdiDownload" :disabled="p.status === 'running'" @click="installDepthModel(null)">{{ t('depth.download') }}</UiButton>
+                </template>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <header class="card-header">
             <UiIcon :path="mdiUpdate" :size="16" class="card-icon" />
             <span>{{ t('settings.updates') }}</span>
           </header>
@@ -191,10 +245,11 @@
 </template>
 
 <script setup lang="ts">
-import { mdiAlertOctagonOutline, mdiCogOutline, mdiFolderOpenOutline, mdiFolderOutline, mdiPaletteOutline, mdiRefresh, mdiShieldCheckOutline, mdiUpdate } from '@mdi/js'
+import { mdiAlertOctagonOutline, mdiCogOutline, mdiConsole, mdiContentCopy, mdiCreationOutline, mdiDownload, mdiFolderOpenOutline, mdiFolderOutline, mdiKeyChange, mdiPaletteOutline, mdiRefresh, mdiShieldCheckOutline, mdiTrashCanOutline, mdiUpdate } from '@mdi/js'
 import { computed, onMounted, ref } from 'vue'
-import { defaultDesignLocation, pickFolder, revealPath, setTempDir, tempDirInfo, type TempDirInfo } from '../api'
+import { defaultDesignLocation, pickDepthModel, pickFolder, revealPath, setTempDir, tempDirInfo, type TempDirInfo } from '../api'
 import PluginManagerCard from '../components/PluginManagerCard.vue'
+import UiAdvanced from '../components/UiAdvanced.vue'
 import UiButton from '../components/UiButton.vue'
 import UiColorPicker from '../components/UiColorPicker.vue'
 import UiIcon from '../components/UiIcon.vue'
@@ -205,7 +260,9 @@ import UiSwitch from '../components/UiSwitch.vue'
 import VersionMark from '../components/VersionMark.vue'
 import { poseTuner } from '../discPose'
 import { locales, missingLocale, preference, setLocale, SYSTEM, t } from '../i18n'
-import { notifyError } from '../notices'
+import { DEPTH_MODEL_MB, depthModel, installDepthModel, readDepthModel, removeDepthModel } from '../depthModel'
+import { mcpEnable, mcpState, type McpState } from '../mcp'
+import { notifyError, notifySuccess } from '../notices'
 import { localeDir, reloadUserLocales } from '../userLocales'
 import { useProcess } from '../stores/process'
 import { useStudio } from '../stores/studio'
@@ -262,7 +319,43 @@ async function chooseTempDir() {
   if (picked) await changeTempDir(picked)
 }
 
+// ---- An AI assistant's way in ----
+const mcp = ref<McpState | null>(null)
+async function setMcp(on: boolean, renew = false) {
+  try {
+    mcp.value = await mcpEnable(on, renew)
+    if (renew) notifySuccess(t('settings.mcpRenewed'))
+  } catch (e) {
+    notifyError(String(e))
+  }
+}
+/** As most assistants take it: a server by its address and what to send with each call. */
+const mcpConfig = computed(() => JSON.stringify({ mcpServers: { discratcher: { type: 'http', url: mcp.value?.url, headers: { Authorization: `Bearer ${mcp.value?.token}` } } } }, null, 2))
+const mcpCommand = computed(() => `claude mcp add --transport http discratcher ${mcp.value?.url} --header "Authorization: Bearer ${mcp.value?.token}"`)
+async function copy(text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    notifySuccess(t('settings.mcpCopied'))
+  } catch (e) {
+    notifyError(String(e))
+  }
+}
+
+async function depthFromFile() {
+  const file = await pickDepthModel()
+  if (file) installDepthModel(file)
+}
+async function dropDepthModel() {
+  try {
+    await removeDepthModel()
+  } catch (e) {
+    notifyError(String(e))
+  }
+}
+
 onMounted(async () => {
+  void readDepthModel()
+  void mcpState().then((m) => (mcp.value = m)).catch(() => {})
   fallbackLocation.value = await defaultDesignLocation()
   temp.value = await tempDirInfo().catch(() => null)
 })
