@@ -1,12 +1,11 @@
-// Pictures placed on the disc as layers: what the carve page and the hologram's flat positions
-// both do with them. Lists are bottom first.
+// Pictures placed on the disc as layers, and what is done with them. Lists are bottom first.
 import { ringCoverSize, ringHalf } from './ringMap'
 import type { ArtworkAnalysis, Layer } from './types'
 
 export const fileName = (p: string) => p.split(/[\\/]/).pop() ?? p
 
 /** The size that lets a picture fill the disc, as one picture usually should. */
-export const coverSize = (l: Pick<Layer, 'width' | 'height'>) => Math.max(l.width, l.height) / Math.max(1, Math.min(l.width, l.height))
+const coverSize = (l: Pick<Layer, 'width' | 'height'>) => Math.max(l.width, l.height) / Math.max(1, Math.min(l.width, l.height))
 
 /** What a layer from an older file lacks. */
 const NEW_EFFECTS = { pixelated: false, repeat: false, repeatDensity: 100, repeatAngle: 0, repeatStagger: 0, stretchX: 1, stretchY: 1, ring: false }
@@ -37,23 +36,6 @@ export function makeLayer(file: string, a: ArtworkAnalysis, first: boolean): Lay
 export function nudge(l: Layer) {
   l.x += 0.03
   l.y += 0.03
-}
-
-/** A copy of `l`, nudged aside. */
-export function copyLayer<T extends Layer>(l: T): T {
-  const copy = { ...l, id: crypto.randomUUID() }
-  nudge(copy)
-  return copy
-}
-
-/** `list` with `id` moved one place: `by` 1 brings it forward, -1 sends it back; null if it cannot. */
-export function restacked<T extends { id: string }>(list: readonly T[], id: string, by: 1 | -1): T[] | null {
-  const i = list.findIndex((l) => l.id === id)
-  const j = i + by
-  if (i < 0 || j < 0 || j >= list.length) return null
-  const next = [...list]
-  ;[next[i], next[j]] = [next[j], next[i]]
-  return next
 }
 
 /** A layer read back from a file, with what older files lack filled in; null if it is not one. */

@@ -28,8 +28,6 @@ export interface PoseTune {
   dyeMix: number
 }
 
-/** Pages whose disc can be tuned; the carve page fits its disc to the canvas instead. */
-export const tunable = (view: string) => view !== 'carve'
 
 const SAVED_KEY = 'discratcher.discPoses'
 const BACKDROP_KEY = 'discratcher.backdrop'

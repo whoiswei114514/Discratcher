@@ -244,7 +244,7 @@ mod tests {
     }
 
     fn scene() -> Scene {
-        let pos = Position { id: "a".into(), name: String::new(), phi_deg: 0.0, crops: vec![], neutral: None, spin: false, items: vec![] };
+        let pos = Position { id: "a".into(), name: String::new(), phi_deg: 0.0, crops: vec![], neutral: None, spin: false, lamp_mm: None, distance_mm: None, items: vec![] };
         Scene { lamp_mm: Some([0.0, 100.0, 300.0]), distance_mm: Some(350.0), ..Scene::of(vec![pos]) }
     }
 

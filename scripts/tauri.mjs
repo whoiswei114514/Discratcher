@@ -48,7 +48,9 @@ function cleanAppleDoubleFiles(dir) {
 
 const env = { ...process.env };
 
-if (!env.CARGO_TARGET_DIR && !process.env.CI) {
+// A project with a `target` of its own builds there, as plain cargo does. Otherwise outside it, for
+// one on a volume (exFAT, a share) where macOS's `._` files break the build.
+if (!env.CARGO_TARGET_DIR && !process.env.CI && !fs.existsSync(path.join(root, 'target'))) {
   env.CARGO_TARGET_DIR = defaultCargoTargetDir();
   try {
     fs.mkdirSync(env.CARGO_TARGET_DIR, { recursive: true });

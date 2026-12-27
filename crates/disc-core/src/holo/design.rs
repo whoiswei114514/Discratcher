@@ -21,20 +21,23 @@
 //! include the radial envelope `exp(-(g_r/lambda)^2 / (2 sigma_r^2))`. `LightMode::Far`
 //! preserves the legacy far-field model with light at `light_deg` and no radial envelope.
 
+use super::cd_codebook;
 use super::codebook::{self, Codebook, CORE_BYTES};
 use super::efm_plus;
-use super::frame::{frame_slots, main_byte_bit};
+use super::frame::{frame_slots, main_byte_bit, FrameSlot};
 use super::optics::{self, Spectrum};
 use super::scene;
-use crate::carver::{create_mapped, CarveProgress};
+use crate::carver::{fill_image, CdTrack, CD_CHUNK_SECTORS};
+use crate::ecma130;
 use crate::ecma267::*;
+use crate::media::Media;
 use crate::preset::DiscGeometryPreset;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 /// Resolution of the (g_t, g_r) lookup.
 const G_BINS: usize = 400;
@@ -242,11 +245,50 @@ pub struct Responses {
     pub options: usize,
     pub gt_bins: usize,
     pub gr_bins: usize,
+    /// What the drive adds to every option, as a share of plain data: `Media::drive_share`.
+    pub leak: f64,
+    /// By `|g_t|`, the luminance a design's white stands for: 1 on a DVD. A CD's light falls off
+    /// so steeply with `|g_t|` that its dark at one place is brighter than its white at another,
+    /// so there it is the brightest any option gets, and a picture is solved in shares of it
+    /// (`adapted`), as an eye used to that place sees it.
+    pub white: Vec<f32>,
     /// `[option][it * gr_bins + ir]` -> linear RGB
     pub rgb: Vec<Vec<[f32; 3]>>,
 }
 
 impl Responses {
+    /// Takes the brightest of the first `entries` for white at every `|g_t|`, and puts luminance 1
+    /// at the one of `|g_t| = gt`.
+    fn set_white(&mut self, entries: usize, gt: f64) {
+        let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        let brightest = |it: usize| (0..entries).map(|k| luma(self.rgb[k][it * self.gr_bins])).fold(f32::MIN_POSITIVE, f32::max);
+        self.white = (0..self.gt_bins).map(brightest).collect();
+        let one = self.white_at(gt) as f32;
+        self.white.iter_mut().chain(self.rgb.iter_mut().flatten().flatten()).for_each(|v| *v /= one);
+    }
+
+    /// `white` between its bins.
+    fn white_at(&self, gt: f64) -> f64 {
+        let x = (gt.abs() / G_MAX * (self.gt_bins - 1) as f64).min((self.gt_bins - 1) as f64);
+        let i = (x as usize).min(self.gt_bins - 2);
+        let (a, b) = (self.white[i] as f64, self.white[i + 1] as f64);
+        a + (b - a) * (x - i as f64)
+    }
+
+    /// A look from row `it` of `rgb` as the page draws it: a share of the white there, as it was
+    /// solved. What is dimmer than `DIM` everywhere is drawn dim, not stretched to white.
+    pub fn shown(&self, it: usize, look: [f32; 3]) -> [f32; 3] {
+        const DIM: f32 = 0.2;
+        look.map(|v| v / self.white[it].max(DIM))
+    }
+
+    /// `at`, as a share of the white there.
+    #[inline]
+    pub fn adapted(&self, k: usize, gt: f64, gr: f64) -> [f32; 3] {
+        let white = self.white_at(gt) as f32;
+        self.at(k, gt, gr).map(|v| v / white)
+    }
+
     #[inline]
     pub fn at(&self, k: usize, gt: f64, gr: f64) -> [f32; 3] {
         let xt = (gt.abs() / G_MAX * (self.gt_bins - 1) as f64).min((self.gt_bins - 1) as f64);
@@ -291,11 +333,14 @@ pub fn responses_with_ref_peak(
     source_blur: f64,
     sigma_r: f64,
 ) -> Responses {
-    let mut specs: Vec<Spectrum> = cb.entries.iter().map(|e| entry_spectrum(&e.bytes, bit_um)).collect();
-    specs.push(plain_spectrum(bit_um));
+    let specs = Codebook { bit_um, ..cb.clone() }.spectra();
+    in_white_light(cb.media, &specs, ref_entries, source_blur, sigma_r)
+}
+
+fn in_white_light(media: Media, specs: &[Spectrum], ref_entries: usize, source_blur: f64, sigma_r: f64) -> Responses {
     let cmf = optics::cmf_table();
     let lams: Vec<f64> = (0..cmf.len()).map(|i| (optics::NM_FIRST + i as f64 * optics::NM_STEP) * 1e-3).collect();
-    responses_seen(&specs, ref_entries, source_blur, sigma_r, &lams, &cmf)
+    responses_seen(media, specs, ref_entries, source_blur, sigma_r, &lams, &cmf)
 }
 
 /// What `specs` (the last one plain data) look like from every (g_t, g_r) bin: power per solid
@@ -303,7 +348,7 @@ pub fn responses_with_ref_peak(
 /// lamp, Y summing to 1) and seen by an eye used to that lamp. `source_blur` is the lamp's
 /// blur at `optics::REF_UM`. Luminance is scaled to the brightest of the first `ref_entries`
 /// entries plus plain data.
-pub fn responses_seen(specs: &[Spectrum], ref_entries: usize, source_blur: f64, sigma_r: f64, lams: &[f64], cmf: &[[f64; 3]]) -> Responses {
+pub fn responses_seen(media: Media, specs: &[Spectrum], ref_entries: usize, source_blur: f64, sigma_r: f64, lams: &[f64], cmf: &[[f64; 3]]) -> Responses {
     let white = optics::white_of(cmf);
     let inv_2s2 = 1.0 / (2.0 * sigma_r * sigma_r);
     let env: Vec<Vec<f64>> = (0..GR_BINS)
@@ -359,7 +404,7 @@ pub fn responses_seen(specs: &[Spectrum], ref_entries: usize, source_blur: f64, 
                 .collect()
         })
         .collect();
-    Responses { options: specs.len(), gt_bins: G_BINS, gr_bins: GR_BINS, rgb }
+    Responses { options: specs.len(), gt_bins: G_BINS, gr_bins: GR_BINS, leak: media.drive_share(), white: vec![1.0; G_BINS], rgb }
 }
 
 pub fn responses_with_params(cb: &Codebook, bit_um: f64, source_blur: f64, sigma_r: f64) -> Responses {
@@ -370,68 +415,71 @@ pub fn responses(cb: &Codebook, source_blur: f64) -> Responses {
     responses_with_params(cb, cb.bit_um, source_blur, DEFAULT_SIGMA_R)
 }
 
+/// What `make` gives for `key`, worked out once.
+fn kept<K: Eq + std::hash::Hash, V: Clone>(cache: &Mutex<Option<HashMap<K, V>>>, key: K, make: impl FnOnce() -> V) -> V {
+    if let Some(v) = cache.lock().unwrap().as_ref().and_then(|c| c.get(&key)) {
+        return v.clone();
+    }
+    // Unlocked meanwhile: this takes seconds, and may ask for another key.
+    let v = make();
+    cache.lock().unwrap().get_or_insert_default().insert(key, v.clone());
+    v
+}
+
 /// The fixed 12-entry calibration swatch codebook, built once per bit length.
 /// Never altered by designer-only extensions so burned swatch discs stay reproducible.
 pub fn swatch_codebook(bit_um: f64) -> Arc<Codebook> {
-    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<Codebook>>>> = OnceLock::new();
-    let key = bit_um.to_bits();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(v) = cache.lock().unwrap().get(&key) {
-        return v.clone();
-    }
-    let cb = codebook::build(
-        super::swatch::CODEBOOK_ENTRIES,
-        bit_um,
-        super::swatch::CODEBOOK_ITERS,
-        super::swatch::CODEBOOK_SEED,
-    );
-    let v = Arc::new(cb);
-    cache.lock().unwrap().insert(key, v.clone());
-    v
+    static CACHE: Mutex<Option<HashMap<u64, Arc<Codebook>>>> = Mutex::new(None);
+    kept(&CACHE, bit_um.to_bits(), || {
+        use super::swatch::{CODEBOOK_ENTRIES, CODEBOOK_ITERS, CODEBOOK_SEED};
+        Arc::new(codebook::build(CODEBOOK_ENTRIES, bit_um, CODEBOOK_ITERS, CODEBOOK_SEED))
+    })
 }
 
-/// The designer's extended codebook (12 swatch entries + high-purity periodic entries +
-/// plain data) and its responses on the 12-entry swatch luminance scale, built once per
-/// bit length.
-pub fn shared_codebook(bit_um: f64) -> Arc<(Codebook, Responses)> {
-    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<(Codebook, Responses)>>>> = OnceLock::new();
-    let key = bit_um.to_bits();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(v) = cache.lock().unwrap().get(&key) {
-        return v.clone();
-    }
-    let swatch = swatch_codebook(bit_um);
-    let cb = codebook::designer_extend(&swatch);
-    let r = responses_with_ref_peak(&cb, swatch.entries.len(), cb.bit_um, DEFAULT_SOURCE_BLUR, DEFAULT_SIGMA_R);
-    let v = Arc::new((cb, r));
-    cache.lock().unwrap().insert(key, v.clone());
-    v
+/// A codebook and what it looks like.
+pub type Book = (Codebook, Responses);
+
+/// The designer's codebook for discs of this family and bit length, built once. On a DVD that is
+/// the 12 swatch entries, then high-purity periodic ones, all on the swatch entries' luminance
+/// scale; `dead_zone` puts the dead-zone carriers after them (`codebook::with_dead_zone_carriers`)
+/// and leaves the rest as it is. A CD reaches that low without them, so there it does nothing.
+pub fn book(media: Media, bit_um: f64, dead_zone: bool) -> Arc<Book> {
+    static CACHE: Mutex<Option<HashMap<(Media, u64, bool), Arc<Book>>>> = Mutex::new(None);
+    let dead_zone = dead_zone && media.is_dvd();
+    kept(&CACHE, (media, bit_um.to_bits(), dead_zone), || {
+        let cb = match media {
+            Media::Cd => cd_codebook::codebook(bit_um),
+            Media::Dvd if dead_zone => codebook::with_dead_zone_carriers(&shared_codebook(bit_um).0),
+            Media::Dvd => codebook::designer_extend(&swatch_codebook(bit_um)),
+        };
+        let r = designer_looks(&cb, &[]);
+        Arc::new((cb, r))
+    })
 }
 
-/// `shared_codebook` with the dead-zone carriers after it (`codebook::with_dead_zone_carriers`),
-/// on the same scale: every entry it shares with `shared_codebook` looks exactly as there.
-pub fn dead_zone_codebook(bit_um: f64) -> Arc<(Codebook, Responses)> {
-    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<(Codebook, Responses)>>>> = OnceLock::new();
-    let key = bit_um.to_bits();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(v) = cache.lock().unwrap().get(&key) {
-        return v.clone();
+/// How a designer codebook looks, and after its entries `extra`, before plain data.
+fn designer_looks(cb: &Codebook, extra: &[Spectrum]) -> Responses {
+    let mut specs = cb.spectra();
+    let plain = specs.len() - 1;
+    specs.splice(plain..plain, extra.iter().cloned());
+    match cb.media {
+        Media::Dvd => in_white_light(cb.media, &specs, super::swatch::CODEBOOK_ENTRIES, DEFAULT_SOURCE_BLUR, DEFAULT_SIGMA_R),
+        Media::Cd => {
+            let mut r = in_white_light(cb.media, &specs, plain, DEFAULT_SOURCE_BLUR, DEFAULT_SIGMA_R);
+            r.set_white(plain, cd_codebook::WHITE_GT);
+            r
+        }
     }
-    let cb = codebook::with_dead_zone_carriers(&shared_codebook(bit_um).0);
-    let r = responses_with_ref_peak(&cb, swatch_codebook(bit_um).entries.len(), cb.bit_um, DEFAULT_SOURCE_BLUR, DEFAULT_SIGMA_R);
-    let v = Arc::new((cb, r));
-    cache.lock().unwrap().insert(key, v.clone());
-    v
 }
 
-/// The codebook a design is solved and burned with: `shared_codebook`, or with the dead-zone
-/// carriers when the design asks for them.
-pub fn codebook_for(scene: &super::model3d::Scene, bit_um: f64) -> Arc<(Codebook, Responses)> {
-    if scene.dead_zone_carriers {
-        dead_zone_codebook(bit_um)
-    } else {
-        shared_codebook(bit_um)
-    }
+/// The DVD's `book`.
+pub fn shared_codebook(bit_um: f64) -> Arc<Book> {
+    book(Media::Dvd, bit_um, false)
+}
+
+/// The codebook a design is solved and burned with on this disc.
+pub fn codebook_for(scene: &super::model3d::Scene, preset: &DiscGeometryPreset) -> Arc<Book> {
+    book(preset.media, preset.bit_um(), scene.dead_zone_carriers)
 }
 
 /// Light fractions the carve page's dithered bytes are simulated at, dark to light.
@@ -446,27 +494,23 @@ pub fn carve_bytes(p: f64) -> Vec<u8> {
     bytes
 }
 
-/// What carved bytes look like at each of `CARVE_LEVELS` light fractions: their dithered
-/// sequences through the same encoding and optics as the codebook, on `shared_codebook`'s scale.
-pub fn carve_looks(bit_um: f64) -> Arc<Vec<Vec<[f32; 3]>>> {
-    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<Vec<Vec<[f32; 3]>>>>>> = OnceLock::new();
-    let key = bit_um.to_bits();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(v) = cache.lock().unwrap().get(&key) {
-        return v.clone();
-    }
-    let shared = shared_codebook(bit_um);
-    let cb = &shared.0;
-    let mut with_carve = cb.clone();
-    for l in 0..CARVE_LEVELS {
-        let bytes = carve_bytes(l as f64 / (CARVE_LEVELS - 1) as f64);
-        with_carve.entries.push(codebook::Entry { bytes, f0: 0.0, purity: 0.0, dsv_peak: 0 });
-    }
-    // Normalised against the same reference entries as the codebook itself.
-    let r = responses_with_ref_peak(&with_carve, swatch_codebook(bit_um).entries.len(), cb.bit_um, DEFAULT_SOURCE_BLUR, DEFAULT_SIGMA_R);
-    let v = Arc::new(r.rgb[cb.entries.len()..cb.entries.len() + CARVE_LEVELS].to_vec());
-    cache.lock().unwrap().insert(key, v.clone());
-    v
+/// What the carve page's bytes look like at each of `CARVE_LEVELS` light fractions, through the
+/// same encoding and optics as the designer's codebook and on its scale.
+pub fn carve_looks(media: Media, bit_um: f64) -> Arc<Vec<Vec<[f32; 3]>>> {
+    static CACHE: Mutex<Option<HashMap<(Media, u64), Arc<Vec<Vec<[f32; 3]>>>>>> = Mutex::new(None);
+    kept(&CACHE, (media, bit_um.to_bits()), || {
+        let levels: Vec<Spectrum> = (0..CARVE_LEVELS)
+            .map(|l| l as f64 / (CARVE_LEVELS - 1) as f64)
+            .map(|p| match media {
+                Media::Dvd => entry_spectrum(&carve_bytes(p), bit_um),
+                Media::Cd => cd_codebook::carve_spectrum(p, bit_um),
+            })
+            .collect();
+        let shared = book(media, bit_um, false);
+        let first = shared.0.entries.len();
+        let mut looks = designer_looks(&shared.0, &levels).rgb;
+        Arc::new(looks.drain(first..first + CARVE_LEVELS).collect())
+    })
 }
 
 /// Targets of one view on the cell grid: linear RGB and a weight (the picture's alpha).
@@ -949,6 +993,7 @@ pub fn solve(input: &DesignInput, resp: &Responses, preset: &DiscGeometryPreset)
 pub const BACKGROUND_MOTIF: &[u8] = codebook::DARK_MOTIFS[0];
 
 /// Return the index of the codebook entry matching `BACKGROUND_MOTIF` repeated across the frame.
+/// A CD's codebook has none: nothing it burns is dark from everywhere.
 pub fn background_entry(cb: &Codebook) -> Option<usize> {
     cb.entries.iter().position(|e| {
         !e.bytes.is_empty()
@@ -1114,27 +1159,125 @@ fn spiral_frame_coords(r: f64, th: f64, frame_mm: f64) -> (u64, u64) {
     (track, along)
 }
 
-/// Build a DVD ISO image from a solved cell-weight grid and its matching codebook.
+/// Which option each run of a disc's track is given.
+struct Allocation<'a> {
+    spiral: &'a crate::spiral::Spiral,
+    solved: &'a Solved,
+    /// Length of track one run stands for, mm.
+    run_mm: f64,
+    r2: (f64, f64),
+}
+
+impl Allocation<'_> {
+    /// The option of the run centred on channel bit `at`: its cell's weights are the options'
+    /// shares, handed out by the run's place along the track. Plain data where nothing is solved.
+    fn pick(&self, at: f64) -> usize {
+        let plain = self.solved.options - 1;
+        let (r, th) = self.spiral.locate(at);
+        let ro2 = 2.0 * self.spiral.params.ro;
+        let Some(w) = self.solved.cell(0.5 + r * th.cos() / ro2, 0.5 + r * th.sin() / ro2) else { return plain };
+        let (track, along) = spiral_frame_coords(r, th, self.run_mm);
+        let thr = r2_threshold(track, along, self.r2.0, self.r2.1);
+        let mut acc = 0.0f32;
+        w.iter()
+            .position(|&share| {
+                acc += share;
+                thr < acc
+            })
+            .unwrap_or(plain)
+    }
+}
+
+type FlatLayer<'a> = Option<(&'a super::flat::Flat, crate::carver::Tone)>;
+
+/// Writes a DVD's sectors from `first` on; `skip` names those left as they are.
+fn write_dvd(alloc: &Allocation, cb: &Codebook, flat: FlatLayer, lut: &ScramblerLut, slots: &[FrameSlot], first: u32, out: &mut [u8], skip: impl Fn(u32) -> bool, used: &mut [u64]) {
+    let plain = cb.entries.len();
+    let mut acc = crate::carver::block_phase(first / ECC_BLOCK_SECTORS as u32);
+    for (lba, s) in (first..).zip(out.chunks_exact_mut(SECTOR_BYTES)) {
+        if skip(lba) {
+            used[plain] += slots.len() as u64;
+            continue;
+        }
+        // Plain data unless a slot is given an entry.
+        s.copy_from_slice(&lut[seed_index(lba)]);
+        for slot in slots {
+            let mid = lba as f64 * SECTOR_CHANNEL_BITS as f64 + main_byte_bit(slot.first) as f64 + slot.len as f64 * 8.0;
+            let pick = alloc.pick(mid);
+            used[pick] += 1;
+            if let Some(entry) = cb.entries.get(pick) {
+                s[slot.first..slot.first + slot.len].copy_from_slice(&entry.bytes[..slot.len]);
+            }
+        }
+        // Flat positions' pictures, carved over whatever the slots held there.
+        if let Some((f, tone)) = flat {
+            crate::carver::for_each_sample(alloc.spiral, lba, |r, x, y| {
+                if let Some(grey) = f.sample(x, y) {
+                    crate::carver::tone_run(tone, grey, &mut acc, crate::carver::run_of(s, r));
+                }
+            });
+        }
+        xor_sector(lut, lba, s);
+    }
+}
+
+/// Writes a CD's sectors from `first` on; `skip` names those left as they are.
 ///
-/// Option indices `0..cb.entries.len()` write their codebook byte runs into each frame
-/// slot (after SYNC); option index `cb.entries.len()` leaves the slot as plain host zero
-/// data. ISO 9660 system sectors (head + tail) are always left plain regardless of weights.
+/// CIRC spreads a sector over the frames of the next one, so a run's bytes come from several
+/// sectors, and possibly from another call's: its option follows from its place on the track
+/// alone.
+fn write_cd(alloc: &Allocation, cb: &Codebook, flat: FlatLayer, track: &CdTrack, first: u32, out: &mut [u8], skip: impl Fn(u32) -> bool, used: &mut [u64]) {
+    use cd_codebook::{run_centre, run_place, RUNS_PER_FRAME};
+    let own_frames = out.len() / SECTOR_BYTES * ecma130::FRAMES_PER_SECTOR as usize;
+    let first_frame = first as u64 * ecma130::FRAMES_PER_SECTOR as u64;
+    let picks: Vec<usize> = (0..(own_frames + ecma130::MAX_DELAY_FRAMES as usize) * RUNS_PER_FRAME)
+        .map(|i| alloc.pick(run_centre(first_frame + (i / RUNS_PER_FRAME) as u64, i % RUNS_PER_FRAME) - track.shift_bits))
+        .collect();
+    for (i, (lba, s)) in (first..).zip(out.chunks_exact_mut(SECTOR_BYTES)).enumerate() {
+        let runs = ecma130::FRAMES_PER_SECTOR as usize * RUNS_PER_FRAME;
+        if skip(lba) {
+            used[cb.entries.len()] += runs as u64;
+            continue;
+        }
+        picks[i * runs..(i + 1) * runs].iter().for_each(|&pick| used[pick] += 1);
+        track.for_each_byte(lba, |at| {
+            let (run, place) = run_place(at.slot);
+            let pick = picks[(at.frame - first_frame) as usize * RUNS_PER_FRAME + run];
+            let wanted = match flat.and_then(|(f, tone)| Some((f.sample(at.x, at.y)?, tone))) {
+                Some((grey, tone)) => Some(crate::carver::cd_tone(tone, grey, at.frame, at.slot)),
+                None => cb.entries.get(pick).map(|e| e.bytes[place]),
+            };
+            // Plain data is the zeros already there.
+            if let Some(byte) = wanted {
+                s[at.index] = byte ^ track.mask[at.index];
+            }
+        });
+    }
+}
+
+/// Build an ISO image from a solved cell-weight grid and its matching codebook, `progress` told
+/// the per cent done.
+///
+/// Option indices `0..cb.entries.len()` write their codebook byte runs into each run of the
+/// track the host fills; option index `cb.entries.len()` leaves it as plain host zero data.
+/// ISO 9660 system sectors (head + tail) are always left plain regardless of weights.
 pub fn build_iso(
     preset: &DiscGeometryPreset,
     image_sectors: u32,
     cb: &Codebook,
     solved: &Solved,
-    flat: Option<(&super::flat::Flat, crate::carver::Tone)>,
+    flat: FlatLayer,
     data: Option<&super::data_area::Planned>,
     output_iso_path: &str,
     cancel: &AtomicBool,
-    progress: &(dyn Fn(CarveProgress) + Sync),
+    progress: &(dyn Fn(f64) + Sync),
 ) -> Result<DesignSummary, String> {
-    if preset.media != crate::media::Media::Dvd {
-        return Err("全息设计只支持 DVD".into());
+    if preset.media != cb.media {
+        return Err("码本与光盘类型不匹配".into());
     }
-    if image_sectors == 0 || image_sectors % ECC_BLOCK_SECTORS as u32 != 0 {
-        return Err("总扇区数必须是 16 的倍数".into());
+    let total = image_sectors;
+    if total == 0 || preset.media.align(total) != total {
+        return Err(format!("总扇区数必须是 {} 的倍数", preset.media.block()));
     }
     let plain = cb.entries.len();
     let k = solved.options;
@@ -1145,8 +1288,6 @@ pub fn build_iso(
         return Err("求解权重尺寸不匹配".into());
     }
     let spiral = preset.spiral()?;
-    let total = image_sectors;
-    let model_sectors = spiral.params.total_sectors;
     let data_end = data.map_or(0, |d| d.end_sector);
     if data_end > total {
         return Err("数据超出光盘容量".into());
@@ -1156,86 +1297,40 @@ pub fn build_iso(
     let file_bytes = data.map_or(0, |d| d.summary.bytes) as f64;
     let picture_share = total as f64 * SECTOR_BYTES as f64 / (total as f64 * SECTOR_BYTES as f64 + file_bytes);
     let path = Path::new(output_iso_path);
-    let mut map = create_mapped(path, total as u64 * SECTOR_BYTES as u64)?;
-    let lut = build_scrambler_lut();
-    let slots = frame_slots();
-    let (r2_a1, r2_a2) = r2_constants();
-    let frame_mm = super::frame::FRAME_BITS as f64 * spiral.params.bit_mm;
-    let ro2 = 2.0 * spiral.params.ro;
+    // The file system and files are written over these afterwards; sectors past the preset's
+    // spiral range stay plain zero host data without extrapolating the spiral.
+    let skip = |lba: u32| crate::iso9660::is_system_sector(lba, total) || lba < data_end || lba >= spiral.params.total_sectors;
+    let run_bits = match preset.media {
+        Media::Dvd => super::frame::FRAME_BITS as f64,
+        Media::Cd => ecma130::FRAME_BITS as f64 / cd_codebook::RUNS_PER_FRAME as f64,
+    };
+    let alloc = Allocation { spiral: &spiral, solved, run_mm: run_bits * spiral.params.bit_mm, r2: r2_constants() };
     let usage: Vec<AtomicU64> = (0..k).map(|_| AtomicU64::new(0)).collect();
-    let done = AtomicU64::new(0);
-    let blocks = (total as u64).div_ceil(ECC_BLOCK_SECTORS as u64);
-    let tick = (blocks / 200).max(1);
-    let run = map.par_chunks_mut(ECC_BLOCK_BYTES).enumerate().try_for_each(|(b, chunk)| {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(());
+    let count = |used: Vec<u64>| usage.iter().zip(used).for_each(|(u, n)| _ = u.fetch_add(n, Ordering::Relaxed));
+    let drawn = |share: f64| progress(share * 100.0 * picture_share);
+    let mut map = match preset.media {
+        Media::Dvd => {
+            let (lut, slots) = (build_scrambler_lut(), frame_slots());
+            fill_image(path, total, ECC_BLOCK_SECTORS, cancel, drawn, |first, out| {
+                let mut used = vec![0; k];
+                write_dvd(&alloc, cb, flat, &lut, &slots, first, out, skip, &mut used);
+                count(used);
+            })
         }
-        let mut local = vec![0u64; k];
-        let mut acc = crate::carver::block_phase(b as u32);
-        for (i, s) in chunk.chunks_exact_mut(SECTOR_BYTES).enumerate() {
-            let lba = (b * ECC_BLOCK_SECTORS + i) as u32;
-            // The file system and files are written over these afterwards; sectors past the
-            // preset's spiral range stay plain zero host data without extrapolating the spiral.
-            if crate::iso9660::is_system_sector(lba, total) || lba < data_end || lba >= model_sectors {
-                local[plain] += slots.len() as u64;
-                continue;
-            }
-            let key = &lut[seed_index(lba)];
-            // Plain data unless a slot is given an entry.
-            s.copy_from_slice(key);
-            for slot in &slots {
-                let mid = lba as f64 * SECTOR_CHANNEL_BITS as f64 + main_byte_bit(slot.first) as f64 + slot.len as f64 * 8.0;
-                let (r, th) = spiral.locate(mid);
-                let (u, v) = (0.5 + r * th.cos() / ro2, 0.5 + r * th.sin() / ro2);
-                let Some(w) = solved.cell(u, v) else {
-                    local[plain] += 1;
-                    continue;
-                };
-                let mut pick = plain;
-                let mut acc = 0.0f32;
-                let (track, along) = spiral_frame_coords(r, th, frame_mm);
-                let thr = r2_threshold(track, along, r2_a1, r2_a2);
-                for (o, &wo) in w.iter().enumerate() {
-                    acc += wo;
-                    if thr < acc {
-                        pick = o;
-                        break;
-                    }
-                }
-                local[pick] += 1;
-                if let Some(entry) = cb.entries.get(pick) {
-                    s[slot.first..slot.first + slot.len].copy_from_slice(&entry.bytes[..slot.len]);
-                }
-            }
-            // Flat positions' pictures, carved over whatever the slots held there.
-            if let Some((f, tone)) = flat {
-                crate::carver::for_each_sample(&spiral, lba, |r, x, y| {
-                    if let Some(grey) = f.sample(x, y) {
-                        crate::carver::tone_run(tone, grey, &mut acc, crate::carver::run_of(s, r));
-                    }
-                });
-            }
-            xor_sector(&lut, lba, s);
+        Media::Cd => {
+            let track = CdTrack::new(&spiral, crate::drive::cd_user_offset(), preset.along_track_bits());
+            fill_image(path, total, CD_CHUNK_SECTORS, cancel, drawn, |first, out| {
+                let mut used = vec![0; k];
+                write_cd(&alloc, cb, flat, &track, first, out, skip, &mut used);
+                count(used);
+            })
         }
-        for (u, l) in usage.iter().zip(local) {
-            u.fetch_add(l, Ordering::Relaxed);
-        }
-        let d = done.fetch_add(1, Ordering::Relaxed) + 1;
-        if d % tick == 0 {
-            progress(CarveProgress { percent: d as f64 / blocks as f64 * 100.0 * picture_share, ..Default::default() });
-        }
-        Ok(())
-    });
-    if run.is_err() {
-        drop(map);
-        let _ = std::fs::remove_file(path);
-        return Err("已取消".into());
-    }
+    }?;
     crate::iso9660::write_system_area(&mut map, crate::iso9660::HOLO_VOLUME, total);
     if let Some(d) = data {
         let area = &mut map[..d.end_sector as usize * SECTOR_BYTES];
         let written = crate::datafs::write(&d.layout, area, cancel, &|done, all| {
-            progress(CarveProgress { percent: 100.0 * (picture_share + (1.0 - picture_share) * done as f64 / all.max(1) as f64), ..Default::default() })
+            progress(100.0 * (picture_share + (1.0 - picture_share) * done as f64 / all.max(1) as f64))
         });
         if let Err(e) = written {
             drop(map);
@@ -1264,7 +1359,7 @@ mod tests {
             let light = carve_bytes(p).iter().filter(|&&b| b == crate::ecma267::LIGHT_BYTE).count() as f64 / CORE_BYTES as f64;
             assert!((light - p).abs() <= 1.0 / CORE_BYTES as f64 + 1e-9, "level {l}: {light} light, wanted {p}");
         }
-        let looks = carve_looks(0.1333);
+        let looks = carve_looks(Media::Dvd, 0.1333);
         assert_eq!(looks.len(), CARVE_LEVELS);
         let luma = |c: &[f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
         let all: Vec<f32> = looks.iter().map(|v| v.iter().map(luma).sum::<f32>()).collect();
@@ -2014,7 +2109,7 @@ mod dead_zone_codebook_tests {
 
     #[test]
     fn the_dead_zone_codebook_adds_entries_and_changes_none() {
-        let (base, extended) = (shared_codebook(0.1333), dead_zone_codebook(0.1333));
+        let (base, extended) = (shared_codebook(0.1333), book(Media::Dvd, 0.1333, true));
         let k = base.1.options;
         let added = codebook::DEAD_ZONE_CARRIER_MOTIFS.len();
         assert_eq!(extended.1.options, k + added);
@@ -2023,8 +2118,121 @@ mod dead_zone_codebook_tests {
         assert_eq!(&extended.1.rgb[..k - 1], &base.1.rgb[..k - 1]);
         assert_eq!(extended.1.rgb.last(), base.1.rgb.last(), "plain data stays last and the same");
         let still = crate::holo::model3d::Scene::of(vec![]);
-        assert_eq!(codebook_for(&still, 0.1333).1.options, k, "a design that does not ask keeps the shared codebook");
+        assert_eq!(codebook_for(&still, &crate::preset::reference_preset()).1.options, k, "a design that does not ask keeps the shared codebook");
         let asks = crate::holo::model3d::Scene { dead_zone_carriers: true, ..still };
-        assert_eq!(codebook_for(&asks, 0.1333).1.options, k + added);
+        assert_eq!(codebook_for(&asks, &crate::preset::reference_preset()).1.options, k + added);
+    }
+
+    /// A CD's solved grid that gives every cell one option only, and never the same as next to it.
+    fn one_option_a_cell(options: usize) -> Solved {
+        let grid = 96;
+        let mut weights = vec![0.0; grid * grid * options];
+        for (c, cell) in weights.chunks_exact_mut(options).enumerate() {
+            cell[(c * 7 + c / grid * 3) % options] = 1.0;
+        }
+        Solved { grid, options, weights, error: 0.0 }
+    }
+
+    /// What a CD holds once burned, walked frame by frame: every byte of a run that is the host's
+    /// is its entry's, wherever CIRC took it from. This runs `write_cd` backwards.
+    #[test]
+    fn cd_runs_hold_the_option_of_the_place_they_land_at() {
+        use cd_codebook::{run_centre, run_place, RUNS_PER_FRAME, RUN_SYMBOLS};
+        let preset = DiscGeometryPreset { along_track_frames: Some(3.0), ..crate::preset::cd_test_preset() };
+        let spiral = preset.spiral().unwrap();
+        let shared = book(Media::Cd, preset.bit_um(), false);
+        let (cb, plain) = (&shared.0, shared.0.entries.len());
+        let solved = one_option_a_cell(plain + 1);
+        let alloc = Allocation { spiral: &spiral, solved: &solved, run_mm: 0.08, r2: r2_constants() };
+        let (first, count) = (150_000u32, 12usize);
+        for user_offset in [ecma130::MODE1_USER_OFFSET, ecma130::MODE2_FORM1_USER_OFFSET] {
+            let track = CdTrack::new(&spiral, user_offset, preset.along_track_bits());
+            let mut used = vec![0u64; plain + 1];
+            let mut disc = vec![0u8; count * SECTOR_BYTES];
+            // In pieces, as a build does.
+            for (i, part) in disc.chunks_mut(5 * SECTOR_BYTES).enumerate() {
+                write_cd(&alloc, cb, None, &track, first + 5 * i as u32, part, |_| false, &mut used);
+            }
+            assert_eq!(used.iter().sum::<u64>(), (count * RUNS_PER_FRAME) as u64 * ecma130::FRAMES_PER_SECTOR as u64);
+            let ro2 = 2.0 * spiral.params.ro;
+            let (mut whole, mut runs, mut held) = (0, 0, 0);
+            let first_frame = first as u64 * 98;
+            for frame in first_frame + ecma130::MAX_DELAY_FRAMES as u64..first_frame + count as u64 * 98 {
+                let mut mine = [0usize; RUNS_PER_FRAME];
+                for (q, place) in track.placements.iter().enumerate() {
+                    let global = (frame - place.delay as u64) * 24 + q as u64;
+                    let (sector, raw) = ((global / 2352) as usize - first as usize, (global % 2352) as usize ^ 1);
+                    let Some(i) = raw.checked_sub(user_offset).filter(|i| *i < SECTOR_BYTES) else { continue };
+                    let (run, at) = run_place(place.slot);
+                    let (r, th) = spiral.locate(run_centre(frame, run) - preset.along_track_bits());
+                    let cell = solved.cell(0.5 + r * th.cos() / ro2, 0.5 + r * th.sin() / ro2).unwrap();
+                    let option = cell.iter().position(|w| *w == 1.0).unwrap();
+                    let recorded = disc[sector * SECTOR_BYTES + i] ^ track.mask[i];
+                    // The drive scrambles a host's zeros into the mask itself.
+                    assert_eq!(recorded, cb.entries.get(option).map_or(track.mask[i], |e| e.bytes[at]), "frame {frame} slot {}", place.slot);
+                    mine[run] += 1;
+                }
+                runs += RUNS_PER_FRAME;
+                held += mine.iter().sum::<usize>();
+                whole += mine.iter().filter(|n| **n == RUN_SYMBOLS).count();
+            }
+            let share = held as f64 / (runs * RUN_SYMBOLS) as f64;
+            assert!((share - 2048.0 / 2352.0).abs() < 0.01, "{share} of the data symbols are the host's");
+            assert!(whole * 3 > runs, "{whole} of {runs} runs are whole");
+        }
+    }
+
+    /// A small CD through the file path: the volume at both ends, and plain data inside the
+    /// calibration's end and past it.
+    #[test]
+    fn cd_design_makes_a_whole_image() {
+        let dir = std::env::temp_dir().join(format!("disc-core-cd-design-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("d.iso");
+        let (measured, total) = (1500u32, 1600u32);
+        let preset = DiscGeometryPreset { total_sectors: measured, ..crate::preset::cd_test_preset() };
+        let shared = book(Media::Cd, preset.bit_um(), false);
+        let solved = one_option_a_cell(shared.1.options);
+        let build = |cb: &Codebook, cancel: bool| {
+            build_iso(&preset, total, cb, &solved, None, None, out.to_str().unwrap(), &AtomicBool::new(cancel), &|_| {})
+        };
+        let summary = build(&shared.0, false).unwrap();
+        assert!((summary.usage.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        let image = std::fs::read(&out).unwrap();
+        assert_eq!(image.len(), total as usize * SECTOR_BYTES);
+        crate::iso9660::tests::assert_system_area(&image, crate::iso9660::HOLO_VOLUME, total);
+        let sector = |lba: u32| &image[lba as usize * SECTOR_BYTES..][..SECTOR_BYTES];
+        assert!(sector(700).iter().any(|b| *b != 0), "the picture");
+        assert!((measured..total).filter(|l| !crate::iso9660::is_system_sector(*l, total)).all(|l| sector(l).iter().all(|b| *b == 0)), "past the calibration");
+        assert!(build(&shared.0, true).is_err() && !out.exists(), "cancelled, nothing is left");
+        assert!(build(&shared_codebook(0.1333).0, false).is_err(), "a DVD's codebook");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Files in a CD's inner ring read back, and leave the picture outside it as it was.
+    #[test]
+    fn cd_design_keeps_files_inside_the_picture() {
+        use crate::holo::data_area;
+        let dir = std::env::temp_dir().join(format!("disc-core-cd-data-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.bin");
+        std::fs::write(&file, vec![0xA5u8; 300_000]).unwrap();
+        let total = 4000u32;
+        let preset = DiscGeometryPreset { total_sectors: total, ..crate::preset::cd_test_preset() };
+        let area: data_area::DataArea = serde_json::from_value(serde_json::json!({ "sources": [{ "path": file }] })).unwrap();
+        let planned = data_area::plan(&area, &preset, total, "FILES").unwrap().unwrap();
+        let shared = book(Media::Cd, preset.bit_um(), false);
+        let solved = one_option_a_cell(shared.1.options);
+        let build = |data: Option<&data_area::Planned>| {
+            let out = dir.join("d.iso");
+            build_iso(&preset, total, &shared.0, &solved, None, data, out.to_str().unwrap(), &AtomicBool::new(false), &|_| {}).unwrap();
+            std::fs::read(&out).unwrap()
+        };
+        let (with, without) = (build(Some(&planned)), build(None));
+        let end = planned.end_sector as usize * SECTOR_BYTES;
+        assert!(end < with.len() / 2, "the ring is only as wide as its files need");
+        assert!(with[..end].windows(300_000).any(|w| w.iter().all(|b| *b == 0xA5)), "the file is there");
+        assert!(with[end..] == without[end..], "the picture outside is untouched");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

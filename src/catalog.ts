@@ -92,6 +92,9 @@ export function issueOf(id: string) {
   return id.match(/^issue-(.+)$/)?.[1] ?? null
 }
 
+/** The calibration came from the library, not from this machine. */
+export const isLibraryId = (id: string) => issueOf(id) != null
+
 /** Discs print codes with uneven spacing and punctuation, so only letters and digits count. */
 export function normalizeCode(text: string) {
   return text.toUpperCase().replace(/[^0-9A-Z]/g, '')
@@ -142,9 +145,24 @@ export function matches(entry: PresetLook & { brand?: string }, query: string) {
   return !q || [entry.stamperCode, entry.mediaId, entry.brand ?? ''].some((f) => normalizeCode(f).includes(q))
 }
 
-/** Best rated first; unrated entries follow, newest first within a tie. */
-export function byRating(a: CatalogEntry, b: CatalogEntry) {
-  return (b.rating?.average ?? -1) - (a.rating?.average ?? -1) || (b.rating?.count ?? 0) - (a.rating?.count ?? 0) || b.createdAt.localeCompare(a.createdAt)
+type Rated = { rating: Rating | null }
+/** Best rated first, then by how many rated it; unrated last. */
+export const byScore = (a: Rated, b: Rated) => (b.rating?.average ?? -1) - (a.rating?.average ?? -1) || (b.rating?.count ?? 0) - (a.rating?.count ?? 0)
+
+/** Best rated first, newest first within a tie. */
+export const byRating = (a: CatalogEntry, b: CatalogEntry) => byScore(a, b) || b.createdAt.localeCompare(a.createdAt)
+
+/** The library row a calibration here stands for: the one it was downloaded as, or the one it was shared as. */
+export const libraryRowOf = (p: DiscGeometryPreset, index: readonly CatalogEntry[]) => (issueOf(p.id) != null ? index.find((e) => e.id === p.id) : sharedAs(p, index))
+
+/** The calibrations here made on discs of this MID, best rated first, then those a real burn has used, then the newest. */
+export function calibrationsFor(mid: string, presets: readonly DiscGeometryPreset[], index: readonly CatalogEntry[]) {
+  const key = normalizeCode(mid)
+  if (!key) return []
+  return presets
+    .filter((p) => normalizeCode(p.mediaId) === key)
+    .map((preset) => ({ preset, rating: libraryRowOf(preset, index)?.rating ?? null }))
+    .sort((a, b) => byScore(a, b) || Number(!!b.preset.burnedAt) - Number(!!a.preset.burnedAt) || b.preset.createdAt.localeCompare(a.preset.createdAt))
 }
 
 /** The GitHub page of a calibration from the library. */

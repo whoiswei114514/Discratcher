@@ -2,12 +2,9 @@
 // d(sinθi + sinθm) = mλ solved per pixel against the radial track pitch, so it moves
 // with the light and the tilt the way the real thing does.
 
-import { RING_GLSL } from './ringMap'
 import { scheme } from './theme'
 
 const MAX_PIXEL_RATIO = 2
-/** How many pictures the disc can show at once. */
-export const MAX_LAYERS = 8
 
 const SPECTRAL_SAMPLES = 18
 const NM_LOW = 400
@@ -69,7 +66,6 @@ void main() {
 
 const FRAGMENT = `#version 300 es
 precision highp float;
-#define MAX_LAYERS ${MAX_LAYERS}
 uniform vec2 uRes;
 uniform mat3 uRot;
 uniform vec3 uCenter;
@@ -87,20 +83,12 @@ uniform float uLight;
 uniform vec4 uBack;
 uniform float uFx;
 uniform float uEtchMix;
-uniform float uArtMix;
-uniform vec3 uArtGeo;
-uniform vec2 uArtTurn;
-uniform int uLayers;
-uniform vec4 uLayerA[MAX_LAYERS];
-uniform vec4 uLayerB[MAX_LAYERS];
-uniform vec4 uLayerC[MAX_LAYERS];
-uniform vec4 uLayerD[MAX_LAYERS];
-uniform vec4 uLayerE[MAX_LAYERS];
+// How far the disc has turned since the burn began, and the radius written so far in mm.
+uniform vec2 uWritten;
 uniform float uCodeLight;
 uniform vec3 uDye;
 uniform sampler2D uEtchA;
 uniform sampler2D uEtchB;
-uniform highp sampler2DArray uArt;
 // A design being burned, its disc face on: shown over what is written so far.
 // uHoloGeo: shown or not, and the radius at the picture's edges in mm.
 uniform sampler2D uHolo;
@@ -175,65 +163,6 @@ vec3 backdrop(vec2 p) {
   return c;
 }
 
-${RING_GLSL}
-// What the carver writes under a point, as grey and coverage; mirrors Composition::sample
-// in artwork.rs. xy is in disc units with y up. uArtGeo holds the recorded band's inner and
-// outer radius and the guard's floor. Per layer, bottom first, uLayerA holds the centre (a
-// share of the diameter, y down) and the turn's cosine and sine; uLayerB the picture's
-// width and height as shares of the diameter, the contrast gain and invert; uLayerC the brightness shift (a share of the grey range), whether it is pixelated and the picture's own pixel size; uLayerD the tile grid: the share of a cell a tile fills (0 when the layer does not repeat), its turn in radians, the row stagger, and 1 when it is bent into a ring; uLayerE the ring's band, as ringBand gives it.
-vec2 carvedAt(vec2 xy) {
-  float discMm = uDiscGeo.x;
-  float r = length(xy) * discMm;
-  // uArtTurn: how far the disc has turned since the burn began, and the radius written so far.
-  float tc = cos(uArtTurn.x), ts = sin(uArtTurn.x);
-  xy = mat2(tc, -ts, ts, tc) * xy;
-  vec2 p = vec2(xy.x, -xy.y) * discMm / (2.0 * uArtGeo.y);
-  float grey = 1.0;
-  // Tiling and pixel snapping jump in uv; the texture's own filtering reads the unbroken slope.
-  vec2 dpx = dFdx(p), dpy = dFdy(p);
-  for (int i = 0; i < MAX_LAYERS; i++) {
-    if (i >= uLayers) break;
-    vec4 a = uLayerA[i], b = uLayerB[i], c = uLayerC[i], e = uLayerD[i], band = uLayerE[i];
-    bool ring = e.w > 0.5;
-    vec2 d = p - a.xy;
-    if (e.x > 0.0) {
-      // A ring repeats as the square it fills.
-      vec2 cell = (ring ? vec2(ringAcross(b.xy, band)) : b.xy) / e.x;
-      float gc = cos(e.y), gs = sin(e.y);
-      vec2 g = vec2(gc * d.x + gs * d.y, -gs * d.x + gc * d.y);
-      float row = floor(g.y / cell.y + 0.5);
-      g.x -= mod(row, 2.0) * e.z * cell.x;
-      g.x -= floor(g.x / cell.x + 0.5) * cell.x;
-      g.y -= row * cell.y;
-      d = vec2(gc * g.x - gs * g.y, gs * g.x + gc * g.y);
-    }
-    vec2 local = vec2(a.z * d.x + a.w * d.y, -a.w * d.x + a.z * d.y);
-    vec2 lx = vec2(a.z * dpx.x + a.w * dpx.y, -a.w * dpx.x + a.z * dpx.y);
-    vec2 ly = vec2(a.z * dpy.x + a.w * dpy.y, -a.w * dpy.x + a.z * dpy.y);
-    vec2 uv = local / b.xy + 0.5, duvx = lx / b.xy, duvy = ly / b.xy;
-    if (ring) {
-      // The ring's slope by differences, derivatives being undefined in a branch; across its seam u wraps.
-      uv = ringUv(local, b.xy, band);
-      duvx = ringUv(local + lx, b.xy, band) - uv;
-      duvy = ringUv(local + ly, b.xy, band) - uv;
-      duvx.x -= floor(duvx.x + 0.5);
-      duvy.x -= floor(duvy.x + 0.5);
-    }
-    vec2 at = uv;
-    // The texture is the picture stretched to a square, so the centre of a source pixel is still its own value.
-    if (c.y > 0.5) at = (clamp(floor(uv * c.zw), vec2(0.0), c.zw - 1.0) + 0.5) / c.zw;
-    vec2 t = textureGrad(uArt, vec3(at, float(i)), duvx, duvy).rg;
-    float y = clamp((t.r * 255.0 - 128.0) * b.z + 128.0 + c.x * 255.0, 0.0, 255.0) / 255.0;
-    y = mix(y, 1.0 - y, b.w);
-    float inside = step(0.0, uv.x) * step(0.0, uv.y) * step(uv.x, 1.0) * step(uv.y, 1.0);
-    grey = mix(grey, y, t.g * inside);
-  }
-  grey = max(grey, uArtGeo.z);
-  // Unrecorded mirror band and lead areas read as the bare disc.
-  float band = step(uArtGeo.x, r) * step(r, uArtGeo.y);
-  return vec2(mix(232.0 / 255.0, grey, band), step(15.0, r) * step(r, discMm - 1.0) * step(r, uArtTurn.y));
-}
-
 vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
 
 void main() {
@@ -249,7 +178,6 @@ void main() {
   float dataOut = uDiscGeo.y;
   float rr = length(local.xy) * discMm;
   float aa = max(fwidth(rr), 0.02);
-  vec2 shownArt = carvedAt(local.xy);
 
   // Shadow thrown on the wall behind. From each point of the wall, look back towards the
   // key light: the point is in shadow where that line passes through the disc. A disc
@@ -328,17 +256,12 @@ void main() {
     metalColor += vec3(1.0, 0.94, 0.82) * etch * mirror * uCodeLight * 0.55;
     metalColor += vec3(0.10, 0.10, 0.12) * bump((rr - 20.6) / 1.8) * uCodeLight;
 
-    // A carved image is the dark and light of the data layer, so it sits under the
-    // rainbow and the lacquer. The image does not spin: a disc being composed is at rest.
-    float carved = data * shownArt.y * uArtMix;
-    float ink = pow(shownArt.x, 2.0);
-    metalColor = mix(metalColor, metalColor * (0.2 + ink) + ink * 0.02, carved);
     if (uHoloGeo.x > 0.0) {
-      float hc = cos(uArtTurn.x), hs = sin(uArtTurn.x);
+      float hc = cos(uWritten.x), hs = sin(uWritten.x);
       vec4 holo = texture(uHolo, mat2(hc, -hs, hs, hc) * local.xy * discMm / (2.0 * uHoloGeo.y) + 0.5);
       // As the editor shows it, over its dark background: the disc there is partly see-through.
       // The picture is in sRGB; the disc is lit in linear light.
-      metalColor = mix(metalColor, pow(holo.rgb * holo.a, vec3(2.2)), step(0.004, holo.a) * data * step(rr, uArtTurn.y) * uHoloGeo.x);
+      metalColor = mix(metalColor, pow(holo.rgb * holo.a, vec3(2.2)), step(0.004, holo.a) * data * step(rr, uWritten.y) * uHoloGeo.x);
     }
 
     // Clear hub: mostly what is behind it, tinted by the polycarbonate.
@@ -364,16 +287,12 @@ void main() {
     color = mix(color, surface * uDim, solid);
   }
 
-  float plain = uArtMix * (1.0 - uFx) * shownArt.y * solid * smoothstep(22.7, 23.0, rr) * (1.0 - smoothstep(dataOut - 0.3, dataOut, rr));
-
   float vignette = 1.0 - mix(0.34, 0.08, uLight) * smoothstep(0.7, 2.3, length(p * vec2(0.8, 1.0)));
   color = aces(color * vignette * 1.05);
   color = pow(color, vec3(1.0 / 2.2));
   // The background's tint and brightness act on the colour as shown, after the tone curve:
   // before it, no brightness could reach white, the curve only nearing 1.
   color *= mix(uBack.rgb, vec3(1.0), solid * step(0.0, t));
-  // With the lights off the preview must show the image's own grey levels, untouched.
-  color = mix(color, shownArt.xxx, plain);
   color += (hash(gl_FragCoord.xy + fract(uTime)) - 0.5) / 255.0;
   fragColor = vec4(color, 1.0);
 }`
@@ -427,9 +346,10 @@ export interface DiscState {
   pitch: number
   seed: number
   etchMix: number
-  artMix: number
-  /** Where the picture sits; see `artPlacement`. */
-  art: ArtPlacement
+  /** Turn since the burn began, in radians, the way the etched code turns. */
+  turnSinceBurn: number
+  /** The design being burned shows only within this radius, mm: the part already written. */
+  writtenMm: number
   /** 0 = ordinary light, 1 = the stamped code is lit for reading. */
   codeLight: number
   /** Centre x, y and half-size of the part of the scene to draw; the default is all of it. */
@@ -444,61 +364,6 @@ export interface DiscState {
   discOuterMm?: number
   /** Data zone outer radius in mm; defaults to discOuterMm - 1.5. */
   dataOuterMm?: number
-}
-
-/** A picture squeezed onto a square: per pixel its luma, then its coverage. */
-export interface ArtField {
-  size: number
-  data: Uint8Array
-}
-
-/** One picture's place and tone, as Composition::sample reads a layer. */
-export interface ArtLayer {
-  /** Centre as a share of the diameter, y down. */
-  x: number
-  y: number
-  /** Width and height as shares of the diameter. */
-  width: number
-  height: number
-  rotationRad: number
-  contrast: number
-  /** -100 to 100, added after the contrast. */
-  brightness: number
-  invert: boolean
-  /** Sample the nearest pixel; the picture's own pixel size is `pixelsW` by `pixelsH`. */
-  pixelated: boolean
-  pixelsW: number
-  pixelsH: number
-  /** Share of a grid cell a tile fills, 0 to 1; 0 when the picture does not repeat. */
-  repeat: number
-  repeatAngleRad: number
-  /** Share of a tile every other row slides along. */
-  repeatStagger: number
-  /** Bent into a ring round its centre. */
-  ring: boolean
-  /** Its band, as `ringBand` gives it. */
-  ringBand: [number, number, number, number]
-}
-
-export interface ArtPlacement {
-  innerMm: number
-  outerMm: number
-  /** Lightest the guard lets a dark pixel be, 0 to 1. */
-  floor: number
-  /** Bottom first, in the order the pictures were given to setArt. */
-  layers: ArtLayer[]
-  /** Turn of the disc since the burn began, in radians, the way the etched code turns. */
-  turn: number
-  /** The picture shows only within this radius: the part already written. */
-  revealMm: number
-}
-
-export const NO_ART: ArtPlacement = { innerMm: 24, outerMm: 58, floor: 0, layers: [], turn: 0, revealMm: 100 }
-
-/** The gain of the carver's contrast curve (contrast_gain in artwork.rs). */
-function contrastGain(contrast: number) {
-  const c = Math.min(100, Math.max(-100, contrast)) * 2.55
-  return (259 * (c + 255)) / (255 * (259 - c))
 }
 
 function rotation(x: number, y: number) {
@@ -519,8 +384,8 @@ export function createDiscRenderer(canvas: HTMLCanvasElement) {
   gl.bindVertexArray(gl.createVertexArray())
 
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
-  // By texture unit: the two etch textures, unit 2 unused here (the art array has its own), the design picture.
-  const textures = [gl.createTexture()!, gl.createTexture()!, gl.createTexture()!, gl.createTexture()!]
+  // By texture unit: the two etch textures, then the design picture.
+  const textures = [gl.createTexture()!, gl.createTexture()!, gl.createTexture()!]
 
   function upload(unit: number, source: TexImageSource) {
     gl!.activeTexture(gl!.TEXTURE0 + unit)
@@ -531,38 +396,16 @@ export function createDiscRenderer(canvas: HTMLCanvasElement) {
     gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_WRAP_S, gl!.CLAMP_TO_EDGE)
     gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_WRAP_T, gl!.CLAMP_TO_EDGE)
   }
-  /** Rows are top first, as the carver indexes them, so these are not flipped. */
-  const artTexture = gl.createTexture()!
-  function uploadArt(fields: ArtField[]) {
-    const size = fields[0]?.size ?? 1
-    gl!.activeTexture(gl!.TEXTURE2)
-    gl!.bindTexture(gl!.TEXTURE_2D_ARRAY, artTexture)
-    gl!.pixelStorei(gl!.UNPACK_FLIP_Y_WEBGL, false)
-    gl!.pixelStorei(gl!.UNPACK_ALIGNMENT, 1)
-    gl!.texImage3D(gl!.TEXTURE_2D_ARRAY, 0, gl!.RG8, size, size, Math.max(fields.length, 1), 0, gl!.RG, gl!.UNSIGNED_BYTE, null)
-    fields.forEach((f, i) => {
-      if (f.size === size) gl!.texSubImage3D(gl!.TEXTURE_2D_ARRAY, 0, 0, 0, i, size, size, 1, gl!.RG, gl!.UNSIGNED_BYTE, f.data)
-    })
-    gl!.pixelStorei(gl!.UNPACK_FLIP_Y_WEBGL, true)
-    gl!.pixelStorei(gl!.UNPACK_ALIGNMENT, 4)
-    gl!.generateMipmap(gl!.TEXTURE_2D_ARRAY)
-    gl!.texParameteri(gl!.TEXTURE_2D_ARRAY, gl!.TEXTURE_MIN_FILTER, gl!.LINEAR_MIPMAP_LINEAR)
-    gl!.texParameteri(gl!.TEXTURE_2D_ARRAY, gl!.TEXTURE_WRAP_S, gl!.CLAMP_TO_EDGE)
-    gl!.texParameteri(gl!.TEXTURE_2D_ARRAY, gl!.TEXTURE_WRAP_T, gl!.CLAMP_TO_EDGE)
-  }
-  uploadArt([])
-
   /** Which of the two etch textures is showing; the other holds the one fading in. */
   let front = 0
 
   const at = (name: string) => gl.getUniformLocation(program, name)
   const u = {
     res: at('uRes'), rot: at('uRot'), center: at('uCenter'), pointer: at('uPointer'), spin: at('uSpin'), time: at('uTime'),
-    scale: at('uScale'), light: at('uLight'), win: at('uWin'), pitch: at('uPitch'), seed: at('uSeed'), dim: at('uDim'), fx: at('uFx'), etchMix: at('uEtchMix'), artMix: at('uArtMix'),
-    artGeo: at('uArtGeo'), holo: at('uHolo'), holoGeo: at('uHoloGeo'), discGeo: at('uDiscGeo'), artTurn: at('uArtTurn'), layers: at('uLayers'), layerA: at('uLayerA'), layerB: at('uLayerB'), layerC: at('uLayerC'), layerD: at('uLayerD'), layerE: at('uLayerE'), codeLight: at('uCodeLight'), dye: at('uDye'), back: at('uBack'), etchA: at('uEtchA'), etchB: at('uEtchB'), art: at('uArt'),
+    scale: at('uScale'), light: at('uLight'), win: at('uWin'), pitch: at('uPitch'), seed: at('uSeed'), dim: at('uDim'), fx: at('uFx'), etchMix: at('uEtchMix'),
+    holo: at('uHolo'), holoGeo: at('uHoloGeo'), discGeo: at('uDiscGeo'), written: at('uWritten'), codeLight: at('uCodeLight'), dye: at('uDye'), back: at('uBack'), etchA: at('uEtchA'), etchB: at('uEtchB'),
   }
-  gl.uniform1i(u.art, 2)
-  gl.uniform1i(u.holo, 3)
+  gl.uniform1i(u.holo, 2)
   /** Radius at the design picture's edges, mm; 0 for none. */
   let holoOuter = 0
 
@@ -587,23 +430,11 @@ export function createDiscRenderer(canvas: HTMLCanvasElement) {
     gl!.uniform1f(u.pitch, s.pitch)
     gl!.uniform1f(u.seed, s.seed)
     gl!.uniform1f(u.etchMix, s.etchMix)
-    gl!.uniform1f(u.artMix, s.artMix)
-    const a = s.art
     const discMm = s.discOuterMm ?? 60
     const dataOut = Math.min(discMm - 0.5, s.dataOuterMm ?? discMm - 1.5)
     gl!.uniform2f(u.discGeo, discMm, dataOut)
-    gl!.uniform3f(u.artGeo, a.innerMm, a.outerMm, a.floor)
-    gl!.uniform2f(u.artTurn, a.turn, a.revealMm)
+    gl!.uniform2f(u.written, s.turnSinceBurn, s.writtenMm)
     gl!.uniform2f(u.holoGeo, holoOuter > 0 ? 1 : 0, holoOuter || 1)
-    const shown = a.layers.slice(0, MAX_LAYERS)
-    gl!.uniform1i(u.layers, shown.length)
-    if (shown.length) {
-      gl!.uniform4fv(u.layerA, shown.flatMap((l) => [l.x, l.y, Math.cos(l.rotationRad), Math.sin(l.rotationRad)]))
-      gl!.uniform4fv(u.layerB, shown.flatMap((l) => [l.width || 1, l.height || 1, contrastGain(l.contrast), l.invert ? 1 : 0]))
-      gl!.uniform4fv(u.layerC, shown.flatMap((l) => [Math.min(100, Math.max(-100, l.brightness || 0)) / 100, l.pixelated ? 1 : 0, Math.max(1, l.pixelsW), Math.max(1, l.pixelsH)]))
-      gl!.uniform4fv(u.layerD, shown.flatMap((l) => [l.repeat, l.repeatAngleRad, l.repeatStagger, l.ring ? 1 : 0]))
-      gl!.uniform4fv(u.layerE, shown.flatMap((l) => l.ringBand))
-    }
     gl!.uniform1f(u.codeLight, s.codeLight)
     gl!.uniform1i(u.etchA, front)
     gl!.uniform1i(u.etchB, 1 - front)
@@ -619,12 +450,10 @@ export function createDiscRenderer(canvas: HTMLCanvasElement) {
     /** The first call shows the code at once; later ones load it to fade in. */
     setEtch: (code: string, immediate: boolean) => upload(immediate ? front : 1 - front, etchCanvas(code)),
     swapEtch: () => (front = 1 - front),
-    /** The pictures, bottom first; `art.layers` must follow the same order. */
-    setArt: (fields: ArtField[]) => uploadArt(fields),
     /** The design being burned, face on with the disc centred and `halfMm` at its edges; null to show none. */
     setPicture: (picture: HTMLCanvasElement | null, halfMm: number) => {
       holoOuter = picture ? halfMm : 0
-      if (picture) upload(3, picture)
+      if (picture) upload(2, picture)
     },
     dispose: () => gl.getExtension('WEBGL_lose_context')?.loseContext(),
   }

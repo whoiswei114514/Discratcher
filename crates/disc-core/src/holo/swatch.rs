@@ -7,14 +7,14 @@
 
 use super::codebook::Codebook;
 use super::frame::{frame_slots, FrameSlot};
-use crate::carver::{create_mapped, CarveProgress};
+use crate::carver::fill_image;
 use crate::ecma267::*;
 use crate::preset::DiscGeometryPreset;
 use crate::spiral::Spiral;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 
 pub const FIRST_RADIUS_MM: f64 = 25.0;
 pub const RING_MM: f64 = 1.4;
@@ -157,7 +157,7 @@ pub fn build_iso(
     output_iso_path: &str,
     layout_path: &Path,
     cancel: &AtomicBool,
-    progress: &(dyn Fn(CarveProgress) + Sync),
+    progress: &(dyn Fn(f64) + Sync),
 ) -> Result<SwatchSummary, String> {
     if preset.media != crate::media::Media::Dvd {
         return Err("码本校准盘只支持 DVD".into());
@@ -167,30 +167,13 @@ pub fn build_iso(
     let path = Path::new(output_iso_path);
     std::fs::write(layout_path, serde_json::to_vec_pretty(&lay).map_err(|e| e.to_string())?)
         .map_err(|e| format!("无法写入 {}：{e}", layout_path.display()))?;
-    let mut map = create_mapped(path, total as u64 * SECTOR_BYTES as u64)?;
-    let lut = build_scrambler_lut();
-    let slots = frame_slots();
-    let done = AtomicU64::new(0);
-    let blocks = (total as u64).div_ceil(ECC_BLOCK_SECTORS as u64);
-    let tick = (blocks / 200).max(1);
-    let run = map.par_chunks_mut(ECC_BLOCK_BYTES).enumerate().try_for_each(|(b, chunk)| {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(());
+    let (lut, slots) = (build_scrambler_lut(), frame_slots());
+    let drawn = |share: f64| progress(share * 100.0);
+    let mut map = fill_image(path, total, ECC_BLOCK_SECTORS, cancel, drawn, |first, out| {
+        for (lba, s) in (first..).zip(out.chunks_exact_mut(SECTOR_BYTES)) {
+            sector(&lay, &slots, &lut, lba, s);
         }
-        for (i, s) in chunk.chunks_exact_mut(SECTOR_BYTES).enumerate() {
-            sector(&lay, &slots, &lut, (b * ECC_BLOCK_SECTORS + i) as u32, s);
-        }
-        let d = done.fetch_add(1, Ordering::Relaxed) + 1;
-        if d % tick == 0 {
-            progress(CarveProgress { percent: d as f64 / blocks as f64 * 100.0, ..Default::default() });
-        }
-        Ok(())
-    });
-    if run.is_err() {
-        drop(map);
-        let _ = std::fs::remove_file(path);
-        return Err("已取消".into());
-    }
+    })?;
     crate::iso9660::write_system_area(&mut map, crate::iso9660::SWATCH_VOLUME, total);
     map.flush().map_err(|e| e.to_string())?;
     drop(map);

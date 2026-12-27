@@ -9,6 +9,7 @@ import {
   Line,
   LineBasicMaterial,
   LineLoop,
+  LineSegments,
   MathUtils,
   Mesh,
   MeshBasicMaterial,
@@ -36,6 +37,8 @@ export interface PictureFrameTarget {
   heightMm: number
   /** Clockwise rotation in degrees, matching HoloImage.rotationDeg. */
   rotationDeg: number
+  /** A crop's box: dashed, for the crop is a boundary and not a picture. */
+  dashed?: boolean
 }
 
 const FRAME_Z_LIFT = 0.04
@@ -44,6 +47,8 @@ const MAX_HANDLE_MM = 7
 const HANDLE_VIEW_RATIO = 0.032
 const STEM_RATIO = 2.8
 const HIT_SCALE = 1.85
+/** Dashes along each side of a crop's box. */
+const DASHES = 16
 
 const CORNERS: readonly { kind: CornerHandleKind; sx: number; sy: number }[] = [
   { kind: 'tl', sx: -1, sy: 1 },
@@ -104,6 +109,14 @@ export function createPictureFrame(groupFor: (positionId: string) => Group) {
   outline.renderOrder = 50
   outline.raycast = () => {}
   root.add(outline)
+
+  // The same line in dashes: pieces of it, so that no other shader is needed.
+  const dashGeo = new BufferGeometry()
+  dashGeo.setAttribute('position', new Float32BufferAttribute(new Float32Array(4 * DASHES * 2 * 3), 3))
+  const dashed = new LineSegments(dashGeo, lineMat)
+  dashed.renderOrder = 50
+  dashed.raycast = () => {}
+  root.add(dashed)
 
   const stemGeo = new BufferGeometry()
   stemGeo.setAttribute('position', new Float32BufferAttribute(new Float32Array(2 * 3), 3))
@@ -201,6 +214,15 @@ export function createPictureFrame(groupFor: (positionId: string) => Group) {
     outlinePos.setXYZ(3, -halfW, halfH, 0)
     outlinePos.needsUpdate = true
     outlineGeo.computeBoundingSphere()
+    const dashPos = dashGeo.getAttribute('position') as Float32BufferAttribute
+    for (let side = 0; side < 4; side++) {
+      const [ax, ay, bx, by] = [outlinePos.getX(side), outlinePos.getY(side), outlinePos.getX((side + 1) % 4), outlinePos.getY((side + 1) % 4)]
+      for (let i = 0; i < DASHES; i++) {
+        for (const [end, k] of [[0, i], [1, i + 0.55]]) dashPos.setXYZ((side * DASHES + i) * 2 + end, ax + ((bx - ax) * k) / DASHES, ay + ((by - ay) * k) / DASHES, 0)
+      }
+    }
+    dashPos.needsUpdate = true
+    dashGeo.computeBoundingSphere()
 
     for (const c of CORNERS) {
       handles.get(c.kind)!.group.position.set(c.sx * halfW, c.sy * halfH, 0)
@@ -237,6 +259,8 @@ export function createPictureFrame(groupFor: (positionId: string) => Group) {
     root.rotation.set(0, 0, -MathUtils.degToRad(target.rotationDeg))
     root.scale.set(1, 1, 1)
     root.visible = true
+    outline.visible = !target.dashed
+    dashed.visible = !!target.dashed
     updateGeometry()
     root.updateMatrixWorld(true)
   }
@@ -288,6 +312,7 @@ export function createPictureFrame(groupFor: (positionId: string) => Group) {
   function dispose() {
     root.removeFromParent()
     outlineGeo.dispose()
+    dashGeo.dispose()
     stemGeo.dispose()
     squareOuterGeo.dispose()
     squareInnerGeo.dispose()

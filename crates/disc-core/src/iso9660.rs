@@ -3,7 +3,7 @@
 //! The filesystem lets the OS recognise and unmount the disc and satisfies burners that
 //! refuse a bare image. It occupies LBA 16..=19, inside the innermost millimetre.
 
-use crate::carver::{create_sized, CarveProgress};
+use crate::carver::create_sized;
 use crate::ecma267::SECTOR_BYTES;
 use crate::rng::SplitMix64;
 use std::io::Write;
@@ -11,7 +11,6 @@ use std::path::Path;
 
 /// Source: the volume label in discprobe `randomdisc.py`.
 pub const CALIBRATION_VOLUME: &str = "DISCPROBE_RANDOM";
-pub const CARVE_VOLUME: &str = "DISCRATCHER";
 pub const HOLO_VOLUME: &str = "DISCRATCHER_HOLO";
 pub const SWATCH_VOLUME: &str = "DISCRATCHER_SWATCH";
 pub const FS_LAST_LBA: usize = 19;
@@ -171,14 +170,6 @@ fn fill_random(s: &mut [u8], lba: usize) {
     }
 }
 
-fn megabytes_per_s(bytes: u64, elapsed: std::time::Duration) -> f64 {
-    let secs = elapsed.as_secs_f64();
-    if secs <= 0.0 {
-        return 0.0;
-    }
-    bytes as f64 / 1e6 / secs
-}
-
 /// Write the calibration image, reporting progress as it goes.
 ///
 /// The file is written straight through rather than through a mapping. Faulting in 4.7 GB
@@ -187,7 +178,7 @@ fn megabytes_per_s(bytes: u64, elapsed: std::time::Duration) -> f64 {
 pub fn generate_calibration_iso(
     path: &Path,
     total_sectors: u32,
-    progress: &(dyn Fn(CarveProgress) + Sync),
+    progress: &(dyn Fn(f64) + Sync),
 ) -> Result<(), String> {
     if total_sectors < 32 {
         return Err("扇区数太少".into());
@@ -195,7 +186,6 @@ pub fn generate_calibration_iso(
     let total = total_sectors as usize;
     let size = total as u64 * SECTOR_BYTES as u64;
     let file = create_sized(path, size)?;
-    let began = std::time::Instant::now();
     let mut out = std::io::BufWriter::with_capacity(4 << 20, file);
 
     // The descriptors sit in the first sectors, over random data.
@@ -224,11 +214,7 @@ pub fn generate_calibration_iso(
         let percent = (done * 100 / total) as i32;
         if percent != last_percent {
             last_percent = percent;
-            progress(CarveProgress {
-                percent: percent as f64,
-                mb_per_s: megabytes_per_s((done * SECTOR_BYTES) as u64, began.elapsed()),
-                max_sector_dark_ratio: 0.0,
-            });
+            progress(percent as f64);
         }
     }
     out.flush().map_err(|e| format!("写入校准镜像失败：{e}"))?;

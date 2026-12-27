@@ -39,6 +39,9 @@ button, input, select { font: inherit; color: inherit; }
 .flow { position: relative; width: 460px; max-width: 46%; display: flex; flex-direction: column; gap: var(--oc-space-md); }
 .flow h1 { font-family: 'SF Pro Display', var(--oc-font-sans); font-size: 34px; font-weight: 600; letter-spacing: -0.02em; color: var(--oc-fg-strong); }
 .row { display: flex; align-items: center; gap: var(--oc-space-sm); }
+/* A setting's name over its control, and a line to type in. */
+.field { display: flex; flex-direction: column; gap: var(--oc-space-2xs); }
+.text-input { width: 100%; min-width: 0; height: var(--oc-size-md); padding: 0 var(--oc-space-sm); border: 0; border-radius: var(--oc-radius-control); background: var(--oc-bg-input); color: var(--oc-fg-default); }
 /* A small text link beside a heading: reset, remove and the like. */
 .action-link { font-size: var(--oc-text-xs); color: var(--oc-fg-muted); text-decoration: none; cursor: pointer; user-select: none; }
 .action-link:hover { color: var(--oc-fg-default); }
@@ -127,7 +130,7 @@ table.data tr.selected td { background: var(--oc-bg-selected); }
   color: var(--oc-fg-default);
   font-size: var(--oc-text-sm);
   line-height: 1.4;
-  white-space: pre-line;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
   box-shadow: var(--oc-shadow-sm);
   pointer-events: none;
@@ -139,4 +142,13 @@ table.data tr.selected td { background: var(--oc-bg-selected); }
 /* Swapping between siblings of one group reads as a content change, not a new tooltip. */
 .app-tooltip-layer.instant { transition: none; }
 
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+/* From one page to the next: the old one fades where it was while the new one settles in over it.
+   `!important`, for these win over a page's own position and transitions. */
+.page-enter-active { transition: opacity 240ms var(--oc-ease), transform 240ms var(--oc-ease) !important; }
+.page-leave-active { position: absolute !important; inset: 0; pointer-events: none; transition: opacity 120ms var(--oc-ease) !important; }
+.page-enter-from { opacity: 0; transform: translateY(8px); }
+.page-leave-to { opacity: 0; }
+.fade-enter-active, .fade-leave-active { transition: opacity 240ms var(--oc-ease) !important; }
+.fade-enter-from, .fade-leave-to { opacity: 0; }
+
+@media (prefers-reduced-motion: reduce) { *, .page-enter-active, .page-leave-active, .fade-enter-active, .fade-leave-active { transition: none !important; } }

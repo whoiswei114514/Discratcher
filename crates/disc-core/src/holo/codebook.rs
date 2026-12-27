@@ -16,7 +16,9 @@
 //! `|g_t| <= 0.48`) and high-frequency bright lines (`1.17..1.25` per µm) without altering
 //! the 12-entry swatch codebook.
 
-use super::efm_plus;
+use super::optics::Spectrum;
+use super::{cd_codebook, design, efm_plus};
+use crate::media::Media;
 use crate::rng::SplitMix64;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -49,8 +51,22 @@ pub struct Entry {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Codebook {
+    /// Left out for a DVD, so a swatch disc's layout reads as it always has.
+    #[serde(default, skip_serializing_if = "Media::is_dvd")]
+    pub media: Media,
     pub bit_um: f64,
     pub entries: Vec<Entry>,
+}
+
+impl Codebook {
+    /// What each entry burns, and last plain data.
+    pub fn spectra(&self) -> Vec<Spectrum> {
+        let entries = self.entries.par_iter();
+        match self.media {
+            Media::Dvd => entries.map(|e| design::entry_spectrum(&e.bytes, self.bit_um)).chain([design::plain_spectrum(self.bit_um)]).collect(),
+            Media::Cd => entries.map(|e| cd_codebook::entry_spectrum(&e.bytes, self.bit_um)).chain([cd_codebook::plain_spectrum(self.bit_um)]).collect(),
+        }
+    }
 }
 
 /// Band powers on the evaluation grid for a run's marks.
@@ -481,7 +497,7 @@ pub fn build(n: usize, bit_um: f64, iters: usize, seed: u64) -> Codebook {
         .enumerate()
         .map(|(k, f0)| search(f0, bit_um, iters, seed ^ (k as u64).wrapping_mul(0x9E37_79B9)))
         .collect();
-    Codebook { bit_um, entries }
+    Codebook { media: Media::Dvd, bit_um, entries }
 }
 
 /// Zero-prefix 1–3 byte periodic choice-free EFM+ cycles spanning the full reachable
@@ -544,7 +560,12 @@ fn entry_from_motif(motif: &[u8], bit_um: f64) -> Entry {
     // Checked in every build: an entry the drive could rewrite would burn something else.
     assert!(e.choices.is_empty(), "periodic motif {motif:02X?} must be choice free");
     let (_, dsv_peak) = efm_plus::dsv(&efm_plus::nrzi(&e.codes));
-    let p = band_power(&efm_plus::transitions(&e.codes[..CORE_BYTES]), bit_um);
+    describe(bytes, &efm_plus::transitions(&e.codes[..CORE_BYTES]), dsv_peak, bit_um)
+}
+
+/// The entry `bytes` makes, aimed at the band its strongest line falls in.
+pub(super) fn describe(bytes: Vec<u8>, transitions: &[u32], dsv_peak: i32, bit_um: f64) -> Entry {
+    let p = band_power(transitions, bit_um);
     let total: f64 = p.iter().sum();
     let (best_k, _) = p
         .iter()
@@ -616,7 +637,7 @@ pub const DEAD_ZONE_CARRIER_MOTIFS: &[&[u8]] = &[
 pub fn with_dead_zone_carriers(cb: &Codebook) -> Codebook {
     let mut entries = cb.entries.clone();
     entries.extend(DEAD_ZONE_CARRIER_MOTIFS.iter().map(|motif| entry_from_motif(motif, cb.bit_um)));
-    Codebook { bit_um: cb.bit_um, entries }
+    Codebook { entries, ..*cb }
 }
 
 /// Build the verified 91-byte dark periodic choice-free entries for `bit_um`.
@@ -632,7 +653,7 @@ pub fn designer_extend(base: &Codebook) -> Codebook {
     entries.extend(periodic_entries(base.bit_um));
     entries.extend(low_carrier_entries(base.bit_um));
     entries.extend(dark_entries(base.bit_um));
-    Codebook { bit_um: base.bit_um, entries }
+    Codebook { entries, ..*base }
 }
 
 #[cfg(test)]
@@ -948,6 +969,7 @@ mod tests {
         }
         specs.push(design::plain_spectrum(bit_um));
         let cand_resp = design::responses_seen(
+            Media::Dvd,
             &specs,
             swatch.entries.len(),
             DEFAULT_SOURCE_BLUR,
@@ -1057,7 +1079,7 @@ mod dead_zone_tests {
             assert_eq!(hit.bytes, bytes, "motif {motif:02X?}");
             assert!(choice_free(&bytes) && hit.dsv_peak <= DSV_SOFT);
         }
-        let base = Codebook { bit_um, entries: periodic_entries(bit_um) };
+        let base = Codebook { media: Media::Dvd, bit_um, entries: periodic_entries(bit_um) };
         let extended = with_dead_zone_carriers(&base);
         assert_eq!(&extended.entries[..base.entries.len()], &base.entries[..], "earlier entries keep their place");
         assert_eq!(extended.entries.len(), base.entries.len() + DEAD_ZONE_CARRIER_MOTIFS.len());

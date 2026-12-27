@@ -703,6 +703,12 @@ pub struct Position {
     /// the turn does not matter. Holds pictures only; its models are left out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spin: bool,
+    /// The lamp it alone is looked at under, in scene space; the scene's when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lamp_mm: Option<[f64; 3]>,
+    /// How far the eye is from the disc for it alone, mm; the scene's when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_mm: Option<f64>,
     /// Its models and pictures, top first: where two want the same disc, the higher wins.
     #[serde(default)]
     pub items: Vec<Item>,
@@ -748,7 +754,7 @@ pub struct Scene {
     /// Files written in the inner ring; the picture is carved outside it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<super::data_area::DataArea>,
-    /// Solve and burn with the dead-zone carriers too (`design::dead_zone_codebook`), an
+    /// Solve and burn with the dead-zone carriers too (`design::book`), an
     /// experiment for colour near the dead diameter; it changes the codebook for everything the
     /// design shows.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -764,7 +770,7 @@ impl Scene {
 
     /// `models` at one position, not turned.
     pub(crate) fn with_models(models: Vec<SceneObject>) -> Self {
-        let at = Position { id: "0".into(), name: String::new(), phi_deg: 0.0, crops: vec![], neutral: None, spin: false, items: vec![] };
+        let at = Position { id: "0".into(), name: String::new(), phi_deg: 0.0, crops: vec![], neutral: None, spin: false, lamp_mm: None, distance_mm: None, items: vec![] };
         Scene::of(vec![at.holding(models.into_iter().map(Item::Model).collect())])
     }
 }
@@ -1013,6 +1019,37 @@ pub fn load_mesh_or_builtin(path: &str) -> Result<Arc<Mesh>, String> {
     Ok(mesh)
 }
 
+/// Hashes the few integers of a grid cell or a vertex: a model has millions of them, and the
+/// standard hasher took most of the time a large one needed to load. Only for maps that are never
+/// walked, so the order they would give does not matter.
+#[derive(Default)]
+struct CornerHasher(u64);
+
+impl std::hash::Hasher for CornerHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    fn write_usize(&mut self, _: usize) {
+        // The length of an array, always the same.
+    }
+    fn finish(&self) -> u64 {
+        // The map takes its bucket from the low bits, which a multiplication mixes least.
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+type CornerHash = std::hash::BuildHasherDefault<CornerHasher>;
+
 /// Merge the vertices of each cell of a grid over the model, on the finest grid that leaves
 /// at most `max_tris` triangles. A mesh already under the limit is returned untouched.
 pub fn simplify_mesh(mesh: Mesh, max_tris: usize) -> Mesh {
@@ -1039,14 +1076,15 @@ pub fn simplify_mesh(mesh: Mesh, max_tris: usize) -> Mesh {
 fn cluster_mesh(mesh: &Mesh, lo: V3, per_unit: f64) -> Mesh {
     use std::collections::{HashMap, HashSet};
     // A cluster belongs to one material so a texture does not bleed across material seams.
-    let mut ids: HashMap<([i32; 3], u32), u32> = HashMap::new();
+    // The cell and the material as one number: a grid is 512 cells across at most.
+    let mut ids: HashMap<u64, u32, CornerHash> = HashMap::default();
     let mut sums: Vec<(V3, V3, f64, f64, [f64; 2], u32)> = Vec::new();
     let mut corners: Vec<[u32; 3]> = Vec::with_capacity(mesh.tris.len());
     for tri in &mesh.tris {
         let mut c = [0u32; 3];
         for (slot, v) in c.iter_mut().zip(tri) {
-            let cell = [0, 1, 2].map(|a| ((v.pos[a] - lo[a]) * per_unit) as i32);
-            let id = *ids.entry((cell, v.material)).or_insert_with(|| {
+            let cell = (0..3).fold(v.material as u64, |key, a| key << 10 | ((v.pos[a] - lo[a]) * per_unit) as u64);
+            let id = *ids.entry(cell).or_insert_with(|| {
                 sums.push(([0.0; 3], [0.0; 3], 0.0, 0.0, [0.0; 2], v.material));
                 (sums.len() - 1) as u32
             });
@@ -1061,7 +1099,7 @@ fn cluster_mesh(mesh: &Mesh, lo: V3, per_unit: f64) -> Mesh {
         }
         corners.push(c);
     }
-    let mut seen: HashSet<[u32; 3]> = HashSet::new();
+    let mut seen: HashSet<[u32; 3], CornerHash> = HashSet::default();
     let mut tris = Vec::new();
     for c in corners {
         if c[0] == c[1] || c[1] == c[2] || c[0] == c[2] {
@@ -1105,8 +1143,8 @@ pub fn mesh_to_display_bytes(mesh: &Mesh) -> Result<Vec<u8>, String> {
     let mut normals: Vec<f32> = Vec::with_capacity(norm.tris.len() * 3);
     let mut uvs: Vec<f32> = Vec::with_capacity(norm.tris.len() * 3);
     let mut indices: Vec<u32> = Vec::with_capacity(norm.tris.len() * 3);
-    let mut dedup: std::collections::HashMap<([u32; 3], [u32; 3], [u32; 2], u32), u32> =
-        std::collections::HashMap::with_capacity(norm.tris.len());
+    let mut dedup: std::collections::HashMap<([u32; 3], [u32; 3], [u32; 2], u32), u32, CornerHash> =
+        std::collections::HashMap::with_capacity_and_hasher(norm.tris.len(), CornerHash::default());
 
     // Keep each material's triangles together so WebGL can draw one group per material.
     let mut buckets: std::collections::BTreeMap<u32, Vec<&[Vertex; 3]>> = std::collections::BTreeMap::new();
@@ -2374,37 +2412,38 @@ fn load_gltf_json(
                 .and_then(|a| a.get("COLOR_0"))
                 .and_then(|v| v.as_u64())
                 .and_then(|a| read_color(a as usize));
-            let shade = |i: usize| {
-                let color = colors.as_ref().and_then(|c| c.get(i)).copied().unwrap_or([1.0; 3]);
-                textures.albedo(material, uv.as_ref().and_then(|u| u.get(i)).copied(), color)
-            };
+            // Once for each vertex: about six corners share it.
+            let positions: Vec<V3> = raw_pos.par_iter().map(|&p| m4_point(world, p)).collect();
+            let normals: Vec<Option<V3>> = (0..raw_pos.len())
+                .into_par_iter()
+                .map(|i| raw_nrm.as_ref().and_then(|ns| ns.get(i)).and_then(|&n| m4_normal(world, n)))
+                .collect();
+            let albedos: Vec<f32> = (0..raw_pos.len())
+                .into_par_iter()
+                .map(|i| {
+                    let color = colors.as_ref().and_then(|c| c.get(i)).copied().unwrap_or([1.0; 3]);
+                    textures.albedo(material, uv.as_ref().and_then(|u| u.get(i)).copied(), color)
+                })
+                .collect();
             let indices: Vec<usize> = match prim.get("indices").and_then(|v| v.as_u64()).map(|v| v as usize) {
                 Some(ii) => read_indices(ii)?,
                 None => (0..raw_pos.len()).collect(),
             };
 
+            let mat_idx = textures.material_index(material);
             let mut push_tri = |i0: usize, i1: usize, i2: usize| {
-                if i0 >= raw_pos.len() || i1 >= raw_pos.len() || i2 >= raw_pos.len() {
+                if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
                     return;
                 }
-                let p0 = m4_point(world, raw_pos[i0]);
-                let p1 = m4_point(world, raw_pos[i1]);
-                let p2 = m4_point(world, raw_pos[i2]);
+                let (p0, p1, p2) = (positions[i0], positions[i1], positions[i2]);
                 let Some(flat_n) = unit3(cross3(sub3(p1, p0), sub3(p2, p0))) else { return };
-                let n_of = |idx: usize| -> V3 {
-                    raw_nrm
-                        .as_ref()
-                        .and_then(|ns| ns.get(idx))
-                        .and_then(|&n| m4_normal(world, n))
-                        .unwrap_or(flat_n)
-                };
-                let uv_of = |idx: usize| uv.as_ref().and_then(|u| u.get(idx)).copied().unwrap_or([0.0; 2]);
-                let mat_idx = textures.material_index(material);
-                tris.push([
-                    Vertex { pos: p0, normal: n_of(i0), albedo: shade(i0), uv: uv_of(i0), material: mat_idx },
-                    Vertex { pos: p1, normal: n_of(i1), albedo: shade(i1), uv: uv_of(i1), material: mat_idx },
-                    Vertex { pos: p2, normal: n_of(i2), albedo: shade(i2), uv: uv_of(i2), material: mat_idx },
-                ]);
+                tris.push([(i0, p0), (i1, p1), (i2, p2)].map(|(i, pos)| Vertex {
+                    pos,
+                    normal: normals[i].unwrap_or(flat_n),
+                    albedo: albedos[i],
+                    uv: uv.as_ref().and_then(|u| u.get(i)).copied().unwrap_or([0.0; 2]),
+                    material: mat_idx,
+                }));
             };
 
             match mode {

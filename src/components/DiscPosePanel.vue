@@ -6,8 +6,7 @@
       <UiButton icon-only variant="ghost" :icon="mdiClose" :aria-label="t('tuner.close')" @click="close" />
     </div>
     <div class="fields">
-      <p v-if="!tunable(s.view)" class="small muted">{{ t('tuner.carve') }}</p>
-      <template v-else-if="poseTuner.tune">
+      <template v-if="poseTuner.tune">
         <template v-for="g in GROUPS" :key="g.label">
           <div class="group small muted">{{ t(g.label) }}</div>
           <UiSlider
@@ -38,11 +37,11 @@
         <UiButton variant="ghost" @click="poseTuner.backdrop[scheme] = { ...DEFAULT_BACKDROP[scheme] }">{{ t('tuner.backDefault') }}</UiButton>
       </div>
     </div>
-    <template v-if="tunable(s.view) && poseTuner.tune">
+    <template v-if="poseTuner.tune">
       <code class="mono small selectable">{{ poseSource(poseTuner.tune) }}</code>
       <div class="row">
         <UiButton variant="solid" @click="save">{{ saved ? t('tuner.saved') : t('tuner.save') }}</UiButton>
-        <UiButton @click="copy">{{ copied ? t('tuner.copied') : t('tuner.copy') }}</UiButton>
+        <UiCopyButton :text="poseSource(poseTuner.tune)" @copied="onCopied">{{ copied ? t('tuner.copied') : t('tuner.copy') }}</UiCopyButton>
         <span class="grow" />
         <UiButton variant="ghost" @click="reset">{{ t('tuner.reset') }}</UiButton>
         <UiButton variant="ghost" :disabled="!poseTuner.saved[s.view]" @click="forgetPose(s.view)">{{ t('tuner.default') }}</UiButton>
@@ -55,12 +54,13 @@
 // The disc pose tuner: sliders for the decorative disc on the current page, saved per page.
 import { mdiClose } from '@mdi/js'
 import { computed, ref } from 'vue'
-import { forgetPose, DEFAULT_BACKDROP, poseSource, poseTuner, savePose, tunable, type PoseTune } from '../discPose'
+import { forgetPose, DEFAULT_BACKDROP, poseSource, poseTuner, savePose, type PoseTune } from '../discPose'
 import { scheme } from '../theme'
 import { t } from '../i18n'
 import { useStudio } from '../stores/studio'
 import UiButton from './UiButton.vue'
 import UiColorPicker from './UiColorPicker.vue'
+import UiCopyButton from './UiCopyButton.vue'
 import UiSlider from './UiSlider.vue'
 
 const s = useStudio()
@@ -109,11 +109,7 @@ function flash(flag: { value: boolean }) {
 }
 const copied = ref(false)
 const saved = ref(false)
-async function copy() {
-  if (!poseTuner.tune) return
-  await navigator.clipboard.writeText(poseSource(poseTuner.tune)).catch(() => {})
-  flash(copied)
-}
+const onCopied = () => flash(copied)
 function save() {
   savePose(s.view)
   flash(saved)

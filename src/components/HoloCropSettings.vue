@@ -1,9 +1,5 @@
 <template>
   <section class="section">
-    <div class="title row">
-      <span class="grow ellipsis">{{ cropLabel(crop) }}</span>
-      <a class="action-link" role="button" tabindex="0" @click="reset" @keydown.enter="reset">{{ t('holo.reset') }}</a>
-    </div>
     <!-- Whether it adds its shape to what the crops before it keep, or cuts it out. -->
     <UiSegmented :model-value="crop.mode" :options="modeOptions" @update:model-value="choose({ mode: $event as CropMode })" />
     <template v-if="crop.kind === 'sector'">
@@ -79,7 +75,7 @@
 // The settings of one crop shape. It changes the crop itself, telling the page before and after.
 import { mdiImageOutline } from '@mdi/js'
 import { computed } from 'vue'
-import { cropLabel, sectorWords } from '../holo/cropWords'
+import { sectorWords } from '../holo/cropWords'
 import { CROP_MODES, CROP_SIDES, makeCircleCrop, makePolygonCrop, makeSectorCrop, MAX_CROP_OFFSET_DEG, round1, type CropMode, type CropSide, type HoloCrop, type HoloSectorCrop, type HoloShapeCrop, type MaskChannel } from '../holo/scene'
 import { t } from '../i18n'
 import UiAdvanced from './UiAdvanced.vue'
@@ -161,4 +157,5 @@ function reset() {
   const { x, y, size } = c.kind === 'polygon' ? makePolygonCrop() : c.kind === 'circle' ? makeCircleCrop() : { x: 0, y: 0, size: 1 }
   set({ x, y, size, stretchX: 1, stretchY: 1, rotationDeg: 0 })
 }
+defineExpose({ reset })
 </script>

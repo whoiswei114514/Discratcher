@@ -52,7 +52,7 @@ impl Scsi {
         let mut err = 0;
         let h = unsafe { ds_open(name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()), &mut err) };
         if h.is_null() {
-            return Err(format!("IOKit 打开失败：0x{:08X}", err as u32));
+            return Err(format!("无法使用光驱，可能正被其他程序占用，或连接已中断。请关闭其他刻录软件，或重新插拔光驱后重试（IOKit 0x{:08X}）", err as u32));
         }
         Ok(Self(h))
     }
@@ -63,19 +63,24 @@ impl Scsi {
             Some(d) => (2, d.as_mut_ptr(), d.len() as u32),
             None => (0, std::ptr::null_mut(), 0),
         };
+        let op = cdb.first().copied().unwrap_or(0);
         let (mut status, mut sense, mut t) = (0u8, [0u8; 3], 0f64);
         let rc = unsafe {
             ds_exec(self.0, cdb.as_ptr(), cdb.len() as u8, dir, ptr, len, 30_000, &mut status, sense.as_mut_ptr(), &mut t)
         };
         if rc != 0 {
-            return Err(format!("SCSI 任务失败：0x{:08X}", rc as u32));
+            return Err(super::command_failure(op, super::DRIVE_LOST, &format!("IOKit 0x{:08X}", rc as u32)));
         }
         if status != 0 {
-            let op = cdb.first().copied().unwrap_or(0);
             return Err(super::sense_failure(op, status, sense[0], sense[1], sense[2]));
         }
         Ok(t)
     }
+}
+
+/// A read through the block device, which gives a system error and no sense code.
+fn raw_read_failure(lba: u32, e: std::io::Error) -> String {
+    format!("读取光盘失败：光盘的这一部分读不出来，或光驱连接已中断。请擦净盘面、重新插拔光驱后重试（LBA {lba}，{e}）")
 }
 
 /// `true` when the read bypasses the cache per spec of the transport.
@@ -120,7 +125,7 @@ impl TimedDrive for MacDrive {
             }
             Transport::Raw(f) => {
                 use std::os::unix::fs::FileExt;
-                f.read_exact_at(&mut buf, lba as u64 * 2048).map_err(|e| format!("读取 LBA {lba} 失败：{e}"))?;
+                f.read_exact_at(&mut buf, lba as u64 * 2048).map_err(|e| raw_read_failure(lba, e))?;
                 Ok(TimedRead { t_end_ns: self.epoch.elapsed().as_nanos() as f64 })
             }
         }
@@ -131,7 +136,7 @@ impl TimedDrive for MacDrive {
             Transport::Scsi(s) => s.exec(&mmc::read12(lba, 1, false), Some(&mut buf[..])).map(|_| ()),
             Transport::Raw(f) => {
                 use std::os::unix::fs::FileExt;
-                f.read_exact_at(buf, lba as u64 * 2048).map_err(|e| format!("读取 LBA {lba} 失败：{e}"))
+                f.read_exact_at(buf, lba as u64 * 2048).map_err(|e| raw_read_failure(lba, e))
             }
         }
     }

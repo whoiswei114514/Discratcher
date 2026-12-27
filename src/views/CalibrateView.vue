@@ -8,8 +8,8 @@
         <span class="mono selectable">{{ discMid }}</span>
       </div>
       <div class="step">
-        <span class="grow">{{ line }}</span>
-        <UiButton variant="solid" :disabled="!ready || !!s.job || deciding" @click="begin()">{{ t('cal.start') }}</UiButton>
+        <span class="grow" data-tutorial="cal.line">{{ line }}</span>
+        <UiButton variant="solid" data-tutorial="cal.button" :disabled="!ready || !!s.job || deciding" @click="begin()">{{ t('cal.start') }}</UiButton>
       </div>
       <div v-if="isMock" class="dev row small">
         <span class="grow muted">{{ t('cal.devNote') }}</span>
@@ -550,6 +550,13 @@ function simulate() {
   s.refreshDrives(true).then(begin)
 }
 
+s.calibration = {
+  inspect: () => (s.drive ? call<DiscKind>('inspect_disc', { driveId: s.drive.id }) : Promise.resolve('none')),
+  burn: burnCalibration,
+  measure: measureCalibration,
+  setLevel: (l) => (level.value = l),
+}
+
 onMounted(() => {
   on<CalibRungEvent>('calib://rung-progress', (e) => {
     const clock = performance.now()
@@ -567,7 +574,6 @@ onMounted(() => {
 </script>
 
 <style scoped>
-.field { display: flex; flex-direction: column; gap: var(--oc-space-2xs); }
 .step { display: flex; align-items: center; gap: var(--oc-space-sm); }
 .dev { padding-top: var(--oc-space-sm); border-top: 1px dashed var(--oc-border-muted); }
 </style>

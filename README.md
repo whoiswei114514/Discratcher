@@ -47,7 +47,7 @@
 </p>
 
 > [!NOTE]
-> Discratcher is at an early stage and **supports DVD and CD-R (CD-R patterns come out faint)**. Blu-ray is not supported yet. The combinations tested so far are under [Platform support](#platform-support), and [issues](https://github.com/POPCORNBOOM/Discratcher/issues) are welcome. For CDs the more mature choice is [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio).
+> Discratcher is at an early stage and **supports DVD and CD-R (CD-R patterns come out much fainter than on DVD)**. Blu-ray is not supported yet. The combinations tested so far are under [Platform support](#platform-support), and [issues](https://github.com/POPCORNBOOM/Discratcher/issues) are welcome. For CDs the more mature choice is [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio).
 
 ## Features
 
@@ -99,11 +99,13 @@ With more than one drive attached, a drive picker appears on the page, and your 
 - **Depth**: select a picture and press "Give it depth"; it is raised into a relief that turns about its upright as the disc is tilted. The first use installs a depth model of about 95 MB. Pictures are worked on locally.
 - **Export a render**: save the burned look, the design, or both together as a PNG of 1024 to 4096 px, or as a frame sequence across the tilt.
 
-## Let an AI assistant help design (MCP)
+## MCP server
 
-Turn it on in Settings > AI and models, press "Copy settings", and paste them into an assistant that speaks MCP (Claude Code, Cursor and others). It can read the open design, add and adjust pictures, videos, models and text, and look at renders. Every change shows at once and can be undone.
+Turn on "MCP server" in Settings > MCP and models, press "Copy the setup prompt", and send it to an agent that speaks MCP (Claude Code, Cursor and others), which then sets itself up. It can read the open design, add and adjust pictures, videos, models, text, view groups, crops and lighting, look at renders, open and save designs, export an ISO, download and choose calibrations, and open the burn page. Every change to a design shows at once and can be undone. Each ability has a switch of its own. While an agent is at work, dots appear above the settings button; hover over them to see what it did.
 
-It cannot burn, erase, eject or calibrate: burning always takes you pressing the button. The server listens on this computer only, needs a token, and is off by default. Renders and the design's contents are sent to the assistant you connect.
+> Note: The server listens on this computer only, turns away requests from web pages, and is off by default. While it is on, any program on this computer can connect. Renders and the design's contents are sent to the client you connect.
+
+Community project (third-party): [discratcher-showcase](https://github.com/YuanApollo/discratcher-showcase) turns a design's simulated look into showcase videos, Motion Photos and Live Photos over MCP.
 
 ## Updates
 
@@ -124,7 +126,7 @@ The app looks for a new version at startup, or you can use Help → Check for up
 | DVD+R | Tested (VR5F16-01294) |
 | DVD+RW | Tested (Unis, MKM A02, 14AA0412): a written disc is quick-erased before the burn |
 | DVD-RW | Should work, unverified |
-| CD-R | Tested: the pattern shows but is faint, possibly down to the discs used |
+| CD-R | Tested: everything that works on DVD works, colour pictures and 3D models included, but comes out much fainter |
 | CD-RW | Not supported: burns were unreliable in testing |
 | Blu-ray, DVD-RAM, dual-layer DVD | Not supported |
 

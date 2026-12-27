@@ -1,0 +1,11 @@
+/* A list of what a view group holds: its crops, its contents, the files in the data ring. */
+.obj-list { position: relative; display: flex; flex-direction: column; gap: 2px; }
+.obj-row { display: flex; align-items: center; gap: var(--oc-space-sm); height: 40px; padding: 0 var(--oc-space-2xs) 0 var(--oc-space-xs); border-radius: var(--oc-radius-control); cursor: pointer; user-select: none; }
+.obj-row:hover { background: var(--oc-bg-hover); }
+.obj-row.on { background: var(--oc-bg-selected, var(--oc-bg-hover)); box-shadow: inset 0 0 0 1px var(--oc-accent); }
+.obj-row.hidden .thumb, .obj-row.hidden .ellipsis { opacity: 0.5; }
+.obj-row.dragging { position: relative; z-index: 1; cursor: grabbing; box-shadow: inset 0 0 0 1px var(--oc-accent), var(--oc-shadow-md); background: var(--oc-bg-raised); }
+.obj-tools { display: flex; opacity: 0; }
+.obj-row:hover .obj-tools, .obj-row.on .obj-tools, .obj-row:focus-within .obj-tools { opacity: 1; }
+.thumb { width: 30px; height: 30px; flex: none; display: grid; place-items: center; border-radius: 4px; background: var(--oc-bg-base); }
+img.thumb { object-fit: cover; }

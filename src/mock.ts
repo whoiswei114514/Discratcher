@@ -40,10 +40,10 @@ function mockWeights(grid: number): ArrayBuffer {
 function mockTables(): ArrayBuffer {
   const [options, gt, gr, groove] = [2, 400, 64, 64]
   // No carve levels in the mock (`turntable::response_tables`).
-  const out = new ArrayBuffer(28 + (options * gt * gr + groove) * 12)
+  const out = new ArrayBuffer(32 + (options * gt * gr + groove) * 12)
   new Uint32Array(out, 0, 5).set([options, gt, gr, groove, 0])
-  new Float32Array(out, 20, 2).set([2, 0.01])
-  const rgb = new Float32Array(out, 28)
+  new Float32Array(out, 20, 3).set([2, 0.01, 0.153])
+  const rgb = new Float32Array(out, 32)
   for (let i = 0; i < gt * gr; i++) {
     const g = (Math.floor(i / gr) / (gt - 1)) * 2
     const v = Math.exp(-(((g - 0.35) / 0.12) ** 2))
@@ -55,7 +55,6 @@ let saved: { id: string }[] = []
 const log: { id: string }[] = []
 let stop = false
 let mockTemp = ''
-const compositions = new Map<string, unknown>()
 const holoScenes = new Map<string, string>()
 /** The user's saved templates, by name: each a design's scene as JSON. */
 const templates = new Map<string, string>()
@@ -136,7 +135,9 @@ export const openUrl = (url: string) => {
 const keptPictures: Record<string, string> = {}
 let mockDepth = false
 let mockMcp = false
-const mcpStateNow = () => ({ enabled: mockMcp, running: mockMcp, url: 'http://127.0.0.1:41837/mcp', token: 'mock-token', trouble: null })
+let mockPort = 41837
+let mockAllow = { view: true, edit: true, render: true, files: true, prepare: true, disc: false }
+const mcpStateNow = () => ({ enabled: mockMcp, running: mockMcp, port: mockPort, defaultPort: 41837, url: `http://127.0.0.1:${mockPort}/mcp`, allow: mockAllow, trouble: null })
 declare global { var __mockVideo: ArrayBuffer | undefined; var __mockRenders: Record<string, string> | undefined; var __mockReplies: unknown[] | undefined; var __mockAsk: ((name: string, args?: unknown) => void) | undefined }
 // From the console: call a tool as an assistant would, and read `__mockReplies`.
 globalThis.__mockAsk = (name, args = {}) => emit('mcp://call', { id: Date.now(), name, args })
@@ -154,6 +155,7 @@ export async function call(cmd: string, a: Record<string, any>): Promise<unknown
       return [{ key: 'mock-1', id: '', vendor: 'HL-DT-ST', product: 'DVDRAM GUD1N', revision: '1.01', mediaPresent: m !== 'none', mediaType: m === 'none' ? 'None' : m === 'cd' ? 'CD-R' : m === 'rw' || probing ? 'DVD+RW' : 'DVD-R', mediaId: m === 'none' || probing ? '' : 'CMC MAG. AM3', totalSectors, isBlank: m === 'blank' || m === 'mini' || m === 'cd', writeSpeeds: probing ? [] : m === 'cd' ? [10, 16, 24] : m === 'rw' ? [2, 4] : undefined, supported: m !== 'none' && !probing, disc: m === 'none' || probing ? 'none' : m === 'rw' ? 'erasable' : 'blank', rewritable: m === 'rw', probing, imageSectors }, ...others]
     }
     case 'eject_disc': setMockDisc('none'); return null
+    case 'erase_disc': await wait(1500); setMockDisc('blank'); return null
     case 'user_locales': return { dir: '/Users/demo/Library/Application Support/discratcher/locales', files: globalThis.__mockLocales ?? [], problems: [] }
     case 'inspect_disc':
       return ({ none: 'none', cd: 'blank', blank: 'blank', mini: 'blank', written: 'calibration', rw: 'other' } as Record<string, string>)[media()] ?? 'none'
@@ -219,37 +221,13 @@ export async function call(cmd: string, a: Record<string, any>): Promise<unknown
     case 'plugin_calibration_post_measure': return null
     case 'mcp_state': return mcpStateNow()
     case 'mcp_enable': mockMcp = !!a.on; return mcpStateNow()
+    case 'mcp_port': mockPort = a.port; return mcpStateNow()
+    case 'mcp_allow': mockAllow = a.allow; return mcpStateNow()
     case 'mcp_reply': (globalThis.__mockReplies ??= []).push(a); return null
     case 'analyze_artwork':
       if (keptPictures[a.imagePath]) return { width: 640, height: 360, darkRatio: 0.3, suggestInvert: false, maxBlackRunPx: 10, thumbnail: keptPictures[a.imagePath] }
       if (drawnTexts[a.imagePath]) return { width: 1200, height: 288, darkRatio: 0.1, suggestInvert: false, maxBlackRunPx: 10, thumbnail: drawnTexts[a.imagePath] }
       return { width: 2048, height: String(a.imagePath).includes('wide') ? 1024 : 2048, darkRatio: 0.41, suggestInvert: true, maxBlackRunPx: 86, thumbnail: disc(256, 30) }
-    case 'preview_texture': {
-      // An "F" over a gradient, so turns and mirroring are easy to see; "wide" pictures are 2:1.
-      const n = 512, d = new Uint8Array(n * n * 2), wide = String(a.imagePath).includes('wide')
-      for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
-        const i = (y * n + x) * 2
-        const f = (x > 120 && x < 180 && y > 100 && y < 420) || (x > 120 && x < 400 && y > 100 && y < 160) || (x > 120 && x < 330 && y > 240 && y < 290)
-        d[i] = f ? 0 : wide ? 255 - (x / n) * 135 : 120 + (x / n) * 135
-        d[i + 1] = wide && Math.hypot(x - 256, y - 256) > 250 ? 0 : 255
-      }
-      await wait(30)
-      return d.buffer
-    }
-    case 'save_composition': compositions.set(a.path, JSON.stringify(a.layers)); return null
-    case 'open_composition': {
-      const c = compositions.get(a.path)
-      if (!c) throw '不是 Discratcher 构图文件'
-      return JSON.parse(c as string)
-    }
-    case 'simulate_disc_preview':
-      await wait(60)
-      return disc(a.previewSize, a.config.servoSafeDither ? 90 : 0)
-    case 'build_carved_iso': {
-      const sectors = a.discImage ?? a.config.preset.totalSectors ?? 2295104
-      for (let p = 0; p <= 100; p += 5) { emit('carve://progress', { percent: p, mbPerS: 512, maxSectorDarkRatio: 0.652 }); await wait(40) }
-      return { summary: { outputIsoPath: a.config.outputIsoPath, totalSectors: sectors, bytes: sectors * 2048, elapsedSeconds: 9.2, mbPerS: 511, meanDarkRatio: 0.21, maxSectorDarkRatio: 0.652, maxDarkRunBytes: 2, servoSafe: true, limitOk: true }, audit: { sectors, foreignBytes: 0, maxSectorDarkRatio: 0.652, worstLba: 912344 } }
-    }
     case 'start_calibration': {
       const rungs = []
       stop = false

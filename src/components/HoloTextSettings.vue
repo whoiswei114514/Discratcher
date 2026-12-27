@@ -170,8 +170,6 @@ function reset() {
 </script>
 
 <style scoped>
-.field { display: flex; flex-direction: column; gap: var(--oc-space-2xs); }
-.text-input { width: 100%; min-width: 0; height: var(--oc-size-md); padding: 0 var(--oc-space-sm); border: 0; border-radius: var(--oc-radius-control); background: var(--oc-bg-input); color: var(--oc-fg-default); }
 .swatches { display: flex; align-items: center; gap: var(--oc-space-sm); }
 .swatch {
   position: relative; width: 20px; height: 20px; flex: none; padding: 0; border: 0; border-radius: 50%;

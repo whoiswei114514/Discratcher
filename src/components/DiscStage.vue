@@ -1,24 +1,21 @@
 <template>
   <canvas ref="canvas" class="disc-stage" aria-hidden="true" />
   <!-- The magnifier that aims at the stamped code while the code field is in use. -->
-  <div ref="lens" class="lens" aria-hidden="true"><canvas ref="lensCanvas" /></div>
+  <div ref="lens" data-tutorial="models.loupe" class="lens" aria-hidden="true"><canvas ref="lensCanvas" /></div>
 </template>
 
 <script setup lang="ts">
 // The one disc in the app. It sits under every page; each page only says where it wants
 // the disc to be, and the disc travels there.
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { CARVE_FIT, lookOf } from '../discLook'
-import { createDiscRenderer, MAX_LAYERS, NO_ART, type ArtPlacement, type DiscState } from '../discRenderer'
+import { lookOf } from '../discLook'
+import { createDiscRenderer, type DiscState } from '../discRenderer'
 import { isCd } from '../etaModel'
 import { physicalOuterMm, physicalOuterOfSize } from '../holo/constants'
-import { layerExtent } from '../layers'
-import { ringBand } from '../ringMap'
-import { useComposition } from '../stores/composition'
 import { useProcess } from '../stores/process'
 import { useStudio } from '../stores/studio'
 import { scheme } from '../theme'
-import { backdropUniform, hexToRgb, poseTuner, rgbToHex, tunable, type PoseTune } from '../discPose'
+import { backdropUniform, hexToRgb, poseTuner, rgbToHex, type PoseTune } from '../discPose'
 
 interface Pose {
   x: number
@@ -37,7 +34,6 @@ const POSE_RATE = 3.6
 const LOOK_RATE = 2.6
 /** Disc diameter changes smoothly instead of snapping when the preview swaps 8/12 cm. */
 const SIZE_RATE = 3.0
-const ART_RATE = 5
 const SPIN_RATE = 2
 /** The lens answers a click at once; the disc's own glides stay slow. */
 const LENS_RATE = 14
@@ -45,15 +41,8 @@ const IDLE_SPIN = 0.09
 const BURN_SPIN = 1.6
 /** Travelling across the window rolls the disc, like something with mass. */
 const ROLL_PER_UNIT = 0.9
-/** On the carve page the disc follows pan and zoom at once after arriving, so the
- *  handles drawn over it stay on the picture. */
-const CARVE_SETTLE_MS = 700
-/** A blank disc on the carve page keeps a hint of light; a loaded image gets none. */
-const CARVE_FX = 0.25
-
 const s = useStudio()
 const process = useProcess()
-const comp = useComposition()
 const canvas = ref<HTMLCanvasElement | null>(null)
 const look = computed(() => lookOf(s.discPreview ?? s.preset))
 const discGeo = computed(() => {
@@ -73,7 +62,7 @@ const discGeo = computed(() => {
 
 const state: DiscState = {
   x: 0, y: 0, scale: 1, dim: 1, fx: 1, tiltX: -0.42, tiltY: -0.52, pointerX: 0.3, pointerY: 0.5, spin: 0, time: 0,
-  dye: [...look.value.dye], pitch: look.value.pitch, seed: look.value.seed, etchMix: 0, artMix: 0, art: NO_ART, codeLight: 0,
+  dye: [...look.value.dye], pitch: look.value.pitch, seed: look.value.seed, etchMix: 0, turnSinceBurn: 0, writtenMm: 0, codeLight: 0,
   discOuterMm: discGeo.value.discOuterMm, dataOuterMm: discGeo.value.dataOuterMm,
 }
 let spinSpeed = IDLE_SPIN
@@ -118,38 +107,19 @@ function updateLens() {
   lensRenderer.draw({ ...state, etchMix: 0, window: [(cx - box.width / 2) / unit, -(cy - box.height / 2) / unit, (LENS_FRAME * radius) / unit] })
 }
 
-/** The layers the disc has pictures for, bottom first: the order setArt was given. */
-const shownLayers = computed(() => comp.layers.filter((l) => comp.fields.has(l.path)).slice(0, MAX_LAYERS))
-
-/** The carve settings as the carver reads them, so the disc can follow every change at once. */
-function placement(): ArtPlacement {
-  const p = s.preset
-  if (!p) return NO_ART
-  // A burn writes from the hub outwards at an even density, so written area tracks progress.
-  const burning = growing()
-  const [ri, ro] = [p.innerRadiusMm, p.outerRadiusMm]
-  const revealMm = burning ? (process.written > 0 ? Math.sqrt(ri * ri + process.written * (ro * ro - ri * ri)) : 0) : 100
-  // Tone::from_duty in carver.rs.
-  const duty = Math.min(0.85, Math.max(0.5, s.config.maxDarkDutyCycle))
-  return {
-    innerMm: p.innerRadiusMm,
-    outerMm: p.outerRadiusMm,
-    floor: s.config.servoSafeDither ? Math.round(255 * (1 - duty)) / 255 : 0,
-    layers: shownLayers.value.map((l) => {
-      const [width, height] = layerExtent(l)
-      return { x: l.x, y: l.y, width, height, rotationRad: (l.rotationDeg * Math.PI) / 180, contrast: l.contrast, brightness: l.brightness, invert: l.invert, pixelated: !!l.pixelated, pixelsW: l.width, pixelsH: l.height, repeat: l.repeat ? Math.min(1, Math.max(0.1, l.repeatDensity / 100)) : 0, repeatAngleRad: (l.repeatAngle * Math.PI) / 180, repeatStagger: Math.min(1, Math.max(0, l.repeatStagger / 100)), ring: !!l.ring, ringBand: ringBand(l, (width || 1) / (height || 1)) }
-    }),
-    turn: burning ? state.spin - spinAtBurn : 0,
-    revealMm,
-  }
-}
-
-/** The burn page is writing this composition, so it shows on the spinning disc. */
-const revealing = () => s.view === 'process' && !!process.request?.reveal
-/** Either grows on the disc from the hub as the burn writes it, turning with the disc. */
-const growing = () => revealing() || (s.view === 'process' && !!process.request?.picture)
+/** The design grows on the disc from the hub as the burn writes it, turning with the disc. */
+const growing = () => s.view === 'process' && !!process.request?.picture
 let spinAtBurn = 0
 watch(growing, (on) => on && (spinAtBurn = state.spin))
+/** How far out the design shows, mm: on the burn page as far as is written, at an even density, so
+ *  written area tracks progress; anywhere else, all of it. */
+function writtenMm() {
+  const p = s.preset
+  if (!growing() || !p) return 100
+  if (process.written <= 0) return 0
+  const [ri, ro] = [p.innerRadiusMm, p.outerRadiusMm]
+  return Math.sqrt(ri * ri + process.written * (ro * ro - ri * ri))
+}
 
 const showPicture = () => renderer?.setPicture(process.request?.picture?.image ?? null, process.request?.picture?.halfMm ?? 0)
 watch(() => process.request?.picture, () => {
@@ -157,29 +127,7 @@ watch(() => process.request?.picture, () => {
   snap()
 })
 
-let carveSince = 0
-watch(() => s.view, (v) => v === 'carve' && (carveSince = performance.now()))
 watch(() => s.view, () => (poseTuner.tune = null))
-const hasArt = computed(() => shownLayers.value.length > 0)
-
-function carvePose(fallback: Pose): Pose {
-  const box = canvas.value!.getBoundingClientRect()
-  const area = document.querySelector('[data-disc-area]')?.getBoundingClientRect()
-  if (!area?.width) return fallback
-  const unit = box.height / 2
-  return {
-    x: (area.left + area.width / 2 - box.left - box.width / 2) / unit + s.discPan.x / unit,
-    y: (box.top + box.height / 2 - area.top - area.height / 2) / unit - s.discPan.y / unit,
-    scale: (Math.min(area.width, area.height) / 2 / unit) * CARVE_FIT * s.discZoom,
-    tiltX: 0,
-    tiltY: 0,
-    dim: 1,
-    fx: hasArt.value ? 0 : CARVE_FX,
-    lean: hasArt.value ? 0 : 0.05,
-    spin: 0,
-  }
-}
-
 function poseFor(aspect: number): Pose {
   const hero: Pose = { x: aspect * 0.62, y: 0.02, scale: 1, tiltX: -0.42, tiltY: -0.52, dim: 1, fx: 1, lean: 0.2, spin: IDLE_SPIN }
   switch (s.view) {
@@ -191,8 +139,6 @@ function poseFor(aspect: number): Pose {
       // so the stamped ring is what the field is about.
       // The disc stays put; a magnifier does the pointing (see updateLens).
       return { x: aspect * 0.72, y: -0.05, scale: 1.05, tiltX: -0.6, tiltY: -0.3, dim: 0.62, fx: 1, lean: 0.14, spin: IDLE_SPIN }
-    case 'carve':
-      return carvePose(hero)
     case 'holo':
     case 'settings':
       // The editor draws its own disc and settings is a plain page: this one rolls out of the window.
@@ -225,7 +171,6 @@ interface Tuned extends Pose {
 function tunedPose(aspect: number): Tuned {
   const pose = poseFor(aspect)
   const plain: Tuned = { ...pose, follow: POSE_RATE, sway: 1, pitch: null, dye: null, dyeMix: 0 }
-  if (!tunable(s.view)) return plain
   const p = poseTuner.open ? poseTuner.tune ?? startTuning(pose, aspect) : poseTuner.saved[s.view]
   if (!p) return plain
   const { xShare, dyeColor, spin, ...rest } = p
@@ -249,19 +194,16 @@ function advance(now: number, dt: number) {
   const box = canvas.value!.getBoundingClientRect()
   const pose = tunedPose(box.width / Math.max(box.height, 1))
   // Frame-rate independent, so the glide feels the same on any display.
-  const settled = s.view === 'carve' && now - carveSince > CARVE_SETTLE_MS
   const k = 1 - Math.exp(-dt * POSE_RATE)
-  const kPlace = settled ? 1 : k
   const kLook = 1 - Math.exp(-dt * LOOK_RATE)
   const kSize = 1 - Math.exp(-dt * SIZE_RATE)
-  const kArt = 1 - Math.exp(-dt * ART_RATE)
   const kSpin = 1 - Math.exp(-dt * SPIN_RATE)
 
-  const dx = (pose.x - state.x) * kPlace
-  const dy = (pose.y - state.y) * kPlace
+  const dx = (pose.x - state.x) * k
+  const dy = (pose.y - state.y) * k
   state.x += dx
   state.y += dy
-  state.scale += (pose.scale - state.scale) * kPlace
+  state.scale += (pose.scale - state.scale) * k
   state.dim += (pose.dim - state.dim) * k
   state.fx += (pose.fx - state.fx) * k
 
@@ -287,8 +229,8 @@ function advance(now: number, dt: number) {
   const geo = discGeo.value
   state.discOuterMm = (state.discOuterMm ?? geo.discOuterMm) + (geo.discOuterMm - (state.discOuterMm ?? geo.discOuterMm)) * kSize
   state.dataOuterMm = (state.dataOuterMm ?? geo.dataOuterMm) + (geo.dataOuterMm - (state.dataOuterMm ?? geo.dataOuterMm)) * kSize
-  state.art = placement()
-  state.artMix += ((hasArt.value && (s.view === 'carve' || revealing()) ? 1 : 0) - state.artMix) * kArt
+  state.turnSinceBurn = growing() ? state.spin - spinAtBurn : 0
+  state.writtenMm = writtenMm()
   lensMix += ((lensWanted() ? 1 : 0) - lensMix) * (1 - Math.exp(-dt * LENS_RATE))
   if (fading) {
     state.etchMix += (1 - state.etchMix) * kLook
@@ -332,16 +274,10 @@ watch(() => look.value.code, (code) => {
   snap()
 })
 
-watch(() => shownLayers.value.map((l) => l.path).join('\n') + comp.fields.size, () => {
-  renderer?.setArt(shownLayers.value.map((l) => comp.fields.get(l.path)!))
-  snap()
-})
-
-watch(() => [s.view, s.codeFocus, s.discPreview, s.discZoom, s.discPan.x, s.discPan.y, look.value, placement()], snap, { deep: true })
+watch(() => [s.view, s.codeFocus, s.discPreview, look.value, writtenMm()], snap, { deep: true })
 
 onMounted(() => {
   renderer = createDiscRenderer(canvas.value!)
-  s.discRendered = !!renderer
   if (!renderer) return
   reduced = matchMedia('(prefers-reduced-motion: reduce)').matches
   renderer.setEtch(look.value.code, true)

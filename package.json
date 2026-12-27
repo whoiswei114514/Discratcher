@@ -2,7 +2,7 @@
   "name": "discratcher",
   "private": true,
   "license": "GPL-3.0-or-later",
-  "version": "0.3.14",
+  "version": "0.3.15",
   "type": "module",
   "scripts": {
     "dev": "vite",

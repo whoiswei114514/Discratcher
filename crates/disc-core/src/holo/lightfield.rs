@@ -19,7 +19,7 @@
 use super::codebook::Codebook;
 use super::design::{self, Responses};
 use super::model3d;
-use super::optics::{self, Spectrum};
+use super::optics;
 use super::scene;
 use rayon::prelude::*;
 
@@ -29,9 +29,6 @@ const NM0: f64 = 400.0;
 const NM_DX: f64 = 2.0;
 /// Number of grid points (400..=700 nm).
 const NM_N: usize = 151;
-
-/// Share of sync frames the drive writes itself (SYNC, header, EDC, parity): modelled as plain data.
-pub const PLAIN_LEAK: f64 = 0.153;
 
 /// Light source spectrum.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,9 +81,7 @@ pub fn responses_for(cb: &Codebook, ref_entries: usize, illum: Illuminant) -> Re
         .collect();
     let y_sum: f64 = cmf.iter().map(|c| c[1]).sum();
     cmf.iter_mut().for_each(|c| c.iter_mut().for_each(|v| *v /= y_sum));
-    let mut specs: Vec<Spectrum> = cb.entries.iter().map(|e| design::entry_spectrum(&e.bytes, cb.bit_um)).collect();
-    specs.push(design::plain_spectrum(cb.bit_um));
-    design::responses_seen(&specs, ref_entries, design::DEFAULT_SOURCE_BLUR, design::DEFAULT_SIGMA_R, &lams, &cmf)
+    design::responses_seen(cb.media, &cb.spectra(), ref_entries, design::DEFAULT_SOURCE_BLUR, design::DEFAULT_SIGMA_R, &lams, &cmf)
 }
 
 /// Rec. 709 luminance of a linear RGB response.
@@ -230,7 +225,7 @@ pub fn singular_values(a: &[f64], rows: usize, cols: usize) -> Vec<f64> {
 /// What the singular values of one cell's response matrix say about independent views.
 #[derive(Clone, Debug)]
 pub struct ViewCount {
-    /// Affine (simplex) pattern strengths: centred columns scaled by `1 - PLAIN_LEAK`, descending,
+    /// Affine (simplex) pattern strengths: centred columns scaled by `1 - Responses::leak`, descending,
     /// as per-row RMS luminance (reference peak = 1).
     pub strengths: Vec<f64>,
     /// Patterns above 3 %, 5 % and 10 % of the strongest.
@@ -244,8 +239,8 @@ pub struct ViewCount {
 /// Independent views at disc point `(x, y)` along `sweep`, sampled at `rows` positions.
 ///
 /// The weights of a cell live on the simplex, so what matters is the affine span of the
-/// columns: they are centred over the options first. The 15.3 % plain leakage adds a fixed
-/// offset (no extra patterns) and scales the controllable part by `0.847`.
+/// columns: they are centred over the options first. What the drive adds (`Responses::leak`) is a
+/// fixed offset (no extra patterns) and scales down the controllable part.
 pub fn independent_views(resp: &Responses, pose: &Pose, sweep: Sweep, rows: usize, x: f64, y: f64) -> ViewCount {
     let k = resp.options;
     let mut a = response_matrix(resp, pose, sweep, rows, x, y);
@@ -259,7 +254,7 @@ pub fn independent_views(resp: &Responses, pose: &Pose, sweep: Sweep, rows: usiz
         let row = &mut a[r * k..(r + 1) * k];
         let mean = row.iter().sum::<f64>() / k as f64;
         for v in row.iter_mut() {
-            *v = (*v - mean) * (1.0 - PLAIN_LEAK);
+            *v = (*v - mean) * (1.0 - resp.leak);
         }
     }
     let sv = singular_values(&a, rows, k);
@@ -852,8 +847,8 @@ pub fn solve_meshes(meshes: &[model3d::Mesh], opts: &Options, preset: &crate::pr
     let plain = k - 1;
     let ro = preset.outer_radius_mm;
     let (r_in, r_out) = (preset.inner_radius_mm, ro);
-    let gain = if opts.plain_leak { 1.0 - PLAIN_LEAK } else { 1.0 };
-    let leak = if opts.plain_leak { PLAIN_LEAK } else { 0.0 };
+    let leak = if opts.plain_leak { resp.leak } else { 0.0 };
+    let gain = 1.0 - leak;
     let sweep = Sweep::Sway { half_span_mm: opts.head_half_span_mm };
     let cell_xy = |i: usize| -> (f64, f64) { ((((i % n) as f64 + 0.5) / n as f64 - 0.5) * 2.0 * ro, (((i / n) as f64 + 0.5) / n as f64 - 0.5) * 2.0 * ro) };
 
@@ -1018,7 +1013,7 @@ pub fn solve_meshes(meshes: &[model3d::Mesh], opts: &Options, preset: &crate::pr
 }
 
 /// Linear RGB of a solved disc seen from `eye` with the lamp at `lamp` (disc frame), `size` square,
-/// without the groove. `leak` mixes in the 15.3 % plain data. Outside the data ring: zeros.
+/// without the groove. `leak` mixes in what the drive adds (`Responses::leak`). Outside the data ring: zeros.
 pub fn render_float(solved: &design::Solved, resp: &Responses, preset: &crate::preset::DiscGeometryPreset, eye: V3, lamp: V3, size: usize, leak: bool) -> Vec<[f32; 3]> {
     let sc = scene::Scene { light_mm: lamp, camera_mm: eye, ..Default::default() };
     let ro = preset.outer_radius_mm;
@@ -1047,7 +1042,7 @@ pub fn render_float(solved: &design::Solved, resp: &Responses, preset: &crate::p
             if leak {
                 let p = resp.at(plain, gt, gr);
                 for ch in 0..3 {
-                    c[ch] = (1.0 - PLAIN_LEAK as f32) * c[ch] + PLAIN_LEAK as f32 * p[ch];
+                    c[ch] = (1.0 - resp.leak as f32) * c[ch] + resp.leak as f32 * p[ch];
                 }
             }
             c

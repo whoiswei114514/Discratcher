@@ -145,6 +145,8 @@
   --oc-duration: 150ms;
   /* Things changing place on the page, such as a row moving to another list. */
   --oc-duration-layout: 420ms;
+  /* A section or a list unfolding under its heading. */
+  --oc-duration-fold: 280ms;
   /* One turn of a busy indicator. */
   --oc-duration-spin: 800ms;
   --oc-ease: cubic-bezier(0.2, 0, 0, 1);

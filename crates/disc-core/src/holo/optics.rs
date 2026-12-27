@@ -70,7 +70,11 @@ impl Spectrum {
 /// Power spectrum of a run whose level changes at `transitions` (channel bits) over
 /// `len_bits`, with bits `bit_um` long and edges blurred by a Gaussian of `edge_um`.
 pub fn spectrum(transitions: &[u32], len_bits: u32, bit_um: f64, edge_um: f64) -> Spectrum {
-    let df = F_MAX / BINS as f64;
+    spectrum_on(F_MAX / BINS as f64, BINS, transitions, len_bits, bit_um, edge_um)
+}
+
+/// `spectrum` on `bins` steps of `df`.
+pub fn spectrum_on(df: f64, bins: usize, transitions: &[u32], len_bits: u32, bit_um: f64, edge_um: f64) -> Spectrum {
     let len_um = len_bits as f64 * bit_um;
     // Phasor recurrence along the frequency grid: one complex multiply per edge per bin.
     let mut cur: Vec<(f64, f64)> = vec![(1.0, 0.0); transitions.len()];
@@ -81,8 +85,8 @@ pub fn spectrum(transitions: &[u32], len_bits: u32, bit_um: f64, edge_um: f64) -
             (a.cos(), a.sin())
         })
         .collect();
-    let mut s = Vec::with_capacity(BINS + 1);
-    for k in 0..=BINS {
+    let mut s = Vec::with_capacity(bins + 1);
+    for k in 0..=bins {
         let f = k as f64 * df;
         let (mut re, mut im) = (0.0, 0.0);
         for (i, c) in cur.iter_mut().enumerate() {

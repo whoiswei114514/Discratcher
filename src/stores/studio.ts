@@ -1,13 +1,15 @@
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
-import { call, CANCELLED, pluginUiPanels, type PluginUiPanelSpec } from '../api'
-import { normalizeCode } from '../catalog'
+import { call, CANCELLED, loadIndex, loadPreset, pluginUiPanels, type PluginUiPanelSpec } from '../api'
+import { cachedIndex, calibrationsFor, normalizeCode, type CatalogEntry } from '../catalog'
 import { captureDrive, captureJob, recordDiag, recordFailure } from '../diag'
+import { midMismatch } from '../disc'
 import { isCd } from '../etaModel'
+import { t } from '../i18n'
 import { notifyError } from '../notices'
-import { useComposition } from './composition'
+import { tutorialSession } from '../tutorial/tutorials'
 import type { DiscSizeCm } from '../holo/constants'
-import type { DiscGeometryPreset, OpticalDriveInfo, PresetLook } from '../types'
+import type { DiscGeometryPreset, DiscKind, OpticalDriveInfo, PresetLook } from '../types'
 import type { BurnPlan } from './process'
 
 export type BridgeImportPayload =
@@ -63,7 +65,7 @@ export type BridgeSceneCommand =
   | { op: 'save_design'; dir?: string }
   | { op: 'open_design'; path: string }
 
-export type View = 'home' | 'models' | 'calibrate' | 'carve' | 'holo' | 'settings' | 'process'
+export type View = 'home' | 'models' | 'calibrate' | 'holo' | 'settings' | 'process'
 
 const BURN_SAFETY_KEY = 'discratcher.burnSafety'
 const DESIGN_LOCATION_KEY = 'discratcher.holo.designLocation'
@@ -103,18 +105,6 @@ function loadChosenDrive(): string {
   }
 }
 
-/** What the menu bar can ask of the carve page. */
-export interface CarveCommands {
-  /** Adds a picture to the composition. */
-  choose: () => void
-  exportIso: () => void
-  burn: () => void
-  newComposition: () => void
-  openComposition: () => void
-  save: () => void
-  saveAs: () => void
-}
-
 /** What the menu bar can ask of the designer. The flags are read when the menu is drawn. */
 export interface HoloCommands {
   newDesign: () => void
@@ -127,9 +117,11 @@ export interface HoloCommands {
   burn: () => void
   /** A design is open, not the designer's start page. */
   editing: () => boolean
+  /** Unfolds what the guided tour points at. */
+  showForTour: () => void
   /** Disc diameter (cm) the open design is made for. */
   discSize: () => DiscSizeCm
-  /** It can be made into a disc: DVD calibration, something visible. */
+  /** It can be made into a disc: a calibration of its size, something visible. */
   canBurn: () => boolean
   undo: () => void
   redo: () => void
@@ -141,6 +133,17 @@ export interface HoloCommands {
   hasSelection: () => boolean
   /** How the burn page shows the open design: how to look at it, and its picture growing on the disc. */
   burnLook: () => Pick<BurnPlan, 'viewing' | 'picture'>
+}
+
+/** What the calibration page can be asked to do from elsewhere. */
+export interface CalibrationCommands {
+  /** What a written disc holds. */
+  inspect: () => Promise<DiscKind>
+  /** The burn page for a calibration disc, measured once burned. */
+  burn: () => void
+  /** Measures the calibration disc in the drive, at once. */
+  measure: () => void
+  setLevel: (level: 'fast' | 'standard' | 'fine') => void
 }
 
 export const useStudio = defineStore('studio', () => {
@@ -160,20 +163,16 @@ export const useStudio = defineStore('studio', () => {
   const error = ref('')
   /** Name of the long job in flight; the machine has one drive and one output at a time. */
   const job = ref('')
-  const carve = shallowRef<CarveCommands | null>(null)
   const holo = shallowRef<HoloCommands | null>(null)
+  const calibration = shallowRef<CalibrationCommands | null>(null)
   /** The code the user searched for when calibration was entered from a failed search. */
   const pendingCode = ref('')
   /** A result being pointed at: the disc previews it before anything is chosen. */
   const discPreview = shallowRef<PresetLook | null>(null)
   /** Set to open the designer's new-design dialog on the contributor disc. */
   const thanksOpen = ref(false)
-  const discZoom = ref(1)
-  const discPan = ref({ x: 0, y: 0 })
   /** The code field has focus: the disc comes forward and aims at its stamped code. */
   const codeFocus = ref(false)
-  /** False where WebGL is unavailable, so the page falls back to a plain image. */
-  const discRendered = ref(false)
   const pendingBridgeImports = ref<BridgeImportPayload[]>([])
   const pendingSceneCommands = ref<BridgeSceneCommand[]>([])
   const uiPanels = ref<PluginUiPanelSpec[]>([])
@@ -205,7 +204,7 @@ export const useStudio = defineStore('studio', () => {
   const drive = computed(() => drives.value.find((d) => keyOf(d) === driveKey.value) ?? null)
   const preset = computed(() => presets.value.find((p) => p.id === presetId.value) ?? presets.value[0] ?? null)
 
-  /** The burn settings; the pictures live in the composition store. */
+  /** The burn settings. */
   const config = ref(loadBurnSafety())
   watch(
     config,
@@ -230,19 +229,32 @@ export const useStudio = defineStore('studio', () => {
     }
   })
 
-  // A disc whose MID names exactly one configuration needs no choosing.
-  watch(
-    () => drive.value?.mediaId,
-    (id) => {
-      if (!id) return
-      // The disc names itself and the presets are named the way the discs print
-      // them, so the two are compared without their spacing: "RITEK F16" and
-      // "RITEKF16" are the same disc.
-      const key = normalizeCode(id)
-      const hits = presets.value.filter((p) => normalizeCode(p.mediaId) === key)
-      if (hits.length === 1) presetId.value = hits[0].id
-    },
-  )
+  /** The library as last read, for the ratings of the calibrations here. */
+  const library = shallowRef<CatalogEntry[]>(cachedIndex())
+  /** The calibrations here for the disc in the drive, best first. */
+  const fitting = computed(() => {
+    const d = drive.value
+    return d ? calibrationsFor(d.mediaId, presets.value, library.value).filter((c) => (c.preset.media === 'cd') === isCd(d)) : []
+  })
+
+  // A disc put in is burned with the best rated calibration here made on its kind, unless the one
+  // in use is for it already. Once per disc: what the user picks after that stays.
+  let settledFor = ''
+  watch([() => normalizeCode(drive.value?.mediaId ?? ''), fitting, job] as const, ([mid, fits]) => {
+    if (!mid) settledFor = ''
+    if (!mid || mid === settledFor || job.value || !fits.length) return
+    settledFor = mid
+    if (fits.some((c) => c.preset.id === preset.value?.id)) return
+    const first = (presetId.value = fits[0].preset.id)
+    if (fits.length < 2) return
+    // The ratings may not have been read yet, or be old: look again once they are.
+    loadIndex()
+      .then((entries) => {
+        library.value = entries
+        if (!job.value && settledFor === mid && presetId.value === first) presetId.value = fitting.value[0]?.preset.id ?? first
+      })
+      .catch(() => {}) // Offline: chosen without them.
+  })
 
   // A calibration for the other kind of disc can only fail, so when the disc in the drive
   // changes kind and exactly one calibration fits it, that one is selected.
@@ -255,9 +267,6 @@ export const useStudio = defineStore('studio', () => {
       if (fits.length === 1) presetId.value = fits[0].id
     },
   )
-
-  const composition = useComposition()
-  const carveReady = computed(() => composition.layers.length > 0 && !!preset.value && !job.value)
 
   // Every route into a page is recorded, so one back button serves the whole app.
   const trail = ref<View[]>([])
@@ -281,6 +290,25 @@ export const useStudio = defineStore('studio', () => {
     returning = true
     view.value = to
   }
+
+  // A disc read in the drive that the calibration in use was not made for: the library opens to
+  // pick another. Once per disc, and after the watchers above had their chance to select one.
+  watch(
+    () => {
+      const d = drive.value
+      return d && !d.probing && d.disc !== 'none' && d.disc !== 'unsupported' ? `${isCd(d) ? 'cd' : 'dvd'}|${normalizeCode(d.mediaId)}` : ''
+    },
+    (disc) => {
+      const d = drive.value
+      const p = preset.value
+      if (!disc || !d || !p || job.value) return
+      // Burning asks about a mismatch itself, a new disc is calibrated whatever is
+      // selected, and a tour is not cut short.
+      if (view.value === 'process' || view.value === 'calibrate' || tutorialSession.value) return
+      if (isCd(d) !== (p.media === 'cd') || midMismatch(p.mediaId, d.mediaId)) view.value = 'models'
+    },
+    { flush: 'post' },
+  )
 
   /** The disc in the drive can be written over, so a bad burn costs time rather than a disc. */
 
@@ -368,7 +396,23 @@ export const useStudio = defineStore('studio', () => {
     if (!presetId.value && presets.value.length) presetId.value = presets.value[0].id
   }
 
-  /** A real burn finished with these parameters, from the carve page or a design: only now may they be shared. */
+  /** Keeps a calibration of the library on this machine, under the same id. */
+  async function download(id: string) {
+    const got = await loadPreset(id).catch((e) => {
+      throw String(e).includes('404') ? t('models.gone') : t('models.offline')
+    })
+    await call('save_preset', { preset: got })
+    await refreshPresets()
+  }
+
+  /** Opens the tray of the drive in use. */
+  async function eject() {
+    if (!drive.value) return
+    await call('eject_disc', { driveId: drive.value.id })
+    await refreshDrives(true)
+  }
+
+  /** A real burn finished with these parameters, of a design: only now may they be shared. */
   async function markBurned(preset: DiscGeometryPreset) {
     try {
       await call('save_preset', { preset: { ...preset, burnedAt: new Date().toISOString() } })
@@ -409,5 +453,5 @@ export const useStudio = defineStore('studio', () => {
     }
   }
 
-  return { view, drives, driveStuck, driveBusy, presets, driveKey, presetId, drive, preset, config, designLocation, error, job, carve, holo, carveReady, canBack, back, pendingCode, discPreview, thanksOpen, discZoom, discPan, discRendered, codeFocus, severalDrives, chooseDrive, pendingBridgeImports, pendingSceneCommands, uiPanels, pluginCapabilities, refreshPlugins, hasPluginCapability, keyOf, refreshDrives, refreshPresets, markBurned, run }
+  return { fitting, view, drives, driveStuck, driveBusy, presets, driveKey, presetId, drive, preset, config, designLocation, error, job, holo, calibration, canBack, back, pendingCode, discPreview, thanksOpen, codeFocus, severalDrives, chooseDrive, pendingBridgeImports, pendingSceneCommands, uiPanels, pluginCapabilities, refreshPlugins, hasPluginCapability, keyOf, refreshDrives, refreshPresets, download, eject, markBurned, run }
 })

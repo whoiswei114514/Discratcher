@@ -30,9 +30,9 @@ impl SgError {
 
     fn text(&self, op: u8) -> String {
         match *self {
-            Self::Io(ref e) => format!("SG_IO 失败：{e}"),
+            Self::Io(ref e) => super::command_failure(op, super::DRIVE_LOST, &format!("SG_IO：{e}")),
             Self::Scsi { status, sense_key, asc, ascq } => super::sense_failure(op, status, sense_key, asc, ascq),
-            Self::Transport { host, driver } => format!("{} 失败：主机 {host}，驱动 {driver}", super::command_name(op)),
+            Self::Transport { host, driver } => super::command_failure(op, super::DRIVE_LOST, &format!("host {host}，driver {driver}")),
         }
     }
 }
@@ -485,10 +485,12 @@ mod tests {
         let busy = SgError::Scsi { status: 0x02, sense_key: 0x02, asc: 0x04, ascq: 0x01 };
         assert!(!busy.retryable());
         assert!(busy.in_progress());
-        assert!(busy.text(0xA8).starts_with("READ(12) 失败："));
+        assert!(busy.text(0xA8).starts_with("读取光盘失败："));
 
         let transport = SgError::Transport { host: 7, driver: 0 };
         assert!(!transport.retryable());
-        assert_eq!(transport.text(0x25), "READ CAPACITY 失败：主机 7，驱动 0");
+        let s = transport.text(0x25);
+        assert!(s.starts_with("读取光盘容量失败：光驱没有响应"), "{s}");
+        assert!(s.ends_with("（READ CAPACITY，host 7，driver 0）"), "{s}");
     }
 }

@@ -22,9 +22,14 @@ export const ZONE_GRADE_BLEND = 0.07
  * 0.04 / 0.17 at 0.19, 0.03 / 0.13 from 0.21 up, though there a tilt still shifts them more.
  * `colour_suit` in `turntable.rs` is the same.
  */
-export const COLOUR_REACH: [number, number] = [0.14, 0.26]
+const COLOUR_REACH: [number, number] = [0.14, 0.26]
 /** The same with the dead-zone carriers: 0.17 / 0.30 at 0.07, 0.08 / 0.23 at 0.09, 0.07 / 0.15 at 0.15. Simulated only. */
-export const COLOUR_REACH_DEAD_ZONE: [number, number] = [0.07, 0.24]
+const COLOUR_REACH_DEAD_ZONE: [number, number] = [0.07, 0.24]
+/** The same on a CD, whose marks are twice as long: soft colours 0.36 off at 0, 0.09 at 0.04, 0.08 at 0.08, 0.05 from 0.12 up. Simulated only. */
+const COLOUR_REACH_CD: [number, number] = [0.04, 0.14]
+
+/** Where colour works on this kind of disc; the dead-zone carriers are a DVD's alone. */
+export const colourReachOf = (media: 'dvd' | 'cd', deadZoneCarriers: boolean) => (media === 'cd' ? COLOUR_REACH_CD : deadZoneCarriers ? COLOUR_REACH_DEAD_ZONE : COLOUR_REACH)
 
 /**
  * Where a spinning position is looked at, degrees clockwise from 12 o'clock: a quarter turn on from
@@ -48,6 +53,10 @@ export function spinLookDeg(lamp: Vec3): number {
  * zones remain visible across the whole ring. `g_t` and `g_r` are the parts of light and view
  * direction along the track and radius, as in `holo::scene::g_at`.
  */
+/** How strongly the crops' boundary is drawn, and while one of them is picked out over it. */
+export const CROP_EDGE = 0.9
+export const CROP_EDGE_BACK = 0.3
+
 export function zonesMaterial(initialCropMap: Texture | null = null): ShaderMaterial {
   return new ShaderMaterial({
     transparent: true,
@@ -61,6 +70,8 @@ export function zonesMaterial(initialCropMap: Texture | null = null): ShaderMate
       phi: { value: 0 },
       cropMap: { value: initialCropMap },
       hasCrop: { value: 0 },
+      // How strongly the crops' boundary is drawn: back while one of them is picked out.
+      edge: { value: CROP_EDGE },
       kind: { value: ZONE_KIND_VALUE.none },
       // With depth or colour shown, how far it has gone over to colour: eased between the two.
       colourMix: { value: 0 },
@@ -84,7 +95,7 @@ export function zonesMaterial(initialCropMap: Texture | null = null): ShaderMate
       uniform sampler2D cropMap;
       uniform vec3 lamp;
       uniform vec2 eyeOffset;
-      uniform float distance, span, colourMix, phi, hasCrop, kind, inner, outer, hatchMm, spin, lookRad;
+      uniform float distance, span, colourMix, phi, hasCrop, kind, inner, outer, hatchMm, spin, lookRad, edge;
       // With nothing selected, how much the places that suit models and colour pictures are shown.
       uniform vec2 suit;
       uniform vec2 colourReach;
@@ -169,6 +180,15 @@ export function zonesMaterial(initialCropMap: Texture | null = null): ShaderMate
         hi = max(max(max(s0, s1), max(s2, s3)), max(max(s4, s5), max(s6, s7)));
         return lo < 0.5 && hi >= 0.5;
       }
+      // The crops' boundary is dashed, where a picture's frame is solid. Its dashes go by the angle
+      // along what runs round the disc and by the radius along what runs across it.
+      bool dashAt(vec2 q, vec2 cuv, float px, bool rim) {
+        float r = length(q);
+        vec2 n = vec2(texture2D(cropMap, cuv + vec2(px, 0.0)).r - texture2D(cropMap, cuv - vec2(px, 0.0)).r, texture2D(cropMap, cuv - vec2(0.0, px)).r - texture2D(cropMap, cuv + vec2(0.0, px)).r);
+        bool across = !rim && abs(dot(normalize(n + vec2(1e-5)), q / r)) < 0.7071;
+        float at = across ? r / 4.0 : atan(q.y, q.x) / 6.2831853 * (r > 0.65 * outer ? 90.0 : 40.0);
+        return fract(at) < 0.6;
+      }
       void main() {
         float c = cos(phi), s = sin(phi);
         vec2 q = vec2(at.x * c - at.y * s, at.x * s + at.y * c);
@@ -178,8 +198,9 @@ export function zonesMaterial(initialCropMap: Texture | null = null): ShaderMate
           vec2 cuv = vec2(q.x, -q.y) / across + 0.5;
           float m = texture2D(cropMap, cuv).r;
           float rim = min(length(at) - inner, outer - length(at));
-          if (cropEdge(cuv, 0.35 / across) || (m >= 0.5 && rim < 0.7)) {
-            gl_FragColor = vec4(violet.rgb, 0.9);
+          bool round = m >= 0.5 && rim < 0.6;
+          if ((round || cropEdge(cuv, 0.3 / across)) && dashAt(q, cuv, 0.6 / across, round)) {
+            gl_FragColor = vec4(violet.rgb, edge);
             return;
           }
         }

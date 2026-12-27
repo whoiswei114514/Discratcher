@@ -4,17 +4,17 @@
       <h1 class="process-title">{{ say(r.title) }}<VersionMark v-if="r.version" :version="r.version" /></h1>
       <p v-if="say(r.note)" class="lede">{{ say(r.note) }}</p>
 
-      <HoloViewingGuide v-if="r.viewing" v-bind="r.viewing" />
+      <div v-if="r.viewing && r.viewing.length > 1" class="guides" role="tablist" :aria-label="t('holo.positions')">
+        <span class="small muted">{{ t('holo.positions') }}</span>
+        <UiButton v-for="(v, i) in r.viewing" :key="i" role="tab" :aria-selected="i === guideAt" :variant="i === guideAt ? 'soft' : 'ghost'" @click="guideAt = i">{{ v.group }}</UiButton>
+      </div>
+      <HoloViewingGuide v-if="guide" :key="guideAt" v-bind="guide" />
 
       <template v-if="p.status === 'confirm'">
         <DrivePicker />
         <div v-if="warning" class="notice warn">
           <UiIcon :path="mdiAlertOutline" />
           <div>{{ warning }}</div>
-        </div>
-        <div v-if="midWarning" class="notice warn">
-          <UiIcon :path="mdiAlertOutline" />
-          <div>{{ midWarning }}</div>
         </div>
         <p class="small muted">{{ t(s.drive?.rewritable ? 'burn.estimateRw' : 'burn.estimate', { n: minutes }) }}</p>
         <UiAdvanced>
@@ -70,6 +70,7 @@
             <button v-for="n in 5" :key="n" type="button" class="star" :class="{ on: n <= hover }" :aria-label="t('burn.starLabel', { n })" :data-tooltip="scores[n - 1]" @pointerenter="hover = n" @pointerleave="hover = 0" @click="rate(n)">
               <UiIcon :path="n <= hover ? mdiStar : mdiStarOutline" />
             </button>
+            <UiIcon class="muted" :path="mdiOpenInNew" :size="12" />
           </div>
         </div>
 
@@ -80,12 +81,12 @@
         <div class="actions">
           <template v-if="p.redo">
             <UiButton variant="solid" size="lg" :icon="mdiRestart" @click="p.redo.run()">{{ say(p.redo.label) }}</UiButton>
-            <UiButton v-if="p.status === 'failed'" variant="ghost" size="lg" :icon="mdiMessageAlertOutline" :disabled="reporting" :data-tooltip="t('diag.reportTip')" @click="reportIssue">{{ t('diag.report') }}</UiButton>
+            <UiButton v-if="p.status === 'failed' && p.canReport" variant="ghost" size="lg" :icon="mdiMessageAlertOutline" external :disabled="reporting" :data-tooltip="t('diag.reportTip')" @click="reportIssue">{{ t('diag.report') }}</UiButton>
             <UiButton variant="ghost" size="lg" @click="p.close()">{{ t('common.back') }}</UiButton>
           </template>
           <template v-else-if="p.status === 'done' || p.status === 'failed'">
             <UiButton :variant="p.status === 'done' ? 'solid' : 'soft'" size="lg" @click="p.close()">{{ t(p.status === 'done' ? 'common.done' : 'common.back') }}</UiButton>
-            <UiButton v-if="p.status === 'failed'" variant="ghost" size="lg" :icon="mdiMessageAlertOutline" :disabled="reporting" :data-tooltip="t('diag.reportTip')" @click="reportIssue">{{ t('diag.report') }}</UiButton>
+            <UiButton v-if="p.status === 'failed' && p.canReport" variant="ghost" size="lg" :icon="mdiMessageAlertOutline" external :disabled="reporting" :data-tooltip="t('diag.reportTip')" @click="reportIssue">{{ t('diag.report') }}</UiButton>
           </template>
           <UiButton v-else-if="p.stopping" variant="danger" size="lg" disabled>{{ t('burn.stopping') }}</UiButton>
           <template v-else-if="confirmStop">
@@ -97,11 +98,19 @@
         </div>
       </template>
     </div>
-  <UiDialog v-if="p.pendingAsk" :title="t('burn.riskTitle')" @close="p.answerAsk(false)">
+  <UiDialog v-if="p.pendingAsk" :title="t(p.pendingAsk.accept ? 'burn.riskTitle' : 'burn.wrongDiscTitle')" @close="p.answerAsk(false)">
     <p class="selectable">{{ p.pendingAsk.question }}</p>
+    <template v-if="p.pendingAsk.switches">
+      <div v-if="switchOptions.length" class="field">
+        <span class="small muted">{{ t('burn.midSwitch') }}</span>
+        <UiSelect v-model="switchTo" :label="t('burn.midSwitch')" :options="switchOptions" />
+      </div>
+      <p v-else>{{ t('burn.midNone') }}<a class="library" role="button" tabindex="0" @click="toLibrary" @keydown.enter="toLibrary">{{ t('burn.midLibrary') }}</a></p>
+    </template>
     <template #actions>
       <UiButton variant="ghost" size="lg" @click="p.answerAsk(false)">{{ t('common.cancel') }}</UiButton>
-      <UiButton variant="danger" size="lg" @click="p.answerAsk(true)">{{ p.pendingAsk.accept }}</UiButton>
+      <UiButton v-if="p.pendingAsk.accept" variant="danger" size="lg" @click="p.answerAsk(true)">{{ p.pendingAsk.accept }}</UiButton>
+      <UiButton v-if="p.pendingAsk.switches && switchOptions.length" variant="solid" size="lg" @click="burnSwitched">{{ t('burn.midUse') }}</UiButton>
     </template>
   </UiDialog>
   <ContributeDialog v-if="sharing && shareable" :preset="shareable" @close="sharing = false" />
@@ -109,7 +118,7 @@
 </template>
 
 <script setup lang="ts">
-import { mdiAlertOctagonOutline, mdiAlertOutline, mdiCheck, mdiCircleOutline, mdiClose, mdiFire, mdiMessageAlertOutline, mdiProgressClock, mdiRestart, mdiStar, mdiStarOutline } from '@mdi/js'
+import { mdiAlertOctagonOutline, mdiAlertOutline, mdiCheck, mdiCircleOutline, mdiClose, mdiFire, mdiMessageAlertOutline, mdiOpenInNew, mdiProgressClock, mdiRestart, mdiStar, mdiStarOutline } from '@mdi/js'
 import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import ContributeDialog from '../components/ContributeDialog.vue'
 import DrivePicker from '../components/DrivePicker.vue'
@@ -121,8 +130,8 @@ import UiSelect from '../components/UiSelect.vue'
 import UiSwitch from '../components/UiSwitch.vue'
 import VersionMark from '../components/VersionMark.vue'
 import { openInBrowser } from '../api'
-import { ratingUrl } from '../catalog'
-import { canBurn, midMismatch } from '../disc'
+import { labelOf, ratingUrl, sizeCm } from '../catalog'
+import { burnSpeeds, canBurn, settledSpeed } from '../disc'
 import { openDiagnosticsReport } from '../diag'
 import { notifyError } from '../notices'
 import { say, t } from '../i18n'
@@ -138,6 +147,9 @@ const s = useStudio()
 const p = useProcess()
 const b = p.burnSettings
 const r = computed(() => p.request)
+/** Which view group's guide is shown, where they are lit differently. */
+const guideAt = ref(0)
+const guide = computed(() => r.value?.viewing?.[guideAt.value] ?? r.value?.viewing?.[0])
 const confirmStop = ref(false)
 const hover = ref(0)
 const scores = computed(() => [1, 2, 3, 4, 5].map((n) => t(`burn.score${n}`)))
@@ -166,6 +178,27 @@ async function reportIssue() {
     reporting.value = false
   }
 }
+// ---- The disc is not the one the calibration was made on ----
+/** The calibrations here that are for this disc, best rated first, of the size the design is made for. */
+const switchOptions = computed(() =>
+  s.fitting
+    .filter((c) => s.preset && sizeCm(c.preset) === sizeCm(s.preset))
+    .map(({ preset, rating }) => ({ value: preset.id, label: rating ? `${labelOf(preset)} · ${t('burn.midRated', { score: rating.average.toFixed(1), n: rating.count })}` : labelOf(preset) })),
+)
+const switchTo = ref('')
+watch(() => p.pendingAsk, (asked) => {
+  if (asked?.switches) switchTo.value = switchOptions.value[0]?.value ?? ''
+}, { immediate: true })
+function burnSwitched() {
+  s.presetId = switchTo.value
+  p.answerAsk(true)
+}
+/** The library opens searching for the disc in the drive. */
+function toLibrary() {
+  p.answerAsk(false)
+  p.close()
+  s.view = 'models'
+}
 const minutes = computed(() => Math.ceil(p.totalSeconds / 60))
 
 const usable = computed(() => canBurn(s.drive) && speedOptions.value.length > 0)
@@ -181,27 +214,10 @@ const warning = computed(() => {
   }
   return speedOptions.value.length ? '' : t('burn.warnNoSpeed')
 })
-const midWarning = computed(() => {
-  const mismatch = midMismatch(r.value?.mid, s.drive?.mediaId)
-  return mismatch ? t('burn.midMismatch', { have: mismatch.actual, want: mismatch.expected }) : ''
-})
 
 const speedOptions = computed(() => {
   const d = s.drive
-  if (!d || !d.mediaPresent || d.probing) return []
-  let speeds: number[] = []
-  if (d.writeSpeeds && d.writeSpeeds.length > 0) {
-    speeds = [...d.writeSpeeds]
-  } else if (d.maxWriteSpeed && d.maxWriteSpeed > 0) {
-    const candidates = isCd(d) ? [4, 8, 10, 16, 24, 32, 40, 48] : [2, 4, 6, 8, 12, 16]
-    speeds = candidates.filter((x) => x <= d.maxWriteSpeed!)
-  } else if (d.disc === 'erasable') {
-    // Erased discs are only offered the safe end, as the native side does.
-    speeds = isCd(d) ? [4] : [2, 4]
-  } else if (d.disc === 'blank') {
-    speeds = [2, 4, 8, 16]
-  }
-  speeds = Array.from(new Set(speeds)).sort((a, b) => a - b)
+  const speeds = burnSpeeds(d)
   return speeds.map((speed) => {
     let label = `${speed}x`
     // 4x is where DVD burns were measured; on a CD the slowest speed marks the dye best.
@@ -221,24 +237,7 @@ const speedString = computed({
   },
 })
 
-watch(
-  speedOptions,
-  (options) => {
-    if (!options.length) return
-    const hasCurrent = options.some((o) => o.value === String(b.speed))
-    if (!hasCurrent) {
-      const has4x = options.some((o) => o.value === '4')
-      if (has4x) {
-        b.speed = 4
-      } else {
-        const nums = options.map((o) => Number(o.value))
-        nums.sort((x, y) => Math.abs(x - 4) - Math.abs(y - 4))
-        b.speed = nums[0]
-      }
-    }
-  },
-  { immediate: true },
-)
+watch(speedOptions, () => (b.speed = settledSpeed(burnSpeeds(s.drive), b.speed)), { immediate: true })
 
 watch(() => p.status, () => (confirmStop.value = false))
 watch(() => p.dangerous, (d) => d || (confirmStop.value = false))
@@ -257,6 +256,9 @@ function stepIcon(i: number) {
 </script>
 
 <style scoped>
+.library { color: var(--oc-fg-accent); cursor: pointer; }
+.library:hover { text-decoration: underline; }
+.guides { display: flex; flex-wrap: wrap; align-items: center; gap: var(--oc-space-2xs); }
 .process { position: relative; flex: 1; min-width: 0; overflow: hidden; display: flex; align-items: center; padding-left: var(--oc-page-gutter); }
 .process-title { display: flex; align-items: center; gap: var(--oc-space-2xs); }
 .lede { color: var(--oc-fg-default); white-space: pre-line; }
@@ -272,9 +274,8 @@ function stepIcon(i: number) {
 .actions { display: flex; flex-wrap: wrap; gap: var(--oc-space-sm); margin-top: var(--oc-space-sm); }
 .rate { display: flex; flex-direction: column; gap: var(--oc-space-xs); padding: var(--oc-space-sm) var(--oc-space-md); border-radius: var(--oc-radius-control); background: var(--oc-bg-glass); box-shadow: var(--oc-glass-edge); backdrop-filter: blur(18px); }
 .actions-inline { display: flex; }
-.stars { display: flex; gap: 2px; }
+.stars { display: flex; align-items: center; gap: 2px; }
 .star { width: var(--oc-size-md); height: var(--oc-size-md); display: grid; place-items: center; border: 0; border-radius: var(--oc-radius-control); background: transparent; color: var(--oc-fg-muted); }
 .star.on { color: var(--oc-fg-accent); }
-.field { display: flex; flex-direction: column; gap: var(--oc-space-2xs); }
 .field-head { display: flex; justify-content: space-between; align-items: baseline; }
 </style>

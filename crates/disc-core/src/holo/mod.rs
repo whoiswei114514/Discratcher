@@ -1,12 +1,14 @@
 //! Experimental: colour and view-dependent images from the spectrum of each sync
 //! frame's marks.
 
+pub mod efm;
 pub mod efm_plus;
 #[rustfmt::skip]
 pub mod efm_plus_tables;
 pub mod frame;
 pub mod optics;
 pub mod codebook;
+pub mod cd_codebook;
 pub mod swatch;
 pub mod design;
 pub mod scene;

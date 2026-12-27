@@ -3,7 +3,7 @@
     <p>{{ t('star.body') }}</p>
     <template #actions>
       <UiButton variant="ghost" @click="answerStar(false)">{{ t('star.later') }}</UiButton>
-      <UiButton variant="solid" :icon="mdiStarOutline" @click="go">{{ t('star.go') }}</UiButton>
+      <UiButton variant="solid" :icon="mdiStarOutline" external @click="go">{{ t('star.go') }}</UiButton>
     </template>
   </UiDialog>
 </template>

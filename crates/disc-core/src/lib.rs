@@ -3,7 +3,6 @@
 pub mod artwork;
 pub mod calib;
 pub mod carver;
-pub mod composition;
 pub mod datafs;
 pub mod depth;
 pub mod drive;
@@ -13,7 +12,6 @@ pub mod holo;
 pub mod iso9660;
 pub mod media;
 pub mod preset;
-pub mod preview;
 pub mod rng;
 pub mod spiral;
 pub mod trace;

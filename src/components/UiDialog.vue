@@ -8,9 +8,20 @@
   </div>
 </template>
 
+<script lang="ts">
+import { ref } from 'vue'
+
+/** How many dialogs are up, for whatever has to wait for them to go. */
+export const openDialogs = ref(0)
+</script>
+
 <script setup lang="ts">
+import { onMounted, onUnmounted } from 'vue'
+
 defineProps<{ title: string; wide?: boolean }>()
 defineEmits<{ close: [] }>()
+onMounted(() => openDialogs.value++)
+onUnmounted(() => openDialogs.value--)
 </script>
 
 <style scoped>

@@ -25,6 +25,7 @@
             <span v-else class="spacer" />
             <span class="grow ellipsis">{{ a.title }}</span>
             <span v-if="a.shortcut" class="shortcut small">{{ a.shortcut }}</span>
+            <UiIcon v-if="a.external" class="more" :path="mdiOpenInNew" :size="12" />
           </button>
         </template>
       </div>
@@ -35,7 +36,7 @@
 <script setup lang="ts">
 // Behaviour follows OpenCard's useMenubar: click toggles, and once one menu is open,
 // hovering a neighbour switches to it.
-import { mdiChevronRight } from '@mdi/js'
+import { mdiChevronRight, mdiOpenInNew } from '@mdi/js'
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { t } from '../i18n'
 import UiIcon from './UiIcon.vue'
@@ -45,6 +46,8 @@ export interface MenuAction {
   title?: string
   icon?: string
   shortcut?: string
+  /** Opens a page in the browser. */
+  external?: boolean
   disabled?: boolean
   divider?: boolean
   run?: () => void

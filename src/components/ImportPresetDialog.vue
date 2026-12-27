@@ -146,7 +146,7 @@ function blank(): DiscGeometryPreset {
 .source { display: flex; align-items: center; gap: var(--oc-space-sm); min-width: 0; }
 .source .small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .numbers { display: grid; grid-template-columns: 1fr 1fr; gap: var(--oc-space-sm); }
-.field { display: flex; flex-direction: column; gap: var(--oc-space-2xs); min-width: 0; }
+.field { min-width: 0; }
 .field input { width: 100%; min-width: 0; height: var(--oc-size-md); padding: 0 var(--oc-space-sm); border: 0; border-radius: var(--oc-radius-control); background: var(--oc-bg-raised); }
 .field input:focus-visible { box-shadow: var(--oc-focus-ring); }
 .field input::placeholder { color: var(--oc-fg-muted); }

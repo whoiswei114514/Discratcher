@@ -57,6 +57,10 @@ impl DiscGeometryPreset {
         }
     }
 
+    pub fn bit_um(&self) -> f64 {
+        self.channel_bit_length_nm * 1e-3
+    }
+
     /// The spiral a picture is carved on: the cubic, with the angle correction on top.
     pub fn spiral(&self) -> Result<Spiral, String> {
         let s = Spiral::new(self.spiral_params())?;

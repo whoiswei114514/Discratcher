@@ -2,7 +2,7 @@
 //! and the picture is solved and carved only outside it.
 
 use crate::datafs::{self, DataLayout, DataSource};
-use crate::ecma267::{SECTOR_BYTES, SECTOR_CHANNEL_BITS};
+use crate::ecma267::SECTOR_BYTES;
 use super::model3d::Scene;
 use crate::iso9660::{HOLO_VOLUME, SYSTEM_HEAD_SECTORS, SYSTEM_TAIL_SECTORS};
 use crate::preset::DiscGeometryPreset;
@@ -78,7 +78,7 @@ fn lay_out(area: &DataArea, preset: &DiscGeometryPreset, image_sectors: u32, lab
     let files = entries.len();
     let layout = datafs::plan(entries, label, total)?;
     let needed_end = layout.end_sector();
-    let needed_mm = radius_at(&spiral, needed_end.min(model));
+    let needed_mm = spiral.radius_of_lba(needed_end.min(model));
     let last = total.saturating_sub(SYSTEM_TAIL_SECTORS as u32) / BLOCK * BLOCK;
     let end_sector = match area.outer_mm {
         None => needed_end,
@@ -87,7 +87,7 @@ fn lay_out(area: &DataArea, preset: &DiscGeometryPreset, image_sectors: u32, lab
         }
         Some(r) => sector_at(&spiral, r, total.min(model)).div_ceil(BLOCK).saturating_mul(BLOCK).clamp(needed_end, last),
     };
-    let outer_mm = radius_at(&spiral, end_sector.min(model));
+    let outer_mm = spiral.radius_of_lba(end_sector.min(model));
     let (ri, ro) = (preset.inner_radius_mm, preset.outer_radius_mm);
     let picture_lost = ((outer_mm * outer_mm - ri * ri) / (ro * ro - ri * ri)).clamp(0.0, 1.0);
     let spare = (end_sector - needed_end) as u64 * SECTOR_BYTES as u64;
@@ -105,16 +105,12 @@ pub fn picture_preset(preset: &DiscGeometryPreset, planned: Option<&Planned>) ->
     p
 }
 
-fn radius_at(spiral: &Spiral, sector: u32) -> f64 {
-    spiral.locate(sector as f64 * SECTOR_CHANNEL_BITS as f64).0
-}
-
 /// The first sector at or beyond radius `r`.
 fn sector_at(spiral: &Spiral, r: f64, total: u32) -> u32 {
     let (mut lo, mut hi) = (0u32, total);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if radius_at(spiral, mid) < r {
+        if spiral.radius_of_lba(mid) < r {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -151,7 +147,7 @@ mod tests {
         let a = plan(&auto, &p, p.total_sectors, "T").unwrap().unwrap();
         // About 0.6 mm for 50 MB on this disc.
         assert!((a.summary.needed_mm - 24.8).abs() < 0.2, "{}", a.summary.needed_mm);
-        assert_eq!(a.summary.outer_mm, radius_at(&Spiral::new(p.spiral_params()).unwrap(), a.end_sector));
+        assert_eq!(a.summary.outer_mm, Spiral::new(p.spiral_params()).unwrap().radius_of_lba(a.end_sector));
         assert_eq!(a.end_sector % BLOCK, 0);
         assert!(picture_preset(&p, Some(&a)).inner_radius_mm > p.inner_radius_mm);
 

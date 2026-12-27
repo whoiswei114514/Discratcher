@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 /// Margin left at the outer edge of a CD-R for the burner's run-out blocks.
 pub const CD_MARGIN_SECTORS: u32 = 64;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Media {
     #[default]
@@ -57,6 +57,16 @@ impl Media {
         match self {
             Self::Dvd => ecma267::SECTOR_CHANNEL_BITS,
             Self::Cd => ecma130::SECTOR_CHANNEL_BITS,
+        }
+    }
+
+    /// Share of a track the host has no say in, which the designer takes to look like plain data
+    /// everywhere: sync, headers, EDC and parity. On a CD each option's look has the drive's own
+    /// symbols in it already (`holo::cd_codebook`), which leaves nothing to add.
+    pub fn drive_share(self) -> f64 {
+        match self {
+            Self::Dvd => 0.153,
+            Self::Cd => 0.0,
         }
     }
 

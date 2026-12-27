@@ -8,7 +8,7 @@
 
 <script setup lang="ts">
 // The solved disc as it would be seen (holo/simulatedDisc), turned and tilted by hand.
-import { Camera, PerspectiveCamera, Quaternion, Scene, Vector3, WebGLRenderer } from 'three'
+import { Camera, PerspectiveCamera, Quaternion, Scene, Vector2, Vector3, WebGLRenderer } from 'three'
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { DEFAULT_TRANSFORM_TILT_DEG, lampTiltAxisScene, transformTiltDeg, type Vec3 } from '../holo/constants'
 import type { HoloMode } from '../holo/scene'
@@ -102,7 +102,11 @@ function tick(now: number) {
     shownTurn += dragging.value ? turnLeft : turnLeft * k
     dirty = true
   }
-  if (!dirty || !renderer || !scene || !camera || !disc?.ready() || !props.weights) return
+  if (dirty) draw()
+}
+
+function draw() {
+  if (!renderer || !scene || !camera || !disc?.ready() || !props.weights) return
   dirty = false
   const [ax, ay, az] = lampTiltAxisScene(props.lampMm)
   const qTilt = new Quaternion().setFromAxisAngle(new Vector3(ax, ay, az), (tilt * Math.PI) / 180)
@@ -114,10 +118,8 @@ function tick(now: number) {
 }
 
 function resize() {
-  if (!host.value || !renderer || !camera) return
+  if (!host.value?.offsetParent || !renderer || !camera) return
   const [w, h] = [Math.max(1, host.value.clientWidth), Math.max(1, host.value.clientHeight)]
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2))
-  renderer.setSize(w, h, false)
   // The whole disc, with room for the bars at the top and bottom.
   const need = (props.outerRadiusMm * 1.24) / Math.min(1, w / h)
   camera.aspect = w / h
@@ -125,6 +127,13 @@ function resize() {
   camera.fov = (2 * Math.atan(need / props.distanceMm) * 180) / Math.PI
   camera.updateProjectionMatrix()
   dirty = true
+  const ratio = Math.min(devicePixelRatio, 2)
+  const size = renderer.getSize(new Vector2())
+  if (size.x === w && size.y === h && renderer.getPixelRatio() === ratio) return
+  renderer.setPixelRatio(ratio)
+  renderer.setSize(w, h, false)
+  // A canvas given a new size is blank until drawn: not a frame is shown of that.
+  draw()
 }
 
 /** Where the pointer is about the middle of the disc: a share of the stage, and an angle. */

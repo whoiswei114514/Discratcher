@@ -23,7 +23,8 @@
 
 <script setup lang="ts">
 // A row's lesser actions behind one button. The menu is set on the page itself, so a row's own
-// stacking (its glass) never covers it, and it opens below the button, its right edge on the button's.
+// stacking (its glass) never covers it, and it opens below the button, or above
+// where there is no room, its right edge on the button's.
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 import UiButton from './UiButton.vue'
 import UiIcon from './UiIcon.vue'
@@ -44,13 +45,15 @@ const open = ref(false)
 const button = ref<InstanceType<typeof UiButton> | null>(null)
 const menu = ref<HTMLElement | null>(null)
 const anchor = ref<DOMRect | null>(null)
+const up = ref(false)
 /** Room kept between the button and the menu, and from the window's edge. */
 const GAP_PX = 4
 
 const place = computed(() => {
   const r = anchor.value
   if (!r) return {}
-  return { top: `${r.bottom + GAP_PX}px`, right: `${Math.max(GAP_PX, window.innerWidth - r.right)}px` }
+  const right = `${Math.max(GAP_PX, window.innerWidth - r.right)}px`
+  return up.value ? { bottom: `${window.innerHeight - r.top + GAP_PX}px`, right } : { top: `${r.bottom + GAP_PX}px`, right }
 })
 
 function el(): HTMLElement | null {
@@ -70,12 +73,15 @@ function outside(e: PointerEvent) {
 async function toggle() {
   if (open.value) return close()
   anchor.value = el()?.getBoundingClientRect() ?? null
+  up.value = false
   open.value = true
   document.addEventListener('pointerdown', outside, true)
   window.addEventListener('blur', close)
   window.addEventListener('resize', close)
   document.addEventListener('scroll', close, true)
   await nextTick()
+  const tall = menu.value?.offsetHeight ?? 0
+  up.value = !!anchor.value && anchor.value.bottom + tall + 2 * GAP_PX > window.innerHeight && anchor.value.top > tall + 2 * GAP_PX
   menu.value?.querySelector<HTMLButtonElement>('.item:not(:disabled)')?.focus()
 }
 function pick(a: MenuItem) {

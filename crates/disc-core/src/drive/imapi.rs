@@ -210,7 +210,7 @@ impl Object {
             ((*d.vtbl).get_ids_of_names)(self.0, &IID_NULL, names.as_ptr(), 1, 0x0409, ids.as_mut_ptr())
         };
         if hr < 0 {
-            return Err(format!("{name}：找不到成员 (0x{:08X})", hr as u32));
+            return Err(component_failure(name, hr));
         }
         Ok(ids[0])
     }
@@ -251,7 +251,7 @@ impl Object {
         if hr < 0 && !adjusted(code) {
             return Err(match raised {
                 Some(f) if hr == DISP_E_EXCEPTION => f.text(),
-                _ => describe(hr, ""),
+                _ => super::imapi_failure(hr as u32, ""),
             });
         }
         Ok(result)
@@ -514,53 +514,14 @@ impl Fault {
     }
 
     fn text(&self) -> String {
-        describe(self.code, &self.description)
+        super::imapi_failure(self.code as u32, &self.description)
     }
 }
 
-/// An IMAPI error as the page shows it: our own words for the ones a user can act on,
-/// then Windows' text, then the code, so a report always carries the code.
-fn describe(code: HResult, windows_text: &str) -> String {
-    let ours = match code as u32 {
-        0xC0AA_0402 => "光盘状态不允许写入",
-        0xC0AA_0404 => "镜像比光盘的剩余空间大",
-        0xC0AA_0405 => "光盘不是空白的",
-        0xC0AA_0406 => "刻录机不支持这种光盘",
-        _ => {
-            // A feature page the drive supports but refuses to mark as current is a
-            // driver quirk, not anything the user did to the disc. Windows words it
-            // but does not give it a code of its own, so the text is what tells.
-            if is_feature_page_refusal(windows_text) {
-                "The drive did not mark this feature as its current page; try another burner or let the drive pick the speed"
-            } else {
-                ""
-            }
-        }
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    if !ours.is_empty() {
-        parts.push(ours);
-    }
-    if !windows_text.is_empty() && windows_text != ours {
-        parts.push(windows_text);
-    }
-    let code = format!("0x{:08X}", code as u32);
-    if parts.is_empty() {
-        code
-    } else {
-        format!("{}（{code}）", parts.join("："))
-    }
-}
-
-/// Whether the drive refused to mark a feature page as current.
-///
-/// Windows gives the refusal no code of its own, so only the text tells it apart
-/// from any other E_FAIL. The wording follows the language of the system: an
-/// English Windows says "the feature page requested is supported, but is not
-/// marked as current", while a Chinese one names the same feature page in its
-/// own words, where the code alongside it already carries the diagnosis.
-fn is_feature_page_refusal(windows_text: &str) -> bool {
-    windows_text.contains("feature page")
+/// Windows' own burning component failing before the drive is even asked: which call it was
+/// only matters to a report, so it stays behind the words with the code.
+fn component_failure(call: &str, hr: HResult) -> String {
+    format!("Windows 的刻录组件无法正常工作，请重启电脑后重试；仍失败可能是系统组件缺失或损坏（{call}，0x{:08X}）", hr as u32)
 }
 
 unsafe fn read_bstr(b: BStr) -> String {
@@ -749,7 +710,7 @@ impl Object {
             let mut pointer: *mut c_void = null_mut();
             let hr = CoCreateInstance(class, null_mut(), CLSCTX_INPROC_SERVER as u32, &IID_DISPATCH, &mut pointer);
             if hr < 0 || pointer.is_null() {
-                return Err(format!("无法创建 IMAPI2 对象 (0x{:08X})", hr as u32));
+                return Err(component_failure("CoCreateInstance", hr));
             }
             Ok(Object(pointer))
         }
@@ -865,7 +826,7 @@ pub fn burn(
     let mut stream_ptr: *mut c_void = null_mut();
     let hr = unsafe { SHCreateStreamOnFileEx(wide.as_ptr(), 0, 0x80, 0, null_mut(), &mut stream_ptr) };
     if hr < 0 || stream_ptr.is_null() {
-        return Err(format!("无法打开镜像 (0x{:08X})", hr as u32));
+        return Err(format!("无法打开镜像，文件可能已被移走、删除，或正被其他程序占用。请重试（0x{:08X}）", hr as u32));
     }
     // SHCreateStreamOnFileEx returns an owning IStream (refcount = 1); Object::drop
     // releases it via IUnknown::Release (vtable slot 2) so calibration.iso is not locked.
@@ -914,7 +875,8 @@ pub fn burn(
         if !super::burner::wrote_everything(action, last, sectors) {
             return Err(format!("刻录失败：{e}"));
         }
-        reporter(100.0, &format!("数据已全部写入，光驱收尾时报告：{e}"));
+        // The error's advice is for a failed burn; this one is done, and the trace keeps the code.
+        reporter(100.0, "数据已全部写入，光驱收尾时报了错");
         return Ok(());
     }
     reporter(100.0, "刻录完成");
@@ -951,7 +913,7 @@ unsafe fn query<T>(pointer: *mut c_void, iid: &Guid) -> Result<*mut T, String> {
     let mut out: *mut c_void = null_mut();
     let hr = ((*d.vtbl).query_interface)(pointer, iid, &mut out);
     if hr < 0 || out.is_null() {
-        return Err(format!("接口不可用 (0x{:08X})", hr as u32));
+        return Err(component_failure("QueryInterface", hr));
     }
     Ok(out as *mut T)
 }
@@ -964,14 +926,14 @@ fn advice(format: &Object, sink: &Sink) -> Result<(), String> {
         let hr = ((*(*container).vtbl).find_connection_point)(container as *mut c_void, &IID_DATA_EVENTS, &mut point);
         if hr < 0 || point.is_null() {
             ((*(*container).vtbl).release)(container as *mut c_void);
-            return Err(format!("找不到进度事件接口 (0x{:08X})", hr as u32));
+            return Err(component_failure("FindConnectionPoint", hr));
         }
         let mut cookie = 0u32;
         let hr = ((*(*point).vtbl).advise)(point as *mut c_void, sink as *const Sink as *mut c_void, &mut cookie);
         ((*(*point).vtbl).release)(point as *mut c_void);
         ((*(*container).vtbl).release)(container as *mut c_void);
         if hr < 0 {
-            return Err(format!("挂接进度事件失败 (0x{:08X})", hr as u32));
+            return Err(component_failure("Advise", hr));
         }
         Ok(())
     }
@@ -1036,22 +998,6 @@ mod tests {
         // The order matters: the drive picks first, pure CAV is the fallback.
         assert!(!ROTATION_BY_DRIVE);
         assert_ne!(ROTATION_BY_DRIVE, !ROTATION_BY_DRIVE);
-    }
-
-    /// The drive refusing a feature page is a driver quirk, and Windows words it
-    /// without a code of its own, so the text has to be recognized.
-    #[test]
-    fn the_feature_page_refusal_is_translated() {
-        let said = describe(
-            0x8000_4005u32 as i32,
-            "The feature page requested is supported, but is not marked as current.",
-        );
-        assert!(said.starts_with("The drive did not mark this feature"), "{said}");
-        assert!(said.contains("0x80004005"), "{said}");
-        // A failure with another cause keeps its own wording.
-        let other = describe(0x8000_4005u32 as i32, "Something else went wrong.");
-        assert!(other.contains("Something else went wrong."), "{other}");
-        assert!(!other.contains("feature page"), "{other}");
     }
 }
 

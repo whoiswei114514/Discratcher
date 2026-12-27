@@ -60,7 +60,8 @@ const place = computed(() => {
   const x = THUMB_HALF + fraction.value * (size.row - 2 * THUMB_HALF)
   const loAt = x - GAP - size.lo
   const hiAt = x + GAP
-  return { lo: loAt, hi: hiAt - (size.row - size.hi), loHidden: loAt < INSET, hiHidden: hiAt + size.hi > size.row - INSET }
+  // One without room is not shown, and stays on the track so it does not widen the page.
+  return { lo: Math.max(0, loAt), hi: Math.min(0, hiAt - (size.row - size.hi)), loHidden: loAt < INSET, hiHidden: hiAt + size.hi > size.row - INSET }
 })
 </script>
 

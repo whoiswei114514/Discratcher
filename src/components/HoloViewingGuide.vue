@@ -121,6 +121,8 @@ onMounted(() => {
     renderer.setSize(w, h, false)
     camera.aspect = w / h
     camera.updateProjectionMatrix()
+    // A canvas given a new size is blank until drawn: not a frame is shown of that.
+    renderer.render(scene, camera)
   }
   observer = new ResizeObserver(size)
   observer.observe(el)

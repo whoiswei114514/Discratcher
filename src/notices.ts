@@ -2,6 +2,7 @@
 import { mdiAlertCircleOutline, mdiAlertOutline, mdiCheck } from '@mdi/js'
 import { readonly, ref } from 'vue'
 import { recordDiag, recordFailure } from './diag'
+import { reportable } from './reportable'
 
 export type NoticeTone = 'success' | 'warning' | 'danger'
 export interface Notice {
@@ -9,6 +10,8 @@ export interface Notice {
   tone: NoticeTone
   icon: string
   message: string
+  /** An error worth an issue, so its line offers to report it. */
+  report: boolean
 }
 
 const HISTORY_LIMIT = 50
@@ -18,7 +21,7 @@ let nextId = 1
 function add(tone: NoticeTone, icon: string, message: string) {
   // The same thing said again straight away is not news: a retry failing the same way.
   if (list.value[list.value.length - 1]?.message === message) return
-  list.value = [...list.value.slice(-(HISTORY_LIMIT - 1)), { id: nextId++, tone, icon, message }]
+  list.value = [...list.value.slice(-(HISTORY_LIMIT - 1)), { id: nextId++, tone, icon, message, report: tone === 'danger' && reportable(message) }]
 }
 
 export const notifySuccess = (message: string) => add('success', mdiCheck, message)

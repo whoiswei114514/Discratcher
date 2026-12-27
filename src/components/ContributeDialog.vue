@@ -8,7 +8,7 @@
     </label>
     <template #actions>
       <UiButton variant="ghost" @click="$emit('close')">{{ t('share.later') }}</UiButton>
-      <UiButton variant="solid" :disabled="!isValidDiscCode(code.trim()) || isMid || !pledged" @click="contribute">{{ t('share.submit') }}</UiButton>
+      <UiButton variant="solid" external :disabled="!isValidDiscCode(code.trim()) || isMid || !pledged" @click="contribute">{{ t('share.submit') }}</UiButton>
     </template>
   </UiDialog>
 </template>

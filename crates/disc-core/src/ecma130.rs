@@ -16,6 +16,8 @@ pub const FRAMES_PER_SECTOR: u32 = 98;
 pub const SECTOR_CHANNEL_BITS: u32 = FRAME_BITS * FRAMES_PER_SECTOR;
 /// 1.2 m/s at 4.3218 Mbit/s. Real discs run 1.2 to 1.4 m/s; see `Media::bit_mm`.
 pub const NOMINAL_BIT_LENGTH_NM: f64 = 1.2e9 / 4_321_800.0;
+/// Where a frame's first symbol starts: 24 bits of sync, 3 merging, 14 + 3 of subcode.
+pub const FIRST_SYMBOL_BIT: u32 = 44;
 /// Longest CIRC delay, in frames.
 pub const MAX_DELAY_FRAMES: u32 = 108;
 /// Source: the two-level CD palette in DiscImageStudio (`0x0D` dark, `0xAA` light).
@@ -72,11 +74,10 @@ pub fn placements() -> [Placement; 24] {
     out
 }
 
-/// Centre of a symbol on the track, in channel bits: 24 sync, 3 merging, 14 + 3 of
-/// subcode, then 32 symbols of 14 + 3.
+/// Centre of a symbol on the track, in channel bits: each of the 32 takes 14 + 3.
 #[inline]
 pub fn symbol_bit(frame: f64, slot: u8) -> f64 {
-    frame * FRAME_BITS as f64 + 44.0 + 17.0 * slot as f64 + 8.5
+    frame * FRAME_BITS as f64 + FIRST_SYMBOL_BIT as f64 + 17.0 * slot as f64 + 8.5
 }
 
 /// (frame, slot) of user byte `byte` of sector `lba`, with sector 0 starting frame 0.

@@ -28,8 +28,8 @@
         <section v-if="noticePanel" class="panel history selectable" :aria-label="t('titlebar.history')" data-tauri-drag-region="false">
           <div v-for="n in [...notices].reverse()" :key="n.id" class="line small" :class="n.tone">
             <UiIcon :path="n.icon" /><span class="grow">{{ n.message }}</span>
-            <button v-if="n.tone === 'danger'" type="button" class="report" :aria-label="t('diag.report')" :data-tooltip="t('diag.reportTip')" @click.stop="openIssue()">
-              <UiIcon :path="mdiMessageAlertOutline" :size="14" />
+            <button v-if="n.report" type="button" class="report" :aria-label="t('diag.report')" :data-tooltip="t('diag.reportTip')" @click.stop="openIssue()">
+              <UiIcon :path="mdiMessageAlertOutline" :size="14" /><UiIcon :path="mdiOpenInNew" :size="12" />
             </button>
           </div>
         </section>
@@ -37,7 +37,7 @@
 
       <UiButton v-if="update" class="update" variant="ghost" :icon="mdiArrowUpCircleOutline" :disabled="p.status === 'running'" data-tauri-drag-region="false" @click="notesOpen = true"><span class="with-mark">{{ t('update.available', { version: update.version }) }}<VersionMark :version="update.version" /></span></UiButton>
 
-      <div class="preset" data-tauri-drag-region="false">
+      <div class="preset" data-tutorial="titlebar.disc" data-tauri-drag-region="false">
         <UiSelect class="picker" filterable :label="t('presets.label')" :placeholder="t('presets.none')" :model-value="s.preset?.id ?? ''" :options="presetOptions" :disabled="!!s.job" @update:model-value="s.presetId = $event" @preview="preview" />
         <UiButton v-if="s.preset" icon-only variant="ghost" :icon="mdiTrashCanOutline" :aria-label="t('presets.delete', { name: labelOf(s.preset) })" :disabled="!!s.job" @click="confirmDelete = true" />
       </div>
@@ -83,17 +83,18 @@
 </template>
 
 <script setup lang="ts">
-import { mdiArrowLeft, mdiArrowUpCircleOutline, mdiPlus, mdiClose, mdiCloseBoxOutline, mdiContentDuplicate, mdiContentSaveOutline, mdiEject, mdiExportVariant, mdiFire, mdiFlowerOutline, mdiFolderOpenOutline, mdiGithub, mdiHomeOutline, mdiMagnify, mdiMessageAlertOutline, mdiRedo, mdiRulerSquareCompass, mdiShareVariantOutline, mdiTrashCanOutline, mdiTuneVariant, mdiUndo, mdiWindowMaximize, mdiWindowMinimize, mdiWindowRestore } from '@mdi/js'
+import { mdiArrowLeft, mdiArrowUpCircleOutline, mdiClose, mdiCloseBoxOutline, mdiContentSaveOutline, mdiDotsGrid, mdiEject, mdiExportVariant, mdiFire, mdiFlowerOutline, mdiFolderOpenOutline, mdiGithub, mdiHomeOutline, mdiMagnify, mdiMessageAlertOutline, mdiNumeric2BoxMultipleOutline, mdiOpenInNew, mdiPlus, mdiRedo, mdiRulerSquareCompass, mdiSchoolOutline, mdiShareVariantOutline, mdiTrashCanOutline, mdiTuneVariant, mdiUndo, mdiWindowMaximize, mdiWindowMinimize, mdiWindowRestore } from '@mdi/js'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { call, isWindowMaximized, openInBrowser, windowControl } from '../api'
 import { labelOf, REPOSITORY_URL, sizeCm } from '../catalog'
-import { startMockHoloBurn, startMockJob, startMockMidCheck } from '../devJobs'
+import { DOT_LOOKS, playDots, showDots, startMockHoloBurn, startMockJob, startMockMidCheck } from '../devJobs'
 import { openDiagnosticsReport } from '../diag'
 import { poseTuner } from '../discPose'
 import { locale, t } from '../i18n'
 import { notices, notifyError, notifySuccess } from '../notices'
 import { useProcess } from '../stores/process'
 import { useStudio, type HoloCommands } from '../stores/studio'
+import { replayTutorial } from '../tutorial/host'
 import { overallProgress, tasks } from '../tasks'
 import { appVersion, installUpdate, notesOpen, releaseNotes, update } from '../updater'
 import type { DiscGeometryPreset } from '../types'
@@ -130,7 +131,7 @@ const presetOptions = computed(() => {
   return s.presets.map((p) => {
     const base = !p.stamperCode && !p.mediaId && p.media === 'cd' ? `CD ${(p.createdAt || '').slice(0, 10) || '—'}` : labelOf(p)
     const pSize = sizeCm(p)
-    const mismatch = wantSize != null && p.media !== 'cd' && pSize !== wantSize
+    const mismatch = wantSize != null && pSize !== wantSize
     const label = mismatch ? `${base} (${t('presets.sizeMismatchTag', { size: pSize })})` : base
     return { value: p.id, label, keywords: `${p.stamperCode} ${p.mediaId} ${p.brand ?? ''} ${pSize}cm` }
   })
@@ -153,11 +154,8 @@ async function removePreset() {
 
 /** Opens the tray even when a timed read left the disc unmounted and the button does nothing. */
 async function eject() {
-  const d = s.drive
-  if (!d) return
   try {
-    await call('eject_disc', { driveId: d.id })
-    await s.refreshDrives(true)
+    await s.eject()
   } catch (e) {
     notifyError(String(e))
   }
@@ -263,16 +261,14 @@ const editMenu = computed<Menu>(() => {
       { key: 'undo', title: t('holo.undo'), icon: mdiUndo, shortcut: `${modKey}Z`, disabled: !h?.canUndo(), run: () => h?.undo() },
       { key: 'redo', title: t('holo.redo'), icon: mdiRedo, shortcut: `${mac ? '⇧⌘' : 'Ctrl+Shift+'}Z`, disabled: !h?.canRedo(), run: () => h?.redo() },
       { key: 'd1', divider: true },
-      { key: 'duplicate', title: t('holo.duplicate'), icon: mdiContentDuplicate, shortcut: `${modKey}D`, disabled: !h?.hasSelection(), run: () => h?.duplicate() },
+      { key: 'duplicate', title: t('holo.duplicate'), icon: mdiNumeric2BoxMultipleOutline, shortcut: `${modKey}D`, disabled: !h?.hasSelection(), run: () => h?.duplicate() },
       { key: 'delete', title: t('holo.delete'), icon: mdiTrashCanOutline, shortcut: mac ? '⌫' : 'Delete', disabled: !h?.hasSelection(), run: () => h?.remove() },
     ],
   }
 })
 const burnAction = computed(() => {
   const h = s.view === 'holo' ? s.holo : null
-  return h
-    ? { key: 'burn', title: t('menu.burnDesign'), icon: mdiFire, disabled: !h.editing() || !h.canBurn() || !!s.job, run: h.burn }
-    : { key: 'burn', title: t('menu.burn'), icon: mdiFire, disabled: !s.carveReady, run: () => s.carve?.burn() }
+  return { key: 'burn', title: t('menu.burnDesign'), icon: mdiFire, disabled: !h?.editing() || !h.canBurn() || !!s.job, run: () => h?.burn() }
 })
 
 const menus = computed<Menu[]>(() => [
@@ -293,8 +289,9 @@ const menus = computed<Menu[]>(() => [
     key: 'help',
     label: t('menu.help'),
     actions: [
-      { key: 'repo', title: t('menu.repo'), icon: mdiGithub, run: () => void openInBrowser(`${REPOSITORY_URL}/issues?q=label%3Acalibration`) },
-      { key: 'issue', title: t('menu.issue'), icon: mdiMessageAlertOutline, run: () => void openIssue() },
+      { key: 'tour', title: t('menu.tour'), icon: mdiSchoolOutline, disabled: !!s.job || s.view === 'process', run: replayTutorial },
+      { key: 'repo', title: t('menu.repo'), icon: mdiGithub, external: true, run: () => void openInBrowser(`${REPOSITORY_URL}/issues?q=label%3Acalibration`) },
+      { key: 'issue', title: t('menu.issue'), icon: mdiMessageAlertOutline, external: true, run: () => void openIssue() },
     ],
   },
   // Dev builds only, and so never translated: pretend jobs for looking at the process page.
@@ -309,6 +306,11 @@ const menus = computed<Menu[]>(() => [
           { key: 'mockMid', title: 'Mock MID mismatch', icon: mdiFire, disabled: !!s.job, run: () => startMockMidCheck() },
           { key: 'contribute', title: 'Contribute calibration…', icon: mdiShareVariantOutline, run: () => (devShare.value = devContributePreset()) },
           { key: 'pose', title: 'Disc pose…', icon: mdiTuneVariant, run: () => (poseTuner.open = true) },
+          { key: 'dots', title: 'MCP dots', icon: mdiDotsGrid, children: [
+            { key: 'play', title: 'Play all', run: () => playDots() },
+            ...DOT_LOOKS.map((x) => ({ key: x.title, title: x.title, run: () => showDots(x) })),
+            { key: 'off', title: 'Hide', run: () => showDots(null) },
+          ] },
           // The seen keys must match ThanksPrompt's seenKey.
           { key: 'thanksReset', title: 'Reset thanks prompt', icon: mdiFlowerOutline, run: () => {
             for (const k of Object.keys(localStorage)) if (k.startsWith('discratcher.thanks.')) localStorage.removeItem(k)
@@ -380,7 +382,7 @@ onBeforeUnmount(() => {
 .history { right: 0; width: max-content; max-width: 420px; max-height: 360px; overflow-y: auto; padding: var(--oc-space-sm); display: grid; gap: var(--oc-space-sm); }
 .line { display: flex; gap: var(--oc-space-2xs); overflow-wrap: anywhere; }
 .line .grow { flex: 1; min-width: 0; }
-.line .report { flex: none; width: var(--oc-size-sm); height: var(--oc-size-sm); display: grid; place-items: center; border: 0; padding: 0; border-radius: 4px; background: transparent; color: var(--oc-fg-muted); opacity: 0.72; }
+.line .report { flex: none; height: var(--oc-size-sm); display: flex; align-items: center; gap: 2px; border: 0; padding: 0 var(--oc-space-2xs); border-radius: 4px; background: transparent; color: var(--oc-fg-muted); opacity: 0.72; }
 .line .report:hover, .line .report:focus-visible { opacity: 1; background-color: var(--oc-bg-hover); }
 .line .report svg { color: var(--oc-fg-muted); }
 .line .report:hover svg { color: var(--oc-fg-default); }

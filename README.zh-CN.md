@@ -47,7 +47,7 @@
 </p>
 
 > [!NOTE]
-> Discratcher 还在早期阶段，目前**支持 DVD 和 CD-R（CD-R 图案偏浅）**，暂不支持蓝光。实测过的组合见下方[支持情况](#平台支持)，遇到问题欢迎[提 Issue](https://github.com/POPCORNBOOM/Discratcher/issues)。CD 更成熟的选择是 [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)。
+> Discratcher 还在早期阶段，目前**支持 DVD 和 CD-R（CD-R 图案比 DVD 淡很多）**，暂不支持蓝光。实测过的组合见下方[支持情况](#平台支持)，遇到问题欢迎[提 Issue](https://github.com/POPCORNBOOM/Discratcher/issues)。CD 更成熟的选择是 [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)。
 
 ## 特性
 
@@ -99,11 +99,13 @@
 - **立体视差**：选中一张图片，点「生成立体视差」，图片会按远近变成浮雕，随盘片倾斜绕纵轴旋转。首次使用需安装约 95 MB 的深度模型，图片只在本机处理。
 - **导出渲染图**：把刻录效果、设计图或两者的合成图导出为 1024 至 4096 像素的 PNG，也可以导出一组随倾斜变化的序列帧。
 
-## 让 AI 协助设计（MCP）
+## MCP 服务器
 
-在「设置 > AI 与模型」打开开关，点「复制配置」并粘贴到支持 MCP 的助手（Claude Code、Cursor 等）。助手可以读取当前设计，添加和调整图片、视频、模型、文字，并看到渲染结果；每次修改都会立即显示，可以撤销。
+在「设置 > MCP 与模型」打开「MCP 服务器」，点「复制配置提示词」，发给支持 MCP 的 Agent（Claude Code、Cursor 等），让它自己完成配置。Agent 可以读取当前设计，添加和调整图片、视频、模型、文字、观察组、裁剪和光照，看到渲染结果，也可以打开和保存设计、导出 ISO、下载和选用标定、打开刻录页；对设计的每次修改都会立即显示，可以撤销。各项能力有自己的开关。Agent 操作时，侧栏设置按钮上方会出现点阵，悬停可以查看操作记录。
 
-它不能刻录、擦除、弹出光盘或启动标定，刻录始终由你按下按钮。服务只监听本机，需要令牌才能连接，默认关闭。渲染图和设计内容会发送给你所连接的助手。
+> 注意：服务只监听本机，拒绝来自网页的请求，默认关闭；打开期间，本机上的程序都可以连接。渲染图和设计内容会发送给你所连接的客户端。
+
+社区项目（第三方维护）：[discratcher-showcase](https://github.com/YuanApollo/discratcher-showcase)，通过 MCP 把设计的模拟效果导出为展示视频、动态照片和实况照片。
 
 ## 更新
 
@@ -124,7 +126,7 @@
 | DVD+R | 已实测（VR5F16-01294） |
 | DVD+RW | 已实测（紫光 Unis，MKM A02，14AA0412）：写过的盘刻录前会先快速擦除 |
 | DVD-RW | 应该可用，未验证 |
-| CD-R | 已实测：图案可见但偏浅，可能和所用光盘有关 |
+| CD-R | 已实测：DVD 上能用的功能都能用，包括彩色图像与 3D 模型，但图案比 DVD 淡很多 |
 | CD-RW | 不支持：实测刻不稳定 |
 | 蓝光、DVD-RAM、双层 DVD | 暂不支持 |
 

@@ -56,6 +56,7 @@ export function createAxesGizmo() {
   const size = new Vector2()
 
   return {
+    scene,
     /** Draw over what `renderer` last drew, facing the way `view` faces. */
     render(renderer: WebGLRenderer, view: Camera) {
       camera.quaternion.copy(view.quaternion)

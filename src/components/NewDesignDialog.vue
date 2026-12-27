@@ -98,11 +98,11 @@
           <div v-if="current" class="meta">
             <template v-if="current.community">
               <span class="fact" :data-tooltip="t('wizard.source')"><UiIcon :path="mdiBookshelf" :size="14" />{{ t('wizard.library') }}</span>
-              <a class="fact" role="button" tabindex="0" :data-tooltip="t('wizard.contributor')" @click="openInBrowser(profileOf(current.community))" @keydown.enter="openInBrowser(profileOf(current.community))"><UiIcon :path="mdiAccountOutline" :size="14" />{{ current.community.author.name || current.community.author.login }}</a>
+              <a class="fact" role="button" tabindex="0" :data-tooltip="t('wizard.contributor')" @click="openInBrowser(profileOf(current.community))" @keydown.enter="openInBrowser(profileOf(current.community))"><UiIcon :path="mdiAccountOutline" :size="14" />{{ current.community.author.name || current.community.author.login }}<UiIcon :path="mdiOpenInNew" :size="12" /></a>
             </template>
             <template v-else-if="current.builtin">
               <span class="fact" :data-tooltip="t('wizard.source')"><UiIcon :path="mdiPackageVariantClosed" :size="14" />{{ t('wizard.builtin') }}</span>
-              <a class="fact" role="button" tabindex="0" :data-tooltip="t('wizard.author')" @click="openInBrowser(REPOSITORY_URL)" @keydown.enter="openInBrowser(REPOSITORY_URL)"><UiIcon :path="mdiAccountOutline" :size="14" />Discratcher</a>
+              <a class="fact" role="button" tabindex="0" :data-tooltip="t('wizard.author')" @click="openInBrowser(REPOSITORY_URL)" @keydown.enter="openInBrowser(REPOSITORY_URL)"><UiIcon :path="mdiAccountOutline" :size="14" />Discratcher<UiIcon :path="mdiOpenInNew" :size="12" /></a>
             </template>
             <span v-else class="fact" :data-tooltip="t('wizard.source')"><UiIcon :path="mdiHarddisk" :size="14" />{{ t('wizard.savedHere') }}</span>
           </div>
@@ -157,6 +157,7 @@
     </UiDialog>
 
     <template #actions>
+      <UiLoading v-if="busy && loading" bare :label="t('holo.opening')" :progress="loading" />
       <UiButton variant="ghost" :disabled="busy" @click="$emit('close')">{{ t('common.cancel') }}</UiButton>
       <UiButton v-if="inLibrary" variant="solid" :icon="mdiDownload" :disabled="busy" @click="download(current!.community!)">{{ busy ? t('wizard.downloading') : t('wizard.download') }}</UiButton>
       <UiButton v-else variant="solid" :disabled="!canCreate" @click="create">{{ busy ? t('wizard.creating') : t('wizard.create') }}</UiButton>
@@ -179,6 +180,7 @@ import UiAdvanced from './UiAdvanced.vue'
 import UiButton from './UiButton.vue'
 import UiDialog from './UiDialog.vue'
 import UiIcon from './UiIcon.vue'
+import UiLoading, { type Loading } from './UiLoading.vue'
 
 /** Where a new design starts from. A template keeps its own lamp; a blank design starts under the default one. */
 export type DesignStart =
@@ -197,6 +199,8 @@ export interface DesignTarget {
 const props = defineProps<{
   /** Makes the design and saves it in its folder; a failure stays in the dialog. */
   create: (start: DesignStart, target: DesignTarget) => Promise<void>
+  /** How far the design being made has been read. */
+  loading?: Loading | null
   /** The card picked at first, by key. */
   pick?: string
 }>()
@@ -500,7 +504,6 @@ onMounted(async () => {
 .desc { margin: var(--oc-space-2xs) 0 0; font-size: var(--oc-text-sm); line-height: 1.5; color: var(--oc-fg-default); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .form { flex: none; display: flex; flex-direction: column; gap: var(--oc-space-sm); padding-top: var(--oc-space-md); margin-top: var(--oc-space-sm); border-top: 1px solid var(--oc-border-muted); }
-.field { display: flex; flex-direction: column; gap: var(--oc-space-2xs); }
 .label { font-size: var(--oc-text-sm); color: var(--oc-fg-muted); }
 .field-error { font-size: var(--oc-text-sm); color: var(--oc-fg-danger); }
 .text-input { width: 100%; min-width: 0; height: var(--oc-size-md); padding: 0 var(--oc-space-sm); border: 1px solid transparent; border-radius: var(--oc-radius-control); background: var(--oc-bg-input); color: var(--oc-fg-default); font: inherit; }

@@ -115,9 +115,7 @@ async function confirmOverwrite() {
 </script>
 
 <style scoped>
-.field { display: flex; flex-direction: column; gap: var(--oc-space-2xs); }
 .field-error { color: var(--oc-fg-danger); }
-.text-input { width: 100%; min-width: 0; height: var(--oc-size-md); padding: 0 var(--oc-space-sm); border: 0; border-radius: var(--oc-radius-control); background: var(--oc-bg-input); color: var(--oc-fg-default); }
 .location-row { display: flex; align-items: center; gap: var(--oc-space-sm); min-width: 0; }
 .location-row > :not(.grow) { flex: none; }
 </style>

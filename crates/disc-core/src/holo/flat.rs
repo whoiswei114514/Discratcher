@@ -363,7 +363,7 @@ mod tests {
     }
 
     fn flat_pos(id: &str, phi_deg: f64, crop_deg: f64) -> Position {
-        Position { id: id.into(), name: String::new(), phi_deg, crops: vec![Crop::sector(crop_deg, CropSide::Both, 0.0)], neutral: None, spin: false, items: vec![] }
+        Position { id: id.into(), name: String::new(), phi_deg, crops: vec![Crop::sector(crop_deg, CropSide::Both, 0.0)], neutral: None, spin: false, lamp_mm: None, distance_mm: None, items: vec![] }
     }
 
     fn image(path: &str) -> SceneImage {

@@ -3,17 +3,26 @@
 import { ref, shallowRef } from 'vue'
 import { call, on } from './api'
 
+/** What the user lets an assistant do; all but rendering need viewing. */
+export interface McpAllow { view: boolean; edit: boolean; render: boolean; files: boolean; prepare: boolean; disc: boolean }
+
 export interface McpState {
   enabled: boolean
   running: boolean
+  port: number
+  defaultPort: number
   url: string
-  token: string
+  allow: McpAllow
   trouble: string | null
 }
 
+/** The server as last heard of, for the settings and the rail. */
+export const mcpNow = ref<McpState | null>(null)
+
 export const mcpState = () => call<McpState>('mcp_state')
-/** `renew` makes a new token: what was set up with the old one is shut out. */
-export const mcpEnable = (on: boolean, renew = false) => call<McpState>('mcp_enable', { on, renew })
+export const mcpEnable = (on: boolean) => call<McpState>('mcp_enable', { on })
+export const mcpPort = (port: number) => call<McpState>('mcp_port', { port })
+export const mcpAllow = (allow: McpAllow) => call<McpState>('mcp_allow', { allow })
 
 /** What an assistant is given back: words and pictures. */
 export type Content = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }
@@ -34,22 +43,59 @@ async function tools(): Promise<AiTools> {
   return designerTools.value
 }
 
+/** The kinds of work, by the switch that allows each. */
+export type McpKind = keyof McpAllow
+const KINDS: Record<string, McpKind> = {
+  get_design: 'view', get_setup: 'view', list_calibrations: 'view', get_job: 'view',
+  render: 'render', export_render: 'render',
+  list_designs: 'files', open_design: 'files', save_design: 'files', export_iso: 'files',
+  use_calibration: 'prepare', prepare_burn: 'prepare',
+  burn_disc: 'disc', erase_disc: 'disc', eject_disc: 'disc', measure_disc: 'disc', stop_job: 'disc',
+}
+/** One thing an assistant did. `ms` is null while it is still at it. */
+export interface McpRecord { id: number; name: string; kind: McpKind; at: number; ms: number | null; error: string; times: number }
+/** Dev builds: a look of the rail's dots to show, whatever really goes on. */
+export const mcpDemo = shallowRef<{ kind: McpKind | null; failed?: boolean } | null>(null)
+/** What was done since the app was opened, newest first. */
+export const mcpLog = ref<McpRecord[]>([])
+const LOG_LENGTH = 100
+/** Notes that `name` begins; gives what to call when it is over. */
+function noted(name: string) {
+  const at = Date.now()
+  const last = mcpLog.value[0]
+  // Asking the same again and again, as for a job's progress, is one line.
+  const same = last?.name === name && last.ms != null && !last.error
+  if (same) Object.assign(last, { at, ms: null, times: last.times + 1 })
+  else mcpLog.value = [{ id: (last?.id ?? 0) + 1, name, kind: KINDS[name] ?? 'edit', at, ms: null, error: '', times: 1 }, ...mcpLog.value].slice(0, LOG_LENGTH)
+  const now = mcpLog.value[0]
+  return (error = '') => void Object.assign(now, { ms: Date.now() - at, error })
+}
+
 interface Call { id: number; name: string; args: Record<string, unknown> | null }
 
 async function answer(c: Call) {
+  const over = noted(c.name)
   try {
     const run = (await tools())[c.name]
     if (!run) throw `Unknown tool: ${c.name}`
-    await call('mcp_reply', { id: c.id, result: { content: await run(c.args ?? {}) } })
+    const content = await run(c.args ?? {})
+    over()
+    await call('mcp_reply', { id: c.id, result: { content } })
   } catch (e) {
-    await call('mcp_reply', { id: c.id, error: e instanceof Error ? e.message : String(e) })
+    const error = e instanceof Error ? e.message : String(e)
+    over(error)
+    await call('mcp_reply', { id: c.id, error })
   }
 }
 
+/** These change nothing another call is at work on, and cannot wait behind a render: stopping least of all. */
+const AT_ONCE = ['get_job', 'stop_job']
 /** One call at a time, in the order they came: each sees what the one before it did. */
 let last: Promise<void> = Promise.resolve()
 export function listenForAssistant() {
+  void mcpState().then((m) => (mcpNow.value = m)).catch(() => {})
   void on<Call>('mcp://call', (c) => {
-    last = last.then(() => answer(c)).catch(() => {})
+    if (AT_ONCE.includes(c.name)) void answer(c).catch(() => {})
+    else last = last.then(() => answer(c)).catch(() => {})
   })
 }

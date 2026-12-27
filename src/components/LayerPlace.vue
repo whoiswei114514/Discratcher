@@ -14,8 +14,7 @@
 </template>
 
 <script setup lang="ts">
-// Where a picture sits on the disc, in percent of the diameter: the carve page's and the
-// hologram's flat pictures alike.
+// Where a picture sits on the disc, in percent of the diameter.
 import { computed, reactive } from 'vue'
 import { t } from '../i18n'
 import type { Layer } from '../types'

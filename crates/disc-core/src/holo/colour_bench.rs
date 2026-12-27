@@ -20,7 +20,7 @@ use super::testchart::{
 };
 use super::turntable::{
     colour_poses, eye_and_lamp, solve_colour_cell, tilted_eye_and_lamp, Options,
-    DEFAULT_PICTURE_EXPOSURE, EYE_HALF_MM, LAMP_MM, PLAIN_LEAK,
+    DEFAULT_PICTURE_EXPOSURE, EYE_HALF_MM, LAMP_MM,
 };
 use crate::preset::reference_preset;
 use image::{Rgba, RgbaImage};
@@ -182,7 +182,7 @@ fn eval_cell_linear(x: f64, y: f64, weights: &[f32], (eye, lamp): Pose, resp: &R
         }
     }
     for ch in 0..3 {
-        rgb[ch] = (1.0 - PLAIN_LEAK) * rgb[ch] + PLAIN_LEAK * pl[ch] as f64;
+        rgb[ch] = (1.0 - resp.leak) * rgb[ch] + resp.leak * pl[ch] as f64;
     }
     rgb
 }

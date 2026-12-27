@@ -2,9 +2,9 @@
   <div class="page page-flow">
     <div ref="list" class="flow">
       <h1>{{ t('models.title') }}</h1>
-      <input ref="field" v-model.trim="query" :aria-label="t('models.codeLabel')" :placeholder="t('models.codeHint')" spellcheck="false" autocomplete="off" @focus="s.codeFocus = true" @blur="s.codeFocus = false" />
+      <input ref="field" v-model.trim="query" data-tutorial="models.search" :aria-label="t('models.codeLabel')" :placeholder="t('models.codeHint')" spellcheck="false" autocomplete="off" @focus="s.codeFocus = true" @blur="s.codeFocus = false" />
 
-      <UiAdvanced>
+      <UiAdvanced v-model:open="advancedOpen" data-tutorial="models.advanced">
         <div class="field">
           <span class="small muted">{{ t('models.size') }}</span>
           <UiSegmented v-model="size" :options="sizes" />
@@ -208,8 +208,8 @@
 <script setup lang="ts">
 import { mdiAccountOutline, mdiAlertOutline, mdiAngleAcute, mdiCheckCircleOutline, mdiChevronRight, mdiDotsHorizontal, mdiCloudOutline, mdiDiameterVariant, mdiDiscPlayer, mdiDownload, mdiExportVariant, mdiFileImportOutline, mdiHarddisk, mdiIdentifier, mdiInformationOutline, mdiOpenInNew, mdiPencilOutline, mdiRefresh, mdiRulerSquareCompass, mdiShareVariantOutline, mdiStar, mdiTagOutline, mdiTrashCanOutline } from '@mdi/js'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type CSSProperties } from 'vue'
-import { call, loadIndex, loadPreset, openInBrowser, pickDataPath } from '../api'
-import { byRating, issueOf, issueUrl, isValidDiscCode, labelOf, matches, mediaOf, normalizeCode, sanitizeDiscCode, sharedAs, sizeCm, sizeLabel, type CatalogEntry, type Rating } from '../catalog'
+import { call, loadIndex, openInBrowser, pickDataPath } from '../api'
+import { byRating, byScore, issueOf, issueUrl, isValidDiscCode, labelOf, libraryRowOf, matches, mediaOf, normalizeCode, sanitizeDiscCode, sizeCm, sizeLabel, type CatalogEntry, type Rating } from '../catalog'
 import ContributeDialog from '../components/ContributeDialog.vue'
 import DiscLabelFields from '../components/DiscLabelFields.vue'
 import ImportPresetDialog from '../components/ImportPresetDialog.vue'
@@ -224,6 +224,7 @@ import { notifyError, notifySuccess } from '../notices'
 import { flip } from '../flip'
 import { lookOf } from '../discLook'
 import { useStudio } from '../stores/studio'
+import { tutorialSession } from '../tutorial/tutorials'
 import type { DiscGeometryPreset, PresetLook } from '../types'
 
 /** The colour the big disc takes when the row is pointed at, laid over the sheen. A disc's
@@ -295,6 +296,11 @@ const order = ref('rating')
 
 const s = useStudio()
 const field = ref<HTMLInputElement | null>(null)
+const advancedOpen = ref(false)
+// The tour's step about the filters shows them.
+watch(tutorialSession, (now) => {
+  if (now?.id === 'models' && now.step.id === 'filter') advancedOpen.value = true
+})
 const query = ref('')
 /** What the list is built from: the field settles first. */
 const settled = ref('')
@@ -318,12 +324,10 @@ watch(query, (v) => {
   typing = window.setTimeout(() => (settled.value = v), DEBOUNCE_MS)
 })
 
-/** The library row a calibration here stands for: the one it was downloaded as, or the one it was shared as. */
-const libraryRowOf = (p: DiscGeometryPreset) => (issueOf(p.id) != null ? index.value.find((e) => e.id === p.id) : sharedAs(p, index.value))
 
 function localRow(preset: DiscGeometryPreset): Row {
   const downloaded = issueOf(preset.id) != null
-  const entry = libraryRowOf(preset)
+  const entry = libraryRowOf(preset, index.value)
   const shared = downloaded ? undefined : entry
   const state: RowState = downloaded ? 'downloaded' : shared ? 'contributed' : preset.burnedAt ? 'tested' : 'unverified'
   // Who made one downloaded, as the library says; one made here is the user's own.
@@ -340,13 +344,13 @@ const split = computed(() => {
   const fits = (cm: number, family: 'dvd' | 'cd') => (!want || cm === want) && (!media.value || family === media.value)
   const corrected = (has: boolean) => !correction.value || has
   const local = s.presets.filter((p) => fits(sizeCm(p), mediaOf(p)) && corrected(!!p.angleCorrection?.length) && matches(p, settled.value))
-  const here = new Set(s.presets.flatMap((p) => libraryRowOf(p)?.id ?? []))
+  const here = new Set(s.presets.flatMap((p) => libraryRowOf(p, index.value)?.id ?? []))
   const remote = index.value
     .filter((e) => e.verified && fits(e.size, mediaOf(e)) && corrected(!!e.corrected) && matches(e, settled.value) && !here.has(e.id))
     .sort(order.value === 'rating' ? byRating : (a, b) => b.createdAt.localeCompare(a.createdAt))
   // The chosen order holds for both groups: a downloaded or shared calibration has the library's rating too.
   const newest = (a: Row, b: Row) => (b.preset?.createdAt ?? '').localeCompare(a.preset?.createdAt ?? '')
-  const rated = (a: Row, b: Row) => (b.rating?.average ?? -1) - (a.rating?.average ?? -1) || (b.rating?.count ?? 0) - (a.rating?.count ?? 0) || newest(a, b)
+  const rated = (a: Row, b: Row) => byScore(a, b) || newest(a, b)
   return {
     local: local.map(localRow).sort(order.value === 'rating' ? rated : newest),
     remote: remote.map((entry): Row => ({ id: entry.id, state: 'online', look: entry, brand: entry.brand, size: entry.size, contributor: entry.contributor, rating: entry.rating, corrected: !!entry.corrected, preset: null })),
@@ -646,10 +650,12 @@ watch(
 )
 
 // The drive names the disc it holds, so the library can be searched for exactly
-// that disc without typing anything. What the user typed is never overwritten.
+// that disc without typing anything. What the user typed is never overwritten;
+// the last disc's name makes way for the next one's.
+let filled = ''
 watch([() => s.view, () => s.drive?.mediaId], ([view, mid]) => {
-  if (view !== 'models' || !mid || query.value) return
-  query.value = mid
+  if (view !== 'models' || !mid || (query.value && query.value !== filled)) return
+  query.value = filled = mid.trim()
 })
 
 /** A download saves the geometry and stays put; the row turns local and can then be used. */
@@ -660,12 +666,8 @@ async function use(r: Row) {
   saving.value = r.id
   try {
     if (!r.preset) {
-      const preset = await download(r.id)
       // Kept under the same id, so the row glides from the library into this machine's list.
-      await flip(list.value, async () => {
-        await call('save_preset', { preset })
-        await s.refreshPresets()
-      })
+      await flip(list.value, () => s.download(r.id))
       notifySuccess(t('models.downloaded'))
       return
     }
@@ -675,15 +677,6 @@ async function use(r: Row) {
     notifyError(String(e))
   } finally {
     saving.value = ''
-  }
-}
-
-/** The geometry behind a row that is not on this machine yet: one folder, one request. */
-async function download(id: string) {
-  try {
-    return await loadPreset(id)
-  } catch (e) {
-    throw String(e).includes('404') ? t('models.gone') : t('models.offline')
   }
 }
 
@@ -805,6 +798,5 @@ input::placeholder { color: var(--oc-fg-muted); }
 .fallback { display: flex; align-items: center; gap: var(--oc-space-sm); padding-top: var(--oc-space-md); border-top: 1px solid var(--oc-border-muted); }
 .rating { display: inline-flex; align-items: center; gap: 2px; color: var(--oc-fg-accent); }
 .rating svg { width: 14px; height: 14px; }
-.field { display: flex; flex-direction: column; gap: var(--oc-space-2xs); }
 .retry { flex: none; align-self: center; }
 </style>

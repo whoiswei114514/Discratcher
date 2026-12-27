@@ -385,6 +385,18 @@ pub fn save_thumb(dir: &Path, png: &[u8], seen: Option<&[u8]>) -> Result<(), Str
     }
 }
 
+/// Whether the design in `dir` has both its thumbnails, made since it and the files it holds last
+/// changed: one changed outside the app needs them made again.
+pub fn thumbs_current(dir: &Path) -> bool {
+    let changed = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let (Some(design), Some(thumb), Some(seen)) = (changed(&dir.join(DESIGN_FILE)), changed(&dir.join(THUMB_FILE)), changed(&dir.join(THUMB_SEEN_FILE))) else {
+        return false;
+    };
+    let made = thumb.min(seen);
+    let files = std::fs::read_dir(dir.join(ASSETS_DIR)).into_iter().flatten().flatten();
+    design <= made && files.filter_map(|f| changed(&f.path())).all(|t| t <= made)
+}
+
 /// Put `dir` at the top of the list, as just opened or saved.
 pub fn remember_recent(file: &Path, dir: &Path) -> Result<(), String> {
     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()).to_string_lossy().into_owned();
@@ -528,6 +540,31 @@ pub fn delete_template(root: &Path, name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbs_are_current_until_the_design_or_a_file_of_it_changes() {
+        let d = dir("thumbs-current");
+        let assets = d.join(ASSETS_DIR);
+        std::fs::create_dir_all(&assets).unwrap();
+        let start = std::time::SystemTime::now();
+        let write = |p: PathBuf, secs: u64| {
+            std::fs::write(&p, b"x").unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(start + std::time::Duration::from_secs(secs)).unwrap();
+        };
+        write(d.join(DESIGN_FILE), 1);
+        write(assets.join("a.jpg"), 1);
+        write(d.join(THUMB_FILE), 2);
+        assert!(!thumbs_current(&d), "no solved look yet");
+        write(d.join(THUMB_SEEN_FILE), 2);
+        assert!(thumbs_current(&d));
+        write(assets.join("a.jpg"), 3);
+        assert!(!thumbs_current(&d));
+        write(assets.join("a.jpg"), 1);
+        write(d.join(DESIGN_FILE), 3);
+        assert!(!thumbs_current(&d));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     use crate::artwork::Layer;
     use crate::holo::model3d::{Item, Position, SceneImage, SceneObject};
 
@@ -554,7 +591,7 @@ mod tests {
 
     /// A model and the built-in star (which is never copied) at one position, a picture at another.
     fn scene(model_path: &str, picture_path: &str) -> Scene {
-        let pos = |id: &str| Position { id: id.into(), name: String::new(), phi_deg: 0.0, crops: vec![], neutral: None, spin: false, items: vec![] };
+        let pos = |id: &str| Position { id: id.into(), name: String::new(), phi_deg: 0.0, crops: vec![], neutral: None, spin: false, lamp_mm: None, distance_mm: None, items: vec![] };
         Scene::of(vec![
             pos("a").holding(vec![Item::Model(model(model_path, "o")), Item::Model(model(BUILTIN_SAMPLE_PATH, "s"))]),
             pos("b").holding(vec![Item::Picture(picture(picture_path, "i"))]),

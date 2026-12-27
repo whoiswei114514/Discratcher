@@ -32,6 +32,6 @@ const REFERENCE_MINI_DVD: DiscGeometryPreset = {
 
 /** `preset` when a design of this size can be burned with it, else the reference disc of that size. */
 export function previewPreset(preset: DiscGeometryPreset | null | undefined, designCm: DiscSizeCm): DiscGeometryPreset {
-  if (preset && preset.media !== 'cd' && sizeCm(preset) === designCm) return preset
+  if (preset && sizeCm(preset) === designCm) return preset
   return designCm === 8 ? REFERENCE_MINI_DVD : REFERENCE_DVD
 }

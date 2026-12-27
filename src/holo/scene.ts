@@ -194,10 +194,19 @@ export interface HoloPosition {
   spin?: boolean
   /** Its models and pictures, top first: where two want the same disc, the higher wins. */
   items: HoloItem[]
+  /** The lamp and the eye's distance it alone is looked at with, set together; absent takes the scene's. */
+  lampMm?: Vec3
+  distanceMm?: number
+}
+
+/** A lamp and the eye's distance from the disc, mm. */
+export interface HoloLight {
+  lampMm: Vec3
+  distanceMm: number
 }
 
 /**
- * A picture placed as on the carve page in its position's own frame: upright with the position at
+ * A picture placed in its position's own frame: upright with the position at
  * the top (`disc_core::holo::model3d::SceneImage`).
  *
  * `exposure`: for a colour picture, target brightness scale; absent takes `DEFAULT_PICTURE_EXPOSURE`.
@@ -266,7 +275,7 @@ function extraProps(raw: Record<string, unknown>, known: Set<string>): Record<st
 }
 
 const KNOWN_SCENE_KEYS = new Set(['version', 'discSizeCm', 'positions', 'lampMm', 'distanceMm', 'description', 'volumeLabel', 'data', 'deadZoneCarriers', 'objects', 'images'])
-const KNOWN_POSITION_KEYS = new Set(['id', 'name', 'phiDeg', 'crops', 'neutral', 'spin', 'items', 'order'])
+const KNOWN_POSITION_KEYS = new Set(['id', 'name', 'phiDeg', 'lampMm', 'distanceMm', 'crops', 'neutral', 'spin', 'items', 'order'])
 const KNOWN_MODEL_KEYS = new Set(['kind', 'id', 'path', 'name', 'visible', 'positionMm', 'rotationDeg', 'scaleMm', 'style', 'motion', 'mode', 'parallax', 'tiltDeg', 'positionId'])
 const KNOWN_PICTURE_KEYS = new Set([
   'kind',
@@ -360,12 +369,12 @@ export function viewerEyeDiscMm(distanceMm: number, tiltDeg: number, headXMm: nu
 
 export function discRadiiMm(preset: DiscGeometryPreset | null | undefined, sizeCm?: DiscSizeCm): { inner: number; outer: number } {
   if (sizeCm != null) {
-    if (preset && preset.media !== 'cd' && (preset.outerRadiusMm < MINI_DISC_THRESHOLD_MM ? 8 : 12) === sizeCm) {
+    if (preset && (preset.outerRadiusMm < MINI_DISC_THRESHOLD_MM ? 8 : 12) === sizeCm) {
       return { inner: preset.innerRadiusMm, outer: preset.outerRadiusMm }
     }
     return { inner: DEFAULT_DATA_INNER_MM, outer: defaultDataOuterMm(sizeCm) }
   }
-  if (!preset || preset.media === 'cd') {
+  if (!preset) {
     return { inner: DEFAULT_DATA_INNER_MM, outer: DEFAULT_DATA_OUTER_MM }
   }
   return { inner: preset.innerRadiusMm, outer: preset.outerRadiusMm }
@@ -428,9 +437,18 @@ export function cloneScene(scene: HoloScene): HoloScene {
     positions: scene.positions.map((p) => ({
       ...p,
       ...extraProps(p as unknown as Record<string, unknown>, KNOWN_POSITION_KEYS),
+      ...(p.lampMm ? { lampMm: [...p.lampMm] as Vec3 } : {}),
       crops: p.crops.map((c) => cloneCrop(c)),
       items: p.items.map(cloneItem),
     })),
+  }
+}
+
+/** What the position `q` is looked at with: its own lamp and distance, or the scene's. */
+export function lightOf(scene: HoloScene, q: HoloPosition): HoloLight {
+  return {
+    lampMm: [...(q.lampMm ?? scene.lampMm ?? LAMP_HELD_MM)] as Vec3,
+    distanceMm: (q.lampMm && q.distanceMm) ?? scene.distanceMm ?? DEFAULT_DISTANCE_MM,
   }
 }
 
@@ -803,6 +821,7 @@ export function validateScene(raw: unknown): HoloScene {
         ...(typeof q.neutral === 'number' && Number.isFinite(q.neutral) ? { neutral: Math.min(3, Math.max(0, q.neutral)) } : {}),
         ...(q.spin === true ? { spin: true } : {}),
         items: [...new Map(items.map((i) => [i.id, i])).values()],
+        ...(Array.isArray(q.lampMm) ? { lampMm: asVec3(q.lampMm, LAMP_HELD_MM), distanceMm: asDistance(q.distanceMm) } : {}),
       })
       rawPositions.push(q)
     }
@@ -817,13 +836,15 @@ export function validateScene(raw: unknown): HoloScene {
     ...scene,
     ...(Array.isArray(rec.lampMm) ? { lampMm: asVec3(rec.lampMm, LAMP_HELD_MM) } : {}),
     // A design from before the distance was saved was solved at the usual one.
-    distanceMm: typeof rec.distanceMm === 'number' && Number.isFinite(rec.distanceMm) ? Math.round(Math.min(600, Math.max(150, rec.distanceMm))) : DEFAULT_DISTANCE_MM,
+    distanceMm: asDistance(rec.distanceMm),
     ...(typeof rec.description === 'string' && rec.description.trim() ? { description: rec.description.trim() } : {}),
     ...(rec.deadZoneCarriers === true ? { deadZoneCarriers: true } : {}),
     ...(asVolumeLabel(rec.volumeLabel) ? { volumeLabel: asVolumeLabel(rec.volumeLabel) } : {}),
     ...(asData(rec.data) ? { data: asData(rec.data) } : {}),
   }
 }
+
+const asDistance = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? Math.round(Math.min(600, Math.max(150, v))) : DEFAULT_DISTANCE_MM)
 
 function asData(raw: unknown): HoloDataArea | undefined {
   const d = raw as Record<string, unknown> | null

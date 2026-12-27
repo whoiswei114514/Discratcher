@@ -30,8 +30,7 @@
 </template>
 
 <script setup lang="ts">
-// How a picture's greys are carved, and its ring and repeats: the carve page's and the hologram's flat
-// pictures alike.
+// How a picture's greys are carved, and its ring and repeats.
 import { computed } from 'vue'
 import { t } from '../i18n'
 import { layerExtent } from '../layers'

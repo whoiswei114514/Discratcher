@@ -3,6 +3,7 @@
 import { CANCELLED } from './api'
 import { DEFAULT_DISTANCE_MM, DISC_PHYSICAL_OUTER_MM, LAMP_HELD_MM } from './holo/constants'
 import { t } from './i18n'
+import { mcpDemo } from './mcp'
 import { useProcess, type DiscPicture, type StepContext, type ViewingSetup } from './stores/process'
 import { useStudio } from './stores/studio'
 
@@ -40,7 +41,7 @@ export function startMockJob(fail = false) {
  */
 export function startMockHoloBurn() {
   const shown = useStudio().holo?.burnLook()
-  const viewing: ViewingSetup = shown?.viewing ?? { mode: 'real', tiltDeg: 0, lampMm: LAMP_HELD_MM, distanceMm: DEFAULT_DISTANCE_MM }
+  const viewing: ViewingSetup[] = shown?.viewing ?? [{ mode: 'real', tiltDeg: 0, lampMm: LAMP_HELD_MM, distanceMm: DEFAULT_DISTANCE_MM }]
   useProcess().open({
     title: () => t('holo.burnTitle'),
     note: 'Dev mock',
@@ -69,6 +70,31 @@ function testPicture(): DiscPicture {
     g.fill()
   }
   return { image: c, halfMm: DISC_PHYSICAL_OUTER_MM }
+}
+
+/** The looks of the rail's dots while an agent is at work. */
+export const DOT_LOOKS = [
+  { title: 'View', kind: 'view' },
+  { title: 'Edit', kind: 'edit' },
+  { title: 'Render', kind: 'render' },
+  { title: 'Files', kind: 'files' },
+  { title: 'Prepare', kind: 'prepare' },
+  { title: 'Disc', kind: 'disc' },
+  { title: 'Failed', kind: 'edit', failed: true },
+  { title: 'Resting', kind: null },
+] as const
+/** Two rounds of the slowest, ms. */
+const LOOK_MS = 2800
+let looking = 0
+/** Shows one look until another is chosen, or lets the dots go. */
+export function showDots(look: (typeof DOT_LOOKS)[number] | null) {
+  clearTimeout(looking)
+  mcpDemo.value = look
+}
+/** Every look in turn, and then none. */
+export function playDots(at = 0) {
+  showDots(DOT_LOOKS[at] ?? null)
+  if (at < DOT_LOOKS.length) looking = window.setTimeout(() => playDots(at + 1), LOOK_MS)
 }
 
 /** A pretend burn that hits the MID mismatch confirmation, even without a real disc. */

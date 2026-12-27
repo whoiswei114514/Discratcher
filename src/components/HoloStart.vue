@@ -42,7 +42,6 @@
         </div>
         <p v-else class="small muted">{{ t('holo.noRecent') }}</p>
       </section>
-      <HoloCdHint />
     </div>
   </div>
 </template>
@@ -55,7 +54,6 @@ import { forgetRecent, recentDesigns, relocateRecent } from '../holo/recents'
 import { t } from '../i18n'
 import { fileName } from '../layers'
 import { notifyError } from '../notices'
-import HoloCdHint from './HoloCdHint.vue'
 import UiButton from './UiButton.vue'
 import UiIcon from './UiIcon.vue'
 import UiMenuButton, { type MenuItem } from './UiMenuButton.vue'

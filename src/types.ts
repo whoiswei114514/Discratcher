@@ -103,22 +103,9 @@ export interface Layer {
   /** Round anticlockwise. */
   ringCcw?: boolean
 }
-export interface CarveJobConfig {
-  /** Bottom first. */
-  layers: Layer[]; outputIsoPath: string; preset: DiscGeometryPreset
-  servoSafeDither: boolean; maxDarkDutyCycle: number
-}
 export interface ArtworkAnalysis {
   width: number; height: number; darkRatio: number; suggestInvert: boolean; hasAlpha?: boolean
   maxBlackRunPx: number; thumbnail: string
 }
-export interface CarveProgress { percent: number; mbPerS: number; maxSectorDarkRatio: number }
-export interface CarveJobSummary {
-  outputIsoPath: string; totalSectors: number; bytes: number; elapsedSeconds: number
-  mbPerS: number; meanDarkRatio: number; maxSectorDarkRatio: number
-  maxDarkRunBytes: number; servoSafe: boolean; limitOk: boolean
-}
-export interface IsoAudit { sectors: number; foreignBytes: number; maxSectorDarkRatio: number; worstLba: number }
-export interface BuiltIso { summary: CarveJobSummary; audit: IsoAudit }
 /** `erase` is the quick erase a written rewritable disc gets before the write: it reports apart, and never moves the picture. */
 export interface BurnProgress { phase: 'erase' | 'write'; percent: number | null; message: string }

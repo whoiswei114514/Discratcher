@@ -205,20 +205,6 @@ export const tempDirInfo = () => call<TempDirInfo>('temp_dir_info')
 /** `null` goes back to the system's folder. */
 export const setTempDir = (path: string | null) => call<TempDirInfo>('set_temp_dir', { path })
 
-let mockSaved = '/Users/demo/flowers.discratch'
-const COMPOSITION = { name: '', extensions: ['discratch'] }
-
-export async function pickComposition(): Promise<string | null> {
-  if (mock) return mockSaved
-  const r = await open({ multiple: false, filters: [{ ...COMPOSITION, name: t('dialog.compositionFilter') }] })
-  return typeof r === 'string' ? r : null
-}
-
-export async function pickCompositionSave(defaultPath: string): Promise<string | null> {
-  if (mock) return (mockSaved = `/Users/demo/${defaultPath}`)
-  return save({ defaultPath, filters: [{ ...COMPOSITION, name: t('dialog.compositionFilter') }] })
-}
-
 export async function pickDataPath(defaultPath: string): Promise<string | null> {
   if (mock) return `/Users/demo/${defaultPath}`
   return save({ defaultPath, filters: [{ name: t('dialog.dataFilter'), extensions: ['json'] }] })

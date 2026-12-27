@@ -4,7 +4,7 @@
     class="vp3d"
     :class="{
       grabbing: planeDragging || frameCursor === 'grabbing',
-      pointing: !!hoveredMarker,
+      pointing: !!hoveredMarker || (!frameCursor && !!hovered),
       moving: !planeDragging && !hoveredMarker && frameCursor === 'move',
       'resize-nwse': !planeDragging && !hoveredMarker && frameCursor === 'nwse',
       'resize-nesw': !planeDragging && !hoveredMarker && frameCursor === 'nesw',
@@ -15,6 +15,7 @@
     @pointermove="onPointerMove"
     @pointerup="onPointerUp"
     @pointercancel="onPointerUp"
+    @pointerleave="setHovered(null)"
   >
     <canvas ref="canvas" class="vp3d-canvas" />
     <div v-if="webglError" class="vp3d-fallback notice warn">
@@ -26,6 +27,7 @@
 <script setup lang="ts">
 import {
   AmbientLight,
+  BufferAttribute,
   BufferGeometry,
   CircleGeometry,
   ClampToEdgeWrapping,
@@ -54,6 +56,7 @@ import {
   PCFShadowMap,
   PerspectiveCamera,
   Plane,
+  PlaneGeometry,
   Raycaster,
   RepeatWrapping,
   RingGeometry,
@@ -63,7 +66,6 @@ import {
   ShadowMaterial,
   SRGBColorSpace,
   Texture,
-  Uint32BufferAttribute,
   Vector2,
   Vector3,
   WebGLRenderer,
@@ -71,7 +73,7 @@ import {
 } from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js'
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { retint, themeColor, themeTick, tint } from '../theme'
 import {
   DEFAULT_TILT_DEG,
@@ -88,6 +90,7 @@ import { createAxesGizmo } from '../holo/axesGizmo'
 import { createEyeCamera, type EyeCamera } from '../holo/eyeCamera'
 import { createLampModel, type LampModel } from '../holo/lampModel'
 import { createFlatPictures } from '../holo/flatPictures'
+import { cropLines, createCropMark } from '../holo/cropMarks'
 import { createSimulatedDisc, type SimulatedDisc, type SimulatedLook } from '../holo/simulatedDisc'
 import {
   createPictureFrame,
@@ -97,15 +100,18 @@ import {
   type PictureHandleKind,
 } from '../holo/pictureFrame'
 import { NO_MATERIAL, type DisplayMeshData } from '../holo/sampleMesh'
-import { round1, type HoloImage, type HoloPosition, type HoloSceneObject, type HoloShapeCrop, type Placed } from '../holo/scene'
+import type { Target } from '../holo/selection'
+import { round1, type HoloCrop, type HoloImage, type HoloPosition, type HoloSceneObject, type HoloShapeCrop, type Placed } from '../holo/scene'
 
 /** What the viewport draws: each model and picture with the position holding it. */
 type Model = Placed<HoloSceneObject>
 type Picture = Placed<HoloImage>
 import { createPositionCropMasks, inPositionCrop, inSingleCrop } from '../holo/cropGlsl'
-import { COLOUR_REACH, COLOUR_REACH_DEAD_ZONE, spinLookDeg, ZONE_KIND_VALUE, zonesMaterial, type ZoneKind } from '../holo/usability'
+import { CROP_EDGE, CROP_EDGE_BACK, spinLookDeg, ZONE_KIND_VALUE, zonesMaterial, type ZoneKind } from '../holo/usability'
 import { layerBox, layerExtent } from '../layers'
 
+/** Something the pointer finds on the disc. */
+export type DiscThing = Extract<Target, { id: string }> | { kind: 'lamp' }
 export type GizmoMode = 'all' | 'translate' | 'rotate' | 'scale'
 type SingleGizmoMode = 'translate' | 'rotate' | 'scale'
 type FrameCursor = 'move' | 'nwse' | 'nesw' | 'ew' | 'ns' | 'grab' | 'grabbing'
@@ -188,7 +194,7 @@ const props = defineProps<{
   images: Picture[]
   thumbnails: Record<string, string>
   selectedImageId: string | null
-  /** Selected shape crop (circle, polygon, mask) shown with 2D disc handles. */
+  /** The selected crop, picked out on the disc; a shape (circle, polygon, mask) has handles too. */
   selectedCropId: string | null
   /** Show only what is selected, when anything is. */
   isolate: boolean
@@ -199,12 +205,13 @@ const props = defineProps<{
   /** Override whether the usability zone overlay uses full-angle spin rings. */
   zonesSpin?: boolean
   /** The design is solved with the dead-zone carriers, so colour pictures can be used further in. */
-  deadZoneCarriers: boolean
+  /** `colourReachOf` this disc. */
+  colourReach: [number, number]
 }>()
 
 const emit = defineEmits<{
-  select: [id: string | null]
-  'select-image': [id: string]
+  /** Pressed on the disc, with the keys held; null for a click on nothing. */
+  pick: [thing: DiscThing | null, e: PointerEvent]
   /** A picture moved, turned or sized with the handles: its layer's new place (`Layer`). */
   'image-transform': [payload: { id: string; x: number; y: number; size: number; stretchX: number; stretchY: number; rotationDeg: number }]
   /** A crop shape moved, turned or sized with the handles. */
@@ -227,6 +234,8 @@ const GIZMO_ALL_SIZES: Record<SingleGizmoMode, number> = {
   scale: 1.25,
 }
 const CAMERA_FOV_DEG = 32
+/** Width over height the whole disc needs; a narrower view is drawn smaller to keep it in. */
+const DISC_FITS_ASPECT = 0.8
 const CAMERA_VIEW_DIST_MM = 275
 const LIGHT_FADE_MS = 200
 
@@ -243,6 +252,8 @@ let axes: ReturnType<typeof createAxesGizmo> | null = null
 let cropMasks: ReturnType<typeof createPositionCropMasks> | null = null
 let pictures: ReturnType<typeof createFlatPictures> | null = null
 let pictureFrame: ReturnType<typeof createPictureFrame> | null = null
+let pickedMark: ReturnType<typeof createCropMark> | null = null
+let hoverMark: ReturnType<typeof createCropMark> | null = null
 let orbit: OrbitControls | null = null
 let gizmos: Record<SingleGizmoMode, TransformControls> | null = null
 let activeGizmo: TransformControls | null = null
@@ -345,10 +356,14 @@ function makeObjectMaterials(path: string, data: DisplayMeshData): MeshLambertMa
     }
     if (m.texture) {
       mat.userData.textureIndex = i
+      // Drawn once its texture is in: drawn plain first, its shader would be made twice over.
+      mat.visible = false
       void textureFor(path, i, m.texture).then((tex) => {
-        if (!tex) return
         mat.map = tex
+        mat.visible = true
         mat.needsUpdate = true
+        unready = true
+        markShadowDirty()
       })
     }
     return mat
@@ -381,6 +396,8 @@ let dragTargetId: string | null = null
 let dragTargetZ = 0
 let dragStarted = false
 let pictureDrag: PictureDragState | null = null
+/** What the pointer went down on, null for nothing; undefined when that was a handle. It decides the click: by the time the pointer is up the disc may have turned to another group. */
+let pressed: DiscThing | null | undefined
 
 function makeCirclePoints(radius: number, segments = 128, z = 0.08): Vector3[] {
   const pts: Vector3[] = []
@@ -600,7 +617,8 @@ function updateZones() {
   ;(u.eyeOffset.value as Vector2).set(...(props.eyeOffsetMm ?? [0, 0]))
   u.distance.value = props.distanceMm
   u.kind.value = ZONE_KIND_VALUE[props.zones]
-  ;(u.colourReach.value as Vector2).set(...(props.deadZoneCarriers ? COLOUR_REACH_DEAD_ZONE : COLOUR_REACH))
+  u.edge.value = shownCrop() ? CROP_EDGE_BACK : CROP_EDGE
+  ;(u.colourReach.value as Vector2).set(...props.colourReach)
   u.inner.value = pictureInner()
   u.outer.value = props.outerRadiusMm
   const here = currentPosition()
@@ -656,13 +674,14 @@ function getOrCreateGeometry(path: string, data: DisplayMeshData): BufferGeometr
   let geo = geometryCache.get(path)
   if (geo) return geo
   geo = new BufferGeometry()
-  geo.setAttribute('position', new Float32BufferAttribute(data.positions, 3))
-  geo.setAttribute('normal', new Float32BufferAttribute(data.normals, 3))
-  if (data.uvs.length) geo.setAttribute('uv', new Float32BufferAttribute(data.uvs, 2))
+  // As they are: the `Float32BufferAttribute` kind would copy each.
+  geo.setAttribute('position', new BufferAttribute(data.positions, 3))
+  geo.setAttribute('normal', new BufferAttribute(data.normals, 3))
+  if (data.uvs.length) geo.setAttribute('uv', new BufferAttribute(data.uvs, 2))
   if (data.colors && data.colors.length === data.positions.length) {
-    geo.setAttribute('color', new Float32BufferAttribute(data.colors, 3))
+    geo.setAttribute('color', new BufferAttribute(data.colors, 3))
   }
-  geo.setIndex(new Uint32BufferAttribute(data.indices, 1))
+  geo.setIndex(new BufferAttribute(data.indices, 1))
   for (const g of data.groups) {
     geo.addGroup(g.start, g.count, g.material === NO_MATERIAL ? data.materials.length : g.material)
   }
@@ -699,6 +718,7 @@ function markShadowDirty() {
 function updateObjectMaterials() {
   for (const [id, entry] of objectMeshes) {
     const selected = id === props.selectedId
+    const lit = selected ? 0.18 : hovered.value?.kind === 'item' && hovered.value.id === id ? 0.4 : 0
     // Another position's objects are only there to be kept clear of.
     const here = props.objects.find((o) => o.id === id)?.positionId === props.positionId
     for (const mat of materialsOf(entry.mesh) as MeshLambertMaterial[]) {
@@ -710,17 +730,12 @@ function updateObjectMaterials() {
       if (clay) {
         if (selected) {
           mat.color.setHex(themeColor('--oc-3d-model-selected'))
-          mat.emissive.setHex(themeColor('--oc-accent'))
-          mat.emissiveIntensity = 0.18
         } else {
           mat.color.setHex(themeColor('--oc-3d-model-rest'))
-          mat.emissive.setHex(0)
-          mat.emissiveIntensity = 0
         }
-      } else {
-        mat.emissive.setHex(selected ? themeColor('--oc-accent') : 0)
-        mat.emissiveIntensity = selected ? 0.18 : 0
       }
+      mat.emissive.setHex(lit ? themeColor('--oc-accent') : 0)
+      mat.emissiveIntensity = lit
     }
     entry.mesh.castShadow = here
   }
@@ -761,6 +776,7 @@ function syncObjects() {
       mesh.rotation.order = 'ZYX'
       entry = { mesh, path: obj.path }
       objectMeshes.set(obj.id, entry)
+      unready = true
     }
     const { mesh } = entry
     const group = groupFor(obj.positionId)
@@ -979,9 +995,10 @@ function attachSingleGizmo(control: TransformControls, mesh: Object3D, size: num
   if (!gizmoDragging) control.enabled = true
 }
 
+/** The selected crop, when it is in force. */
+const shownCrop = (): HoloCrop | null => (props.selectedCropId && currentPosition()?.crops.find((x) => x.id === props.selectedCropId && x.visible)) || null
 function selectedShapeCrop(): HoloShapeCrop | null {
-  if (!props.selectedCropId) return null
-  const c = currentPosition()?.crops.find((x) => x.id === props.selectedCropId && x.visible)
+  const c = shownCrop()
   return c && c.kind !== 'sector' ? c : null
 }
 
@@ -1017,6 +1034,7 @@ function cropTargetFor(crop: HoloShapeCrop): PictureFrameTarget {
     widthMm: ew * across,
     heightMm: eh * across,
     rotationDeg: crop.rotationDeg,
+    dashed: true,
   }
 }
 
@@ -1171,6 +1189,7 @@ function moveGroup() {
 }
 
 function syncPictureFrame() {
+  pickedMark?.show(shownCrop(), props.positionId, pictureInner(), props.outerRadiusMm)
   if (pictureDrag) return
   const img = groupActive() ? undefined : props.images.find((i) => i.id === props.selectedImageId && i.positionId === props.positionId)
   const crop = img ? null : selectedShapeCrop()
@@ -1286,7 +1305,7 @@ function faceOnPose(turnDeg: number): Pose {
   const h = Math.max(1, host.value?.clientHeight ?? 1)
   // As HoloPreview frames it: the whole disc and a little room, across the narrower side.
   const need = (props.outerRadiusMm * 1.24) / Math.min(1, w / h)
-  const dist = need / Math.tan(MathUtils.degToRad(CAMERA_FOV_DEG / 2))
+  const dist = ((camera?.zoom ?? 1) * need) / Math.tan(MathUtils.degToRad(CAMERA_FOV_DEG / 2))
   const d = MathUtils.degToRad(turnDeg)
   // Screen-up on the disc, and the camera leaning a hair the other way so that is what OrbitControls keeps up.
   const up = new Vector3(Math.sin(d), Math.cos(d), 0)
@@ -1379,38 +1398,92 @@ function updatePointerNdc(e: PointerEvent) {
   pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1
 }
 
-function pickObjectId(e: PointerEvent): string | null {
-  if (!camera) return null
-  updatePointerNdc(e)
-  raycaster.setFromCamera(pointerNdc, camera)
-  const visibleMeshes: Mesh[] = lampMesh ? [lampMesh] : []
-  for (const { mesh } of objectMeshes.values()) {
-    if (mesh.visible) visibleMeshes.push(mesh)
-  }
-  const hits = raycaster.intersectObjects(visibleMeshes, false)
-  return (hits[0]?.object.userData.objectId as string | undefined) ?? null
-}
+/** With Shift or Ctrl/Cmd things are picked together, not dragged. */
+const adding = (e: PointerEvent) => e.shiftKey || e.metaKey || e.ctrlKey
 
-/** The shown position's picture under the pointer, when no model is: pictures lie under models. */
-function pickImageId(e: PointerEvent): string | null {
-  if (!camera || !pictures) return null
-  updatePointerNdc(e)
-  raycaster.setFromCamera(pointerNdc, camera)
-  const hits = raycaster.intersectObjects(pictures.pickable(props.positionId, props.images), false)
-  const group = groupFor(props.positionId)
+/** The picture of position `q` under the pointer, where its crops let it be seen; the selected one is taken hold of `whole`. */
+function pictureAt(q: HoloPosition, whole: boolean): string | null {
+  if (!pictures) return null
+  const group = groupFor(q.id)
   group.updateMatrixWorld(true)
-  const pos = currentPosition()
-  for (const hit of hits) {
-    const id = hit.object.userData.imageId as string | undefined
-    if (!id) continue
-    if (id === props.selectedImageId) return id
+  for (const hit of raycaster.intersectObjects(pictures.pickable(q.id, props.images), false)) {
+    const id = hit.object.userData.imageId as string
+    if (whole && id === props.selectedImageId) return id
     group.worldToLocal(pickLocal.copy(hit.point))
     const r = Math.hypot(pickLocal.x, pickLocal.y)
-    if (r >= pictureInner() && r <= props.outerRadiusMm && inPositionCrop(pickLocal.x, pickLocal.y, props.outerRadiusMm, pos, cropMasks?.masks)) {
-      return id
-    }
+    if (r >= pictureInner() && r <= props.outerRadiusMm && inPositionCrop(pickLocal.x, pickLocal.y, props.outerRadiusMm, q, cropMasks?.masks)) return id
   }
   return null
+}
+
+/** How near a crop's line the pointer must be to take it, CSS pixels. */
+const CROP_REACH_PX = 5
+/** The shown position's crop whose line is under the pointer. Only the line: what lies inside is the pictures'. */
+function cropLineAt(e: PointerEvent, q: HoloPosition): string | null {
+  const el = canvas.value
+  if (!camera || !el) return null
+  const rect = el.getBoundingClientRect()
+  const [mx, my] = [e.clientX - rect.left, e.clientY - rect.top]
+  const group = groupFor(q.id)
+  let [best, bestD]: [string | null, number] = [null, CROP_REACH_PX]
+  for (const crop of q.crops) {
+    if (!crop.visible) continue
+    for (const line of cropLines(crop, pictureInner(), props.outerRadiusMm)) {
+      const at = line.map(([x, y]) => {
+        pickLocal.set(x, y, 0.08).applyMatrix4(group.matrixWorld).project(camera!)
+        return [((pickLocal.x + 1) / 2) * rect.width, ((1 - pickLocal.y) / 2) * rect.height]
+      })
+      for (let i = 1; i < at.length; i++) {
+        const [[ax, ay], [bx, by]] = [at[i - 1], at[i]]
+        const [dx, dy] = [bx - ax, by - ay]
+        const k = MathUtils.clamp(((mx - ax) * dx + (my - ay) * dy) / Math.max(dx * dx + dy * dy, 1e-9), 0, 1)
+        const d = Math.hypot(mx - ax - k * dx, my - ay - k * dy)
+        // Where two run together, the later has the last word.
+        if (d <= bestD) [best, bestD] = [crop.id, d]
+      }
+    }
+  }
+  return best
+}
+
+/**
+ * What the pointer is on. The shown position comes first: its models and the lamp, the lines of its
+ * crops, its pictures. Then the others', the later first, as they claim the disc. The selected
+ * picture is taken hold of `whole`, over what shows where it is cut away.
+ */
+function thingAt(e: PointerEvent, whole = !adding(e)): DiscThing | null {
+  const q = currentPosition()
+  if (!camera || !q) return null
+  updatePointerNdc(e)
+  raycaster.setFromCamera(pointerNdc, camera)
+  const meshes = [...objectMeshes.values()].map((o) => o.mesh).filter((m) => m.visible)
+  const hits = raycaster.intersectObjects(lampMesh ? [lampMesh, ...meshes] : meshes, false).map((h) => h.object.userData.objectId as string)
+  const home = new Map(props.objects.map((o) => [o.id, o.positionId]))
+  const modelOf = (positionId: string) => hits.find((id) => home.get(id) === positionId)
+  const item = (id: string): DiscThing => ({ kind: 'item', id })
+  const near = hits.find((id) => id === LAMP_ID || home.get(id) === q.id)
+  if (near) return near === LAMP_ID ? { kind: 'lamp' } : item(near)
+  const crop = cropLineAt(e, q)
+  if (crop) return { kind: 'crop', id: crop }
+  for (const other of [q, ...props.positions.filter((x) => x !== q).reverse()]) {
+    const id = modelOf(other.id) ?? pictureAt(other, whole)
+    if (id) return item(id)
+  }
+  return null
+}
+const isSelected = (t: DiscThing) => (t.kind === 'lamp' ? props.selectedId === LAMP_ID : [props.selectedId, props.selectedImageId, props.selectedCropId].includes(t.id))
+/** Above everything on the disc: the lamp, or a model of the shown position. */
+const onTop = (t: DiscThing | null) => !!t && (t.kind === 'lamp' || props.objects.some((o) => t.kind === 'item' && o.id === t.id && o.positionId === props.positionId))
+
+// ---- What the pointer is on, shown before it is picked ----
+const hovered = shallowRef<DiscThing | null>(null)
+function setHovered(t: DiscThing | null) {
+  const key = (x: DiscThing | null) => x && (x.kind === 'lamp' ? 'lamp' : x.id)
+  if (key(t) === key(hovered.value)) return
+  hovered.value = t
+  pictures?.outline(t?.kind === 'item' ? t.id : null)
+  hoverMark?.show((t?.kind === 'crop' && currentPosition()?.crops.find((c) => c.id === t.id)) || null, props.positionId, pictureInner(), props.outerRadiusMm)
+  updateObjectMaterials()
 }
 
 const CROP_HIT_PLANE = new Plane(new Vector3(0, 0, 1), -0.08)
@@ -1595,6 +1668,7 @@ function updatePictureDrag(e: PointerEvent) {
       widthMm,
       heightMm,
       rotationDeg,
+      dashed: true,
     })
     emit('crop-transform', { id: drag.id, x, y, size, stretchX, stretchY, rotationDeg })
   }
@@ -1605,12 +1679,14 @@ function updateFrameHover(e: PointerEvent) {
   if (hoveredMarker.value || anyGizmoAxis()) {
     pictureFrame.setHovered(null)
     frameCursor.value = null
+    setHovered(null)
     return
   }
   updatePointerNdc(e)
   raycaster.setFromCamera(pointerNdc, camera)
   const handle = pictureFrame.pickHandle(raycaster)
   pictureFrame.setHovered(handle)
+  if (handle) setHovered(null)
   if (handle === 'rotate') {
     frameCursor.value = 'grab'
     return
@@ -1623,15 +1699,16 @@ function updateFrameHover(e: PointerEvent) {
     frameCursor.value = pictureFrame.edgeCursor(handle, camera)
     return
   }
-  const hitModel = pickObjectId(e)
-  if (!hitModel && ((props.selectedImageId && pickImageId(e) === props.selectedImageId) || hitSelectedCrop(e))) {
-    frameCursor.value = 'move'
-  } else {
-    frameCursor.value = null
-  }
+  const thing = thingAt(e)
+  const holds = inSelectedCrop(thing, e) || (thing?.kind === 'item' && thing.id === props.selectedImageId)
+  frameCursor.value = holds ? 'move' : null
+  setHovered(holds || !thing || isSelected(thing) ? null : thing)
 }
+/** A press here takes hold of the selected crop shape: inside it, on nothing that stands above it. */
+const inSelectedCrop = (thing: DiscThing | null, e: PointerEvent) => !onTop(thing) && (thing?.kind !== 'crop' || isSelected(thing)) && !!hitSelectedCrop(e)
 
 function onPointerDown(e: PointerEvent) {
+  pressed = undefined
   if (e.button !== 0 || gizmoDragging) return
   // If pointer is hovering a TransformControls handle, let the gizmo own this drag.
   if (anyGizmoAxis()) return
@@ -1666,28 +1743,27 @@ function onPointerDown(e: PointerEvent) {
     }
   }
 
-  const hitId = pickObjectId(e)
-  if (!hitId) {
-    if (activeCrop && hitSelectedCrop(e)) {
-      beginFrameDrag(e, frameTargetFromCrop(activeCrop), 'move', null)
-      return
-    }
-    const imageId = pickImageId(e)
-    if (imageId) {
-      if (imageId !== props.selectedImageId) emit('select-image', imageId)
-      const img = props.images.find((i) => i.id === imageId && i.positionId === props.positionId)
-      const target = img ? frameTargetFromImage(img) : null
-      if (img && target) {
-        pictureFrame?.sync(pictureTargetFor(img))
-        beginFrameDrag(e, target, 'move', null)
-      }
+  const thing = thingAt(e)
+  pressed = thing
+  setHovered(null)
+  if (activeCrop && !adding(e) && inSelectedCrop(thing, e)) {
+    beginFrameDrag(e, frameTargetFromCrop(activeCrop), 'move', null)
+    return
+  }
+  if (!thing) return
+  if (adding(e) || !isSelected(thing)) emit('pick', thing, e)
+  if (adding(e) || thing.kind !== 'item') return
+  const img = props.images.find((i) => i.id === thing.id)
+  if (img) {
+    // Another position's is picked and turned to first; it can be dragged from there.
+    const target = img.positionId === props.positionId ? frameTargetFromImage(img) : null
+    if (target) {
+      pictureFrame?.sync(pictureTargetFor(img))
+      beginFrameDrag(e, target, 'move', null)
     }
     return
   }
-
-  if (hitId !== props.selectedId) {
-    emit('select', hitId)
-  }
+  const hitId = thing.id
 
   // In translate or all mode, dragging directly on the model slides it across the disc plane (XY) at its current z.
   if ((props.mode === 'translate' || props.mode === 'all') && camera) {
@@ -1761,9 +1837,18 @@ function onPointerUp(e: PointerEvent) {
   if (pictureDrag) {
     const finishedId = pictureDrag.id
     const wasStarted = pictureDrag.started
+    const inCrop = pictureDrag.targetKind === 'crop' && pictureDrag.mode === 'move'
     pictureDrag = null
     if (orbit) orbit.enabled = true
     if (wasStarted) emit('transform-end', finishedId)
+    // A click inside the selected crop is for what lies there, one on its line for the crop.
+    else if (inCrop && pressed?.kind !== 'crop') emit('pick', pressed ?? null, e)
+    else if (!inCrop && pressed) {
+      // A click where the selected picture is cut away is for what shows there; a drag was for the picture.
+      const seen = thingAt(e, false)
+      if (seen && !isSelected(seen)) emit('pick', seen, e)
+      else settlePick(e)
+    }
     syncPictures()
     updateFrameHover(e)
     return
@@ -1776,30 +1861,101 @@ function onPointerUp(e: PointerEvent) {
     dragStarted = false
     if (orbit) orbit.enabled = true
     if (wasDragged && finishedId) emit('transform-end', finishedId)
+    else settlePick(e)
     syncObjects()
     return
   }
   if (e.button !== 0 || gizmoDragging) return
   const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y)
-  if (moved > 4 || markerAt(e)) return
-  if (camera && pictureFrame) {
-    updatePointerNdc(e)
-    raycaster.setFromCamera(pointerNdc, camera)
-    if (pictureFrame.pickHandle(raycaster)) return
-  }
-  const hitId = pickObjectId(e) ?? pickImageId(e)
-  if (!hitId && !anyGizmoAxis()) {
-    emit('select', null)
-  }
+  if (moved > 4) return
+  if (pressed === null) emit('pick', null, e)
+  else if (!adding(e)) settlePick(e)
+}
+/** A plain click on the first of several picked leaves it picked alone. */
+function settlePick(e: PointerEvent) {
+  if (pressed && props.groupIds.length > 1) emit('pick', pressed, e)
 }
 
+/** The canvas is not yet the size of its place. */
+let resizeDue = false
+/** A canvas given a new size is blank until drawn, so it is drawn at once; until it can be, it stays as it was. */
 function handleResize() {
-  if (!host.value || !renderer || !camera) return
+  if (!host.value?.offsetParent || !renderer || !camera) return
+  resizeDue = making
+  if (making) return
   const w = Math.max(1, host.value.clientWidth)
   const h = Math.max(1, host.value.clientHeight)
   camera.aspect = w / h
+  camera.zoom = Math.min(1, camera.aspect / DISC_FITS_ASPECT)
   camera.updateProjectionMatrix()
   renderer.setSize(w, h, false)
+  draw()
+}
+
+// ---- Shaders, made before they are needed ----
+// A shader first used in the middle of a drawing holds the whole page up until it is made, half a
+// second for the scene's. Made ahead they are made beside the page, which keeps going.
+/** Something in the scene may need a shader that has not been made. */
+let unready = true
+let making = false
+/** Never drawn: one of each kind of thing a design brings, for their shaders to be there before it is opened. */
+let standIns: Group | null = null
+let simulatedStandIn: { disc: SimulatedDisc; stage: Scene } | null = null
+/** Called after the next drawing with everything in it. */
+let onDrawn: (() => void)[] = []
+
+function buildStandIns() {
+  standIns = new Group()
+  standIns.visible = false
+  const map = new Texture()
+  map.colorSpace = SRGBColorSpace
+  const shape = new PlaneGeometry(1, 1)
+  // Models with a texture and without, in the shown position and in the others.
+  for (const m of [null, map]) for (const transparent of [false, true]) standIns.add(new Mesh(shape, new MeshLambertMaterial({ map: m, transparent, side: DoubleSide })))
+  // The disc is built anew at each step of its radii: these keep its shaders, which go with their last material.
+  standIns.add(new Mesh(shape, new MeshBasicMaterial({ transparent: true, side: DoubleSide, depthWrite: false })))
+  discGroup?.children.forEach((o) => {
+    if (!(o instanceof Mesh || o instanceof Line)) return
+    const kept = o.clone()
+    kept.material = o.material.clone()
+    standIns!.add(kept)
+  })
+  if (pictures) standIns.add(pictures.standIn)
+  if (hoverMark) standIns.add(hoverMark.mesh.clone())
+  scene?.add(standIns)
+  const disc = createSimulatedDisc()
+  disc.setRing(1, 2)
+  simulatedStandIn = { disc, stage: new Scene().add(disc.group) }
+}
+
+/** Makes the shaders the scene needs on the page and, drawn otherwise, in a picture of it (`offscreen`). */
+async function makeShaders() {
+  if (!renderer || !scene || !camera || !axes) return
+  const [r, cam] = [renderer, camera]
+  making = true
+  unready = false
+  try {
+    await Promise.all([r.compileAsync(scene, cam), r.compileAsync(axes.scene, cam)])
+    if (!simulatedStandIn || !renderer) return
+    const target = new WebGLRenderTarget(1, 1)
+    r.setRenderTarget(target)
+    const made = [r.compileAsync(scene, cam), r.compileAsync(simulatedStandIn.stage, cam)]
+    r.setRenderTarget(null)
+    target.dispose()
+    await Promise.all(made)
+    // Three asks a program for its uniforms as it is first drawn with, and the answer waits for
+    // everything drawn before it. Asked now, nothing is in the way.
+    for (const program of r.info.programs ?? []) program.getUniforms()
+  } finally {
+    making = false
+  }
+}
+
+/** Once every picture and model texture asked for is in, and drawn if the view is in sight. */
+async function settled(): Promise<void> {
+  await loaded()
+  if (!renderer || !host.value?.offsetParent || document.hidden) return
+  await new Promise<void>((done) => onDrawn.push(done))
 }
 
 function animate() {
@@ -1823,15 +1979,23 @@ function animate() {
   stepZoneFade(dt)
   stepFlight(now)
   orbit?.update()
-  if (renderer && scene && camera) {
-    pictureFrame?.updateForCamera(camera)
-    if (shadowDirty) {
-      renderer.shadowMap.needsUpdate = true
-      shadowDirty = false
-    }
-    renderer.render(scene, camera)
-    axes?.render(renderer, camera)
+  if (unready && !making) void makeShaders()
+  // What was drawn last stays until it can be drawn anew without holding the page up.
+  if (making) return
+  if (resizeDue) handleResize()
+  else draw()
+}
+
+function draw() {
+  if (!renderer || !scene || !camera) return
+  pictureFrame?.updateForCamera(camera)
+  if (shadowDirty) {
+    renderer.shadowMap.needsUpdate = true
+    shadowDirty = false
   }
+  renderer.render(scene, camera)
+  axes?.render(renderer, camera)
+  for (const done of onDrawn.splice(0)) done()
 }
 
 onMounted(() => {
@@ -1861,6 +2025,8 @@ onMounted(() => {
   cropMasks.sync(props.positions, props.thumbnails)
   pictures = createFlatPictures(groupFor, () => {})
   pictureFrame = createPictureFrame(groupFor)
+  pickedMark = createCropMark(groupFor, '--oc-fg-accent', 0.65)
+  hoverMark = createCropMark(groupFor, '--oc-accent', 0.5)
   camera = new PerspectiveCamera(CAMERA_FOV_DEG, 1, 1, 8000)
   // Scene space: +x right, +y up (12 o'clock), +z toward viewer.
   camera.up.set(0, 0, 1)
@@ -1939,6 +2105,9 @@ onMounted(() => {
   resizeObs = new ResizeObserver(handleResize)
   resizeObs.observe(container)
   handleResize()
+  buildStandIns()
+  // Now, while a design is still being picked.
+  void makeShaders()
   animate()
 })
 
@@ -1952,7 +2121,7 @@ watch(() => [props.positions, props.positionId, props.thumbnails], () => {
   updateZones()
   syncPictures()
 }, { deep: true })
-watch(() => [props.lampMm, props.distanceMm, props.eyeOffsetMm, props.zones, props.zonesSpin, props.deadZoneCarriers], () => {
+watch(() => [props.lampMm, props.distanceMm, props.eyeOffsetMm, props.zones, props.zonesSpin, props.colourReach, props.selectedCropId], () => {
   updateZones()
   syncLamp()
   eyeCamera?.place(props.distanceMm, props.eyeOffsetMm)
@@ -1987,8 +2156,7 @@ function syncPictures() {
   pictures?.sync({
     images: props.images, positions: props.positions, positionId: props.positionId, thumbnails: props.thumbnails,
     cropFor: (id) => cropMasks!.get(id),
-    // The 2D manipulation frame renders the selection outline and handles.
-    selectedId: null, pickedId: props.selectedImageId, only: isolated(), innerRadiusMm: pictureInner(), outerRadiusMm: props.outerRadiusMm,
+    pickedId: props.selectedImageId, only: isolated(), innerRadiusMm: pictureInner(), outerRadiusMm: props.outerRadiusMm,
   })
   // The rim's position arrows go with everything else that is not the selection.
   if (markers) markers.visible = !isolated()
@@ -1998,9 +2166,16 @@ function syncPictures() {
 watch(() => [props.images, props.thumbnails, props.selectedId, props.selectedImageId, props.selectedCropId, props.isolate, props.positions, props.positionId, props.innerRadiusMm, props.dataOuterMm, props.outerRadiusMm], syncPictures, { deep: true })
 
 onBeforeUnmount(() => {
+  for (const done of onDrawn.splice(0)) done()
+  standIns?.traverse((o) => {
+    if (o instanceof Mesh || o instanceof Line) (o.material as Material).dispose()
+  })
+  simulatedStandIn?.disc.dispose()
   canvas.value?.removeEventListener('pointermove', onGizmoHoverPriority)
   eyeCamera?.dispose()
   eyeCamera = null
+  pickedMark?.dispose()
+  hoverMark?.dispose()
   pictureFrame?.dispose()
   pictureFrame = null
   pictures?.dispose()
@@ -2109,8 +2284,10 @@ function offscreen<T>(px: number, work: (shoot: (stage: Scene) => HTMLCanvasElem
 
 /** The disc as designed, with what helps to edit it left out. */
 function shootDesign(shoot: (stage: Scene) => HTMLCanvasElement): HTMLCanvasElement {
-  const helpers = [usabilityMesh, markers, lampMesh, lamp?.cone, eyeCamera?.group, dropLine, dropDot, pictureFrame?.root, ...gizmoList().map((g) => g.getHelper())]
+  const helpers = [usabilityMesh, markers, lampMesh, lamp?.cone, eyeCamera?.group, dropLine, dropDot, pictureFrame?.root, pickedMark?.mesh, hoverMark?.mesh, ...gizmoList().map((g) => g.getHelper())]
+  setHovered(null)
   const shown = helpers.map((o) => o?.visible ?? false)
+  const unclip = pictures?.clipAll()
   // Upright now, not once the turn to this position has been watched.
   if (turnLeft() !== 0) {
     shownPhi = currentPhi()
@@ -2121,6 +2298,7 @@ function shootDesign(shoot: (stage: Scene) => HTMLCanvasElement): HTMLCanvasElem
     return shoot(scene!)
   } finally {
     helpers.forEach((o, i) => o && (o.visible = shown[i]))
+    unclip?.()
   }
 }
 
@@ -2164,7 +2342,7 @@ async function loaded(): Promise<void> {
   await Promise.all([pictures?.loaded(), ...texturePromises.values()])
 }
 
-defineExpose({ resetCamera, focusSelected, faceOn, faceOff, portraits, seenAt, loaded, maxPx })
+defineExpose({ resetCamera, focusSelected, faceOn, faceOff, portraits, seenAt, loaded, settled, maxPx })
 </script>
 
 <style scoped>

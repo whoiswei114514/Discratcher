@@ -7,7 +7,7 @@
       </h1>
       <p class="lede">{{ t('home.lede') }}</p>
       <div class="actions">
-        <UiButton variant="solid" size="lg" :icon="mdiMagnify" @click="s.view = 'models'">{{ t('home.search') }}</UiButton>
+        <UiButton variant="solid" size="lg" :icon="mdiMagnify" data-tutorial="home.search" @click="s.view = 'models'">{{ t('home.search') }}</UiButton>
         <UiButton size="lg" :icon="mdiProgressPencil" @click="s.view = 'holo'">{{ t('home.create') }}</UiButton>
       </div>
     </div>

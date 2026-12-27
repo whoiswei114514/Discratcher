@@ -2,7 +2,7 @@
  {
   "name": "get_design",
   "title": "Read the design",
-  "description": "The design open in the app: name, whether it is saved, disc size, the usable ring in mm, which view group is shown, and the whole scene as JSON with every item's id and settings. Call this first.",
+  "description": "The design open in the app: name, whether it is saved, disc size, the usable ring in mm, each view group's number and light, and the whole scene as JSON with every group's, item's and crop's id and settings. Call this first.",
   "inputSchema": {
    "type": "object",
    "properties": {},
@@ -17,8 +17,8 @@
  },
  {
   "name": "get_setup",
-  "title": "Read drives and calibration",
-  "description": "The drives attached, the disc in each, and the calibration chosen. For information: nothing here can be changed.",
+  "title": "Read drives, calibration and lamps",
+  "description": "The drives attached, the disc in each and the speeds it can be burned at, the calibration in use, and the lamps to choose from by `preset`, built in and saved by the person. `chosen` marks the drive in use, which every disc tool works on; only the person can change it.",
   "inputSchema": {
    "type": "object",
    "properties": {},
@@ -27,6 +27,68 @@
   },
   "annotations": {
    "readOnlyHint": true,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "list_designs",
+  "title": "List designs",
+  "description": "The designs opened or saved lately, newest first, and the templates on this computer to start from.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "open_design",
+  "title": "Open a design",
+  "description": "Open a recent design, or start an unsaved one from a template. Refused when the design open has unsaved changes: save it, or ask the person.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "dir": {
+     "type": "string",
+     "description": "A recent design's folder, from list_designs."
+    },
+    "template": {
+     "type": "string",
+     "description": "Or a template, by its `template` in list_designs."
+    }
+   },
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "save_design",
+  "title": "Save the design",
+  "description": "Save the open design as the app's save button does: into its own folder, or, the first time, a new folder in the person's usual place. Never over another design.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string",
+     "description": "Its name, for the first save. For a design already saved, another name saves a copy as a new design, which is then the one open."
+    }
+   },
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
    "destructiveHint": false,
    "openWorldHint": false
   }
@@ -61,9 +123,123 @@
   }
  },
  {
+  "name": "update_design",
+  "title": "Change the design's settings",
+  "description": "Change what belongs to the whole design; what is not named stays.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "description": {
+     "type": "string",
+     "description": "A line about it, at most 200 characters; empty for none."
+    },
+    "volumeLabel": {
+     "type": "string",
+     "description": "The disc's name in a computer, at most 16 characters; empty for the app's own."
+    },
+    "discSizeCm": {
+     "type": "integer",
+     "enum": [
+      12,
+      8
+     ],
+     "description": "Disc size."
+    },
+    "light": {
+     "type": "object",
+     "description": "The light shared by every view group without its own.",
+     "properties": {
+      "preset": {
+       "type": "string",
+       "description": "Start from this lamp, by its `preset` in get_setup."
+      },
+      "azimuthDeg": {
+       "type": "number",
+       "description": "Which way the lamp is, clockwise from the top.",
+       "minimum": 0,
+       "maximum": 360
+      },
+      "radiusMm": {
+       "type": "number",
+       "description": "How far to the side of the disc's centre it is.",
+       "minimum": 0,
+       "maximum": 400
+      },
+      "upMm": {
+       "type": "number",
+       "description": "How far above the disc it is.",
+       "minimum": 100,
+       "maximum": 800
+      },
+      "distanceMm": {
+       "type": "number",
+       "description": "From the disc to the eye.",
+       "minimum": 150,
+       "maximum": 600
+      }
+     },
+     "additionalProperties": false
+    },
+    "deadZoneCarriers": {
+     "type": "boolean",
+     "description": "Experimental: solve so that colour reaches further into the zones that cannot show it. DVD only."
+    },
+    "data": {
+     "type": "object",
+     "description": "Files kept in the inner ring, so the disc is a data disc too; they take room from the picture.",
+     "properties": {
+      "paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       },
+       "description": "All the files and folders, by absolute path; [] for none."
+      },
+      "outerMm": {
+       "type": "number",
+       "description": "Where that ring ends, radius; 0 fits it to the files.",
+       "minimum": 0
+      }
+     },
+     "additionalProperties": false
+    }
+   },
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "set_design",
+  "title": "Replace the whole scene",
+  "description": "Replace the scene with the one given, as one step the person can undo. For many changes at once, or one the other tools do not cover. Take the scene from `get_design`, change it and give all of it back; what is left out is removed.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "scene": {
+     "type": "object",
+     "description": "The whole scene, in the form `get_design` gives."
+    }
+   },
+   "required": [
+    "scene"
+   ],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
   "name": "add_item",
-  "title": "Add a picture, video, model or text",
-  "description": "Add one item on top of a view group and return its id and settings. Pictures, videos and models are read from absolute paths on this computer.",
+  "title": "Add a picture, video, model, text or copy",
+  "description": "Add one item to a view group, on top unless `index` says where, and return its id and settings. Give `kind`, or `copyOf` for an exact copy to change with `set`, `words` and `place`. Files are read from absolute paths on this computer.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -159,16 +335,23 @@
     },
     "set": {
      "type": "object",
-     "description": "Settings to give it over the defaults, as in the scene: x, y, size, rotationDeg, colour, contrast, brightness, invert for a picture; positionMm, rotationDeg, scaleMm, mode, tiltDeg, style for a model."
+     "description": "Settings to give it over the defaults, as in the scene: x, y, size, rotationDeg, colour, contrast, brightness, invert for a picture; positionMm, rotationDeg, scaleMm, mode, tiltDeg, style, motion for a model."
     },
     "group": {
      "type": "string",
      "description": "The view group to add to, by id. Default: the one shown."
+    },
+    "copyOf": {
+     "type": "string",
+     "description": "Copy this item, by id, just above it, or into `group`."
+    },
+    "index": {
+     "type": "integer",
+     "description": "Its place in the group's list, 0 on top.",
+     "minimum": 0
     }
    },
-   "required": [
-    "kind"
-   ],
+   "required": [],
    "additionalProperties": false
   },
   "annotations": {
@@ -179,8 +362,8 @@
  },
  {
   "name": "update_item",
-  "title": "Change an item",
-  "description": "Change settings of one item; what is not named stays. For a text, `words` and `place` draw it again.",
+  "title": "Change or move an item",
+  "description": "Change settings of one item, its order or its view group; what is not named stays. For a text, `words` and `place` draw it again. For a picture, `frames` makes or changes a tilt animation.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -244,6 +427,287 @@
        "description": "Bent: letters' tops face the centre."
       }
      }
+    },
+    "group": {
+     "type": "string",
+     "description": "Move it to this view group, by id. Its place is then as seen in that group."
+    },
+    "index": {
+     "type": "integer",
+     "description": "Its place in the group's list, 0 on top.",
+     "minimum": 0
+    },
+    "frames": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 40,
+     "description": "All the frames in order, across the tilt: those it has by `id` (the first frame by the item's own id) and new pictures by `path`, placed as the one before. One left out is removed; one alone is a still picture.",
+     "items": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "string",
+        "description": "A frame it has."
+       },
+       "path": {
+        "type": "string",
+        "description": "Absolute path of a picture."
+       },
+       "set": {
+        "type": "object",
+        "description": "Settings of this frame alone, as for a picture."
+       }
+      },
+      "additionalProperties": false
+     }
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "add_group",
+  "title": "Add a view group",
+  "description": "Add a view group, and show it. Empty, or with `copyOf` a copy of one with all it holds. At most 24. Left out, phiDeg takes the widest free turn.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "copyOf": {
+     "type": "string",
+     "description": "Copy this view group, by id, just after it."
+    },
+    "phiDeg": {
+     "type": "number",
+     "description": "Which angle of the disc is at the top when it is looked at, clockwise.",
+     "minimum": -360,
+     "maximum": 360
+    },
+    "spin": {
+     "type": "boolean",
+     "description": "Solve it for a disc that keeps turning: still pictures only, no phiDeg."
+    },
+    "neutral": {
+     "type": "number",
+     "description": "0 is sharper and in colour, 3 whitest.",
+     "minimum": 0,
+     "maximum": 3
+    },
+    "light": {
+     "type": "object",
+     "description": "Its own lamp and viewing distance, over the light it is under now; {} makes that its own.",
+     "properties": {
+      "preset": {
+       "type": "string",
+       "description": "Start from this lamp, by its `preset` in get_setup."
+      },
+      "azimuthDeg": {
+       "type": "number",
+       "description": "Which way the lamp is, clockwise from the top.",
+       "minimum": 0,
+       "maximum": 360
+      },
+      "radiusMm": {
+       "type": "number",
+       "description": "How far to the side of the disc's centre it is.",
+       "minimum": 0,
+       "maximum": 400
+      },
+      "upMm": {
+       "type": "number",
+       "description": "How far above the disc it is.",
+       "minimum": 100,
+       "maximum": 800
+      },
+      "distanceMm": {
+       "type": "number",
+       "description": "From the disc to the eye.",
+       "minimum": 150,
+       "maximum": 600
+      }
+     },
+     "additionalProperties": false
+    },
+    "sharedLight": {
+     "type": "boolean",
+     "description": "true: back to the design's shared light."
+    },
+    "index": {
+     "type": "integer",
+     "description": "Its place among the groups, 0 first.",
+     "minimum": 0
+    }
+   },
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "update_group",
+  "title": "Change a view group",
+  "description": "Change a view group's turn, light or order, and show it; what is not named stays.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "The view group's id."
+    },
+    "phiDeg": {
+     "type": "number",
+     "description": "Which angle of the disc is at the top when it is looked at, clockwise.",
+     "minimum": -360,
+     "maximum": 360
+    },
+    "spin": {
+     "type": "boolean",
+     "description": "Solve it for a disc that keeps turning: still pictures only, no phiDeg."
+    },
+    "neutral": {
+     "type": "number",
+     "description": "0 is sharper and in colour, 3 whitest.",
+     "minimum": 0,
+     "maximum": 3
+    },
+    "light": {
+     "type": "object",
+     "description": "Its own lamp and viewing distance, over the light it is under now; {} makes that its own.",
+     "properties": {
+      "preset": {
+       "type": "string",
+       "description": "Start from this lamp, by its `preset` in get_setup."
+      },
+      "azimuthDeg": {
+       "type": "number",
+       "description": "Which way the lamp is, clockwise from the top.",
+       "minimum": 0,
+       "maximum": 360
+      },
+      "radiusMm": {
+       "type": "number",
+       "description": "How far to the side of the disc's centre it is.",
+       "minimum": 0,
+       "maximum": 400
+      },
+      "upMm": {
+       "type": "number",
+       "description": "How far above the disc it is.",
+       "minimum": 100,
+       "maximum": 800
+      },
+      "distanceMm": {
+       "type": "number",
+       "description": "From the disc to the eye.",
+       "minimum": 150,
+       "maximum": 600
+      }
+     },
+     "additionalProperties": false
+    },
+    "sharedLight": {
+     "type": "boolean",
+     "description": "true: back to the design's shared light."
+    },
+    "index": {
+     "type": "integer",
+     "description": "Its place among the groups, 0 first.",
+     "minimum": 0
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "add_crop",
+  "title": "Add a crop",
+  "description": "Limit a view group to a shape of the disc. Crops are worked in list order, a later one having the last word: the first starts from nothing when it adds, from the whole ring when it subtracts.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "kind": {
+     "type": "string",
+     "description": "The shape. A mask is a picture whose light or opaque parts count.",
+     "enum": [
+      "sector",
+      "circle",
+      "polygon",
+      "mask"
+     ]
+    },
+    "copyOf": {
+     "type": "string",
+     "description": "Or: copy this crop, by id."
+    },
+    "group": {
+     "type": "string",
+     "description": "The view group, by id. Default: the one shown, or the copied crop's."
+    },
+    "path": {
+     "type": "string",
+     "description": "For a mask: the picture's absolute path."
+    },
+    "set": {
+     "type": "object",
+     "description": "Over the defaults. sector: deg 5 to 180 (half-angle kept; at most 90 with side both), side up/down/both, offsetDeg -180 to 180. circle, polygon, mask: x, y -1 to 1 (as for a picture), size 0.02 to 3 (share of the diameter), stretchX, stretchY 0.1 to 4, rotationDeg -180 to 180. polygon: sides 3 to 12. mask: channel luma/alpha. Any: mode add/subtract, visible."
+    },
+    "index": {
+     "type": "integer",
+     "description": "Its place in the list, 0 first. Default: last.",
+     "minimum": 0
+    }
+   },
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "update_crop",
+  "title": "Change a crop",
+  "description": "Change one crop's settings, its mask picture or its order; what is not named stays.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "The crop's id."
+    },
+    "path": {
+     "type": "string",
+     "description": "For a mask: another picture's absolute path."
+    },
+    "set": {
+     "type": "object",
+     "description": "What to change. sector: deg 5 to 180 (half-angle kept; at most 90 with side both), side up/down/both, offsetDeg -180 to 180. circle, polygon, mask: x, y -1 to 1 (as for a picture), size 0.02 to 3 (share of the diameter), stretchX, stretchY 0.1 to 4, rotationDeg -180 to 180. polygon: sides 3 to 12. mask: channel luma/alpha. Any: mode add/subtract, visible."
+    },
+    "index": {
+     "type": "integer",
+     "description": "Its place in the list, 0 first.",
+     "minimum": 0
     }
    },
    "required": [
@@ -259,8 +723,8 @@
  },
  {
   "name": "remove_items",
-  "title": "Remove items",
-  "description": "Take items out of the design. Their files are left alone, and the person can undo it.",
+  "title": "Remove items, crops or view groups",
+  "description": "Take items, crops or whole view groups out of the design, by id, as one step. The last view group stays. Files are left alone, and the person can undo it.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -270,34 +734,11 @@
       "type": "string"
      },
      "minItems": 1,
-     "description": "The items' ids."
+     "description": "Ids of items, crops or view groups."
     }
    },
    "required": [
     "ids"
-   ],
-   "additionalProperties": false
-  },
-  "annotations": {
-   "readOnlyHint": false,
-   "destructiveHint": false,
-   "openWorldHint": false
-  }
- },
- {
-  "name": "set_design",
-  "title": "Replace the whole scene",
-  "description": "Replace the scene with the one given, as one step the person can undo. For changes the other tools do not cover: view groups, crops, the lamp, the order of items. Take the scene from `get_design`, change it and give all of it back; what is left out is removed.",
-  "inputSchema": {
-   "type": "object",
-   "properties": {
-    "scene": {
-     "type": "object",
-     "description": "The whole scene, in the form `get_design` gives."
-    }
-   },
-   "required": [
-    "scene"
    ],
    "additionalProperties": false
   },
@@ -365,6 +806,22 @@
   }
  },
  {
+  "name": "redo",
+  "title": "Redo",
+  "description": "Bring back the last change undone.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
   "name": "render",
   "title": "Look at the design",
   "description": "Render the disc and return it as an image, or several across the tilt. Waits for the design to be solved.",
@@ -400,6 +857,20 @@
      "description": "Simulated: this many images evenly across the design's tilt, instead of one.",
      "minimum": 2,
      "maximum": 8
+    },
+    "turnDeg": {
+     "type": "number",
+     "description": "Simulated: this many degrees are added to the group's phiDeg, as if the disc were turned by hand under the same light.",
+     "minimum": -360,
+     "maximum": 360
+    },
+    "zones": {
+     "type": "string",
+     "description": "Draw over the design how well each place suits models (`depth`) or colour pictures (`colour`) under the group's light: violet is good, fading through other hues to poor; hatched cannot work.",
+     "enum": [
+      "depth",
+      "colour"
+     ]
     }
    },
    "required": [],
@@ -447,6 +918,12 @@
      "description": "Simulated: a sequence of this many frames.",
      "minimum": 2,
      "maximum": 120
+    },
+    "turnDeg": {
+     "type": "number",
+     "description": "Simulated: this many degrees are added to the group's phiDeg, as if the disc were turned by hand under the same light.",
+     "minimum": -360,
+     "maximum": 360
     }
    },
    "required": [],
@@ -455,6 +932,225 @@
   "annotations": {
    "readOnlyHint": false,
    "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "list_calibrations",
+  "title": "List calibrations",
+  "description": "The calibrations on this computer and those of the online library, best rated first. A design is solved for one disc model, so take one with `fitsDisc`: made on the kind of disc now in the drive.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "query": {
+     "type": "string",
+     "description": "Only those whose printed code, media id or brand holds this."
+    },
+    "fitsDisc": {
+     "type": "boolean",
+     "description": "true: only those for the disc in the drive."
+    }
+   },
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "openWorldHint": true
+  }
+ },
+ {
+  "name": "use_calibration",
+  "title": "Choose a calibration",
+  "description": "Use this calibration for solving and burning, downloading it first when it is in the library. The person sees it chosen.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "Its id, from list_calibrations."
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": true
+  }
+ },
+ {
+  "name": "prepare_burn",
+  "title": "Open the burn page",
+  "description": "Open the burn page for the open design, for the person to look over and start. Writes nothing.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "export_iso",
+  "title": "Export an ISO",
+  "description": "Make the open design's disc image, in a new folder, and return its path. Gigabytes for a DVD. Answers once started: follow it with get_job.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "folder": {
+     "type": "string",
+     "description": "Absolute path of the folder to make the new one in. Default: the person's folder for designs."
+    }
+   },
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "get_job",
+  "title": "Read the running job",
+  "description": "What the app is busy with: its steps, how far it is and the time left, or how the last one ended. `question` is one the app is asking the person. Answers at once, also while another call is at work. Every 10 to 30 seconds is often enough.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "burn_disc",
+  "title": "Burn a disc",
+  "description": "Burn the disc in the drive, starting now, with no button for the person to press. A write-once disc is used up for good. Call it only when the person has asked for this very burn. Answers once started: follow it with get_job. When the disc and the calibration do not match, the app asks the person, and nothing is written before they answer.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "what": {
+     "type": "string",
+     "description": "`design`: the open design. `calibration`: a calibration disc, which is then measured, and the calibration it gives is chosen.",
+     "enum": [
+      "design",
+      "calibration"
+     ]
+    },
+    "erase": {
+     "type": "boolean",
+     "description": "true: the person agreed that what the rewritable disc holds is erased."
+    },
+    "speed": {
+     "type": "number",
+     "description": "One of the disc's `burnSpeeds` in get_setup. Default: the one set in the app, about 4x, where burns are best tested."
+    },
+    "verify": {
+     "type": "boolean",
+     "description": "Read the disc back afterwards, which about doubles the time. Default: as set in the app."
+    }
+   },
+   "required": [
+    "what"
+   ],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "erase_disc",
+  "title": "Erase a disc",
+  "description": "Erase the rewritable disc in the drive, starting now; what it holds is gone. burn_disc erases by itself, so this is only for a blank disc. Call it only when the person asked for it. Follow it with get_job.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "eject_disc",
+  "title": "Eject the disc",
+  "description": "Open the tray of the drive in use. Refused while a job runs.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "measure_disc",
+  "title": "Measure a calibration disc",
+  "description": "Measure the calibration disc in the drive, starting now, and choose the calibration it gives. Takes minutes and writes nothing to the disc. Follow it with get_job.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "level": {
+     "type": "string",
+     "description": "How closely: `fast`, `standard` or `fine`. Default: as set in the app.",
+     "enum": [
+      "fast",
+      "standard",
+      "fine"
+     ]
+    }
+   },
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "stop_job",
+  "title": "Stop the running job",
+  "description": "Stop what the app is busy with. While a disc is being written this ruins a write-once disc, and is refused without `whileWriting`.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "whileWriting": {
+     "type": "boolean",
+     "description": "true: the person agreed to stop although the disc is being written."
+    }
+   },
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
    "openWorldHint": false
   }
  }

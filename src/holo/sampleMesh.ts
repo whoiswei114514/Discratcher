@@ -45,17 +45,17 @@ const DMSH_HEADER_BYTES = 24
  * - Legacy v1: `[vCount:u32][iCount:u32][pos:f32*3V][nrm:f32*3V][idx:u32*I]`
  */
 export function decodeDisplayMesh(raw: ArrayBuffer | Uint8Array): DisplayMeshData {
-  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw)
+  // From the start of its buffer, so that the numbers in it can be read where they are.
+  const bytes = raw instanceof Uint8Array ? raw.slice() : new Uint8Array(raw)
   if (bytes.byteLength < 8) {
     throw new Error('Display mesh buffer is truncated')
   }
-  const copy = bytes.slice()
-  const view = new DataView(copy.buffer, copy.byteOffset, copy.byteLength)
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   const firstWord = view.getUint32(0, true)
 
   // Case 1: Plugin DMSH v2 (vertex colours + optional baked UV atlas PNG)
   if (firstWord === DMSH_MAGIC) {
-    if (copy.byteLength < DMSH_HEADER_BYTES) {
+    if (bytes.byteLength < DMSH_HEADER_BYTES) {
       throw new Error('Display mesh DMSH v2 header is truncated')
     }
     const version = view.getUint32(4, true)
@@ -73,17 +73,17 @@ export function decodeDisplayMesh(raw: ArrayBuffer | Uint8Array): DisplayMeshDat
     const colBytes = vCount * 12
     const idxBytes = iCount * 4
     const expected = DMSH_HEADER_BYTES + posBytes + nrmBytes + uvBytes + colBytes + idxBytes + atlasLen
-    if (copy.byteLength < expected || vCount === 0 || iCount === 0) {
+    if (bytes.byteLength < expected || vCount === 0 || iCount === 0) {
       throw new Error('Display mesh DMSH v2 header does not match buffer size')
     }
 
     let off = DMSH_HEADER_BYTES
-    const positions = new Float32Array(copy.buffer, off, vCount * 3); off += posBytes
-    const normals = new Float32Array(copy.buffer, off, vCount * 3); off += nrmBytes
-    const uvs = new Float32Array(copy.buffer, off, vCount * 2); off += uvBytes
-    const colors = new Float32Array(copy.buffer, off, vCount * 3); off += colBytes
-    const indices = new Uint32Array(copy.buffer, off, iCount); off += idxBytes
-    const atlasPng = atlasLen > 0 ? new Uint8Array(copy.buffer, off, atlasLen) : undefined
+    const positions = new Float32Array(bytes.buffer, off, vCount * 3); off += posBytes
+    const normals = new Float32Array(bytes.buffer, off, vCount * 3); off += nrmBytes
+    const uvs = new Float32Array(bytes.buffer, off, vCount * 2); off += uvBytes
+    const colors = new Float32Array(bytes.buffer, off, vCount * 3); off += colBytes
+    const indices = new Uint32Array(bytes.buffer, off, iCount); off += idxBytes
+    const atlasPng = atlasLen > 0 ? new Uint8Array(bytes.buffer, off, atlasLen) : undefined
 
     return {
       positions,
@@ -100,9 +100,9 @@ export function decodeDisplayMesh(raw: ArrayBuffer | Uint8Array): DisplayMeshDat
     }
   }
 
-  // Case 2: Upstream v0.3.13 multi-material textured display mesh (version === 2)
+  // Case 2: Upstream v0.3.13+ multi-material textured display mesh (version === 2)
   if (firstWord === 2) {
-    if (copy.byteLength < 20) {
+    if (bytes.byteLength < 20) {
       throw new Error('Display mesh buffer is truncated')
     }
     const vCount = view.getUint32(4, true)
@@ -111,17 +111,17 @@ export function decodeDisplayMesh(raw: ArrayBuffer | Uint8Array): DisplayMeshDat
     const materialCount = view.getUint32(16, true)
     let offset = 20
     const need = (n: number) => {
-      if (offset + n > copy.byteLength) throw new Error('Display mesh buffer is truncated')
+      if (offset + n > bytes.byteLength) throw new Error('Display mesh buffer is truncated')
     }
     need(vCount * 12 + vCount * 12 + vCount * 8)
-    const positions = new Float32Array(copy.buffer, offset, vCount * 3)
+    const positions = new Float32Array(bytes.buffer, offset, vCount * 3)
     offset += vCount * 12
-    const normals = new Float32Array(copy.buffer, offset, vCount * 3)
+    const normals = new Float32Array(bytes.buffer, offset, vCount * 3)
     offset += vCount * 12
-    const uvs = new Float32Array(copy.buffer, offset, vCount * 2)
+    const uvs = new Float32Array(bytes.buffer, offset, vCount * 2)
     offset += vCount * 8
     need(iCount * 4)
-    const indices = new Uint32Array(copy.buffer, offset, iCount)
+    const indices = new Uint32Array(bytes.buffer, offset, iCount)
     offset += iCount * 4
     need(groupCount * 12)
     const groups: DisplayGroup[] = []
@@ -144,7 +144,7 @@ export function decodeDisplayMesh(raw: ArrayBuffer | Uint8Array): DisplayMeshDat
       const texLen = view.getUint32(offset + 16, true)
       offset += 20
       need(texLen)
-      const texture = texLen ? copy.slice(offset, offset + texLen) : null
+      const texture = texLen ? bytes.slice(offset, offset + texLen) : null
       offset += texLen
       materials.push({ color, texture })
     }
@@ -159,12 +159,12 @@ export function decodeDisplayMesh(raw: ArrayBuffer | Uint8Array): DisplayMeshDat
   const nrmBytes = vCount * 12
   const idxBytes = iCount * 4
   const expected = 8 + posBytes + nrmBytes + idxBytes
-  if (copy.byteLength < expected || vCount === 0 || iCount === 0) {
+  if (bytes.byteLength < expected || vCount === 0 || iCount === 0) {
     throw new Error('Display mesh header does not match buffer size')
   }
-  const positions = new Float32Array(copy.buffer, 8, vCount * 3)
-  const normals = new Float32Array(copy.buffer, 8 + posBytes, vCount * 3)
-  const indices = new Uint32Array(copy.buffer, 8 + posBytes + nrmBytes, iCount)
+  const positions = new Float32Array(bytes.buffer, 8, vCount * 3)
+  const normals = new Float32Array(bytes.buffer, 8 + posBytes, vCount * 3)
+  const indices = new Uint32Array(bytes.buffer, 8 + posBytes + nrmBytes, iCount)
   return {
     positions,
     normals,

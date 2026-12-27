@@ -1,8 +1,5 @@
 import type { PresetLook } from './types'
 
-/** Room left round the disc on the carve page, as a share of the free height. */
-export const CARVE_FIT = 0.94
-
 export interface DiscLook {
   /** What the renderer tints the disc with: it is met twice, going in and coming back. */
   dye: [number, number, number]

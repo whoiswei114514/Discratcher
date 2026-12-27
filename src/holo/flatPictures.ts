@@ -146,13 +146,28 @@ export interface FlatPictureState {
   thumbnails: Readonly<Record<string, string>>
   /** Position crop mask lookup. */
   cropFor: (positionId: string) => { texture: Texture; hasCrop: boolean }
-  selectedId: string | null
   /** Picture shown unclipped at full bounds when picked. */
   pickedId: string | null
   /** When set, the only picture drawn. */
   only: string | null
   innerRadiusMm: number
   outerRadiusMm: number
+}
+
+function pictureMaterial(cropMap: Texture | null): ShaderMaterial {
+  return new ShaderMaterial({
+    vertexShader: VERTEX,
+    fragmentShader: FRAGMENT,
+    transparent: true,
+    depthWrite: false,
+    uniforms: {
+      map: { value: null }, cropMap: { value: cropMap }, toGroup: { value: new Matrix4() },
+      gain: { value: 1 }, shift: { value: 0 }, invert: { value: 0 }, colour: { value: 0 },
+      hasCrop: { value: 0 }, inner: { value: 0 }, outer: { value: 0 }, opacity: { value: 1 }, picked: { value: 0 },
+      wide: { value: 0 }, ring: { value: 0 }, band: { value: new Vector4() }, place: { value: new Vector4() }, grid: { value: new Vector4() }, ext: { value: new Vector2(1, 1) }, box: { value: new Vector2(1, 1) }, stagger: { value: 0 },
+      pixelated: { value: 0 }, pixels: { value: new Vector2(1, 1) },
+    },
+  })
 }
 
 export function createFlatPictures(groupFor: (positionId: string) => Group, redraw: () => void) {
@@ -176,6 +191,11 @@ export function createFlatPictures(groupFor: (positionId: string) => Group, redr
   // Transparent, so `renderOrder` puts it over the (transparent) pictures.
   const outlineMaterial = tint(new LineBasicMaterial({ transparent: true, depthTest: false }), '--oc-accent')
   const plane = new PlaneGeometry(1, 1)
+  /** Never drawn: there for the shader to be made before the first picture needs it. */
+  const standIn = new Mesh(plane, pictureMaterial(null))
+
+  /** The picture outlined, for the pointer is on it. */
+  let outlined: string | null = null
 
   function drop(id: string, e: Entry) {
     e.mesh.removeFromParent()
@@ -190,26 +210,13 @@ export function createFlatPictures(groupFor: (positionId: string) => Group, redr
     const shown = [...st.images].sort((a, b) => depth(b) - depth(a))
     const ids = new Set(shown.map((i) => i.id))
     for (const [id, e] of entries) if (!ids.has(id)) drop(id, e)
-    // Share of the diameter to mm, y down to y up: the carve page's frame to the scene's.
+    // Share of the diameter to mm, y down to y up: the picture's frame to the scene's.
     const across = 2 * st.outerRadiusMm
     shown.forEach((img, order) => {
       const url = st.thumbnails[img.path] ?? ''
       let e = entries.get(img.id)
       if (!e) {
-        const material = new ShaderMaterial({
-          vertexShader: VERTEX,
-          fragmentShader: FRAGMENT,
-          transparent: true,
-          depthWrite: false,
-          uniforms: {
-            map: { value: null }, cropMap: { value: st.cropFor(img.positionId).texture }, toGroup: { value: new Matrix4() },
-            gain: { value: 1 }, shift: { value: 0 }, invert: { value: 0 }, colour: { value: 0 },
-            hasCrop: { value: 0 }, inner: { value: 0 }, outer: { value: 0 }, opacity: { value: 1 }, picked: { value: 0 },
-            wide: { value: 0 }, ring: { value: 0 }, band: { value: new Vector4() }, place: { value: new Vector4() }, grid: { value: new Vector4() }, ext: { value: new Vector2(1, 1) }, box: { value: new Vector2(1, 1) }, stagger: { value: 0 },
-            pixelated: { value: 0 }, pixels: { value: new Vector2(1, 1) },
-          },
-        })
-        const mesh = new Mesh(plane, material)
+        const mesh = new Mesh(plane, pictureMaterial(st.cropFor(img.positionId).texture))
         mesh.userData.imageId = img.id
         const outline = new LineLoop(square, outlineMaterial)
         outline.raycast = () => {}
@@ -226,9 +233,13 @@ export function createFlatPictures(groupFor: (positionId: string) => Group, redr
       if (e.texture) {
         // Pixelated samples each pixel's centre (the shader), so neighbouring screen pixels can
         // jump a whole picture pixel: a mipmap would read that jump as minification and blur.
-        e.texture.magFilter = img.pixelated ? NearestFilter : LinearFilter
-        e.texture.minFilter = img.pixelated ? NearestFilter : LinearMipmapLinearFilter
-        e.texture.needsUpdate = true
+        const mag = img.pixelated ? NearestFilter : LinearFilter
+        if (e.texture.magFilter !== mag) {
+          e.texture.magFilter = mag
+          e.texture.minFilter = img.pixelated ? NearestFilter : LinearMipmapLinearFilter
+          // Not before it has come: it is sent to the graphics card then anyway.
+          if (e.texture.image) e.texture.needsUpdate = true
+        }
       }
       const group = groupFor(img.positionId)
       if (e.mesh.parent !== group) group.add(e.mesh)
@@ -239,7 +250,7 @@ export function createFlatPictures(groupFor: (positionId: string) => Group, redr
       // Kept under the outline and handles (49 up); pictures that tie go by their height, set above.
       e.mesh.renderOrder = Math.min(48, 2 + order)
       e.mesh.visible = !!e.texture && (!st.only || st.only === img.id)
-      e.outline.visible = img.id === st.selectedId && !img.repeat
+      e.outline.visible = img.id === outlined && !img.repeat
       const crop = st.cropFor(img.positionId)
       const u = e.mesh.material.uniforms
       u.map.value = e.texture
@@ -269,17 +280,30 @@ export function createFlatPictures(groupFor: (positionId: string) => Group, redr
     return id ? entries.get(id)?.mesh : undefined
   }
 
-  /** The shown position's pictures, to pick with the pointer. */
+  /** A position's pictures that are drawn, to pick with the pointer. */
   function pickable(positionId: string, images: readonly Placed<HoloImage>[]): Mesh[] {
-    return images.filter((i) => i.positionId === positionId).flatMap((i) => entries.get(i.id)?.mesh ?? [])
+    return images.filter((i) => i.positionId === positionId).flatMap((i) => entries.get(i.id)?.mesh ?? []).filter((m) => m.visible)
+  }
+
+  function outline(id: string | null) {
+    outlined = id
+    for (const [key, e] of entries) e.outline.visible = key === id && !e.img?.repeat
+  }
+
+  /** Clips the picked picture as the others are, for a picture of the design; call what it returns to undo it. */
+  function clipAll(): () => void {
+    const picked = [...entries.values()].map((e) => e.mesh.material.uniforms.picked).filter((u) => u.value)
+    for (const u of picked) u.value = 0
+    return () => picked.forEach((u) => (u.value = 1))
   }
 
   function dispose() {
     for (const [id, e] of entries) drop(id, e)
     square.dispose()
     plane.dispose()
+    standIn.material.dispose()
     outlineMaterial.dispose()
   }
 
-  return { sync, place, meshOf, pickable, loaded, dispose }
+  return { sync, place, meshOf, pickable, outline, clipAll, loaded, standIn, dispose }
 }

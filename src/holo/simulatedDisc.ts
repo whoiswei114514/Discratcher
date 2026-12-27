@@ -19,7 +19,7 @@ out vec4 color;
 uniform sampler2DArray weights, looks;
 uniform sampler2D groove;
 uniform vec3 eye, lamp;
-uniform float outer, gMax, spread, plain, carveBase, carveLevels;
+uniform float outer, gMax, spread, leak, plain, carveBase, carveLevels;
 uniform vec2 bins;
 void main() {
   vec3 p = vec3(at, 0.0);
@@ -34,9 +34,9 @@ void main() {
     vec4 w = textureLod(weights, vec3(cell, float(l)), 0.0);
     for (int i = 0; i < 4; i++) if (w[i] > 0.0) c += w[i] * textureLod(looks, vec3(look, float(l * 4 + i)), 0.0).rgb;
   }
-  // What the drive writes of its own accord, which nobody chooses.
-  c = mix(c, textureLod(looks, vec3(look, plain), 0.0).rgb, 0.153);
-  // A flat position's picture: the carve page's dithered bytes at this spot's share of light
+  // What a DVD drive writes of its own accord, which nobody chooses; a CD's looks have it in them.
+  c = mix(c, textureLod(looks, vec3(look, plain), 0.0).rgb, leak);
+  // A flat position's picture: dithered bytes at this spot's share of light
   // bytes, as simulated through the same optics (design::carve_looks).
   vec4 picture = textureLod(weights, vec3(cell, float(LAYERS)), 0.0);
   if (picture.g > 0.5 && carveLevels > 1.0) {
@@ -94,11 +94,12 @@ export function createSimulatedDisc(): SimulatedDisc {
     glslVersion: GLSL3,
     vertexShader: VERTEX,
     fragmentShader: FRAGMENT,
-    defines: { LAYERS: 7 },
+    // As the usual codebook has it, so that one made ahead of time is made for the weights to come.
+    defines: { LAYERS: 9 },
     uniforms: {
       weights: { value: null }, looks: { value: null }, groove: { value: null },
       eye: { value: new Vector3() }, lamp: { value: new Vector3() },
-      outer: { value: 1 }, gMax: { value: 2 }, spread: { value: 0.01 }, plain: { value: 0 }, carveBase: { value: 0 }, carveLevels: { value: 0 }, bins: { value: [1, 1] },
+      outer: { value: 1 }, gMax: { value: 2 }, spread: { value: 0.01 }, leak: { value: 0 }, plain: { value: 0 }, carveBase: { value: 0 }, carveLevels: { value: 0 }, bins: { value: [1, 1] },
     },
   })
   let hasWeights = false
@@ -127,13 +128,13 @@ export function createSimulatedDisc(): SimulatedDisc {
   }
 
   function setTables(tables: ArrayBuffer) {
-    // `turntable::response_tables`: the options, then the carve page's bytes at each level.
+    // `turntable::response_tables`: the options, then dithered bytes at each level.
     const [options, gtBins, grBins, grooves, carveLevels] = new Uint32Array(tables, 0, 5)
-    const [gMax, spread] = new Float32Array(tables, 20, 2)
+    const [gMax, spread, leak] = new Float32Array(tables, 20, 3)
     const layers = options + carveLevels
     const texels = layers * gtBins * grBins
-    const looks = new DataArrayTexture(halves(new Float32Array(tables, 28, texels * 3), texels), grBins, gtBins, layers)
-    const groove = new DataTexture(halves(new Float32Array(tables, 28 + texels * 12, grooves * 3), grooves), grooves, 1)
+    const looks = new DataArrayTexture(halves(new Float32Array(tables, 32, texels * 3), texels), grBins, gtBins, layers)
+    const groove = new DataTexture(halves(new Float32Array(tables, 32 + texels * 12, grooves * 3), grooves), grooves, 1)
     for (const t of [looks, groove]) {
       t.format = RGBAFormat
       t.type = HalfFloatType
@@ -146,6 +147,7 @@ export function createSimulatedDisc(): SimulatedDisc {
     Object.assign(material.uniforms.groove, { value: groove })
     material.uniforms.gMax.value = gMax
     material.uniforms.spread.value = spread
+    material.uniforms.leak.value = leak
     material.uniforms.plain.value = options - 1
     material.uniforms.carveBase.value = options
     material.uniforms.carveLevels.value = carveLevels

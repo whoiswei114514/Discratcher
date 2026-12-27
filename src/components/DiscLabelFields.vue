@@ -56,6 +56,5 @@ function brandFor(picked: string) {
 </script>
 
 <style scoped>
-.field { display: flex; flex-direction: column; gap: var(--oc-space-2xs); }
 .field-head { display: flex; align-items: center; gap: var(--oc-space-2xs); }
 </style>

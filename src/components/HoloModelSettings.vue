@@ -1,9 +1,5 @@
 <template>
   <section class="section">
-    <div class="title row">
-      <span class="grow ellipsis">{{ model.name }}</span>
-      <a class="action-link" role="button" tabindex="0" @click="$emit('reset')" @keydown.enter="$emit('reset')">{{ t('holo.reset') }}</a>
-    </div>
     <div v-if="models.length > 1" class="small muted">{{ t('holo.pickedModels', { n: models.length }) }}</div>
     <UiSegmented :model-value="model.mode" :options="modeOptions" @update:model-value="setMode($event as HoloMode)" />
     <PluginUiPanels
@@ -165,7 +161,6 @@ const emit = defineEmits<{
   step: []
   /** A control is taken hold of. */
   edit: []
-  reset: []
   neutral: [number]
 }>()
 /** Exact position, turn and size in place of the depth and size sliders. */
@@ -298,7 +293,6 @@ function commitMatrix() {
 </script>
 
 <style scoped>
-.field { display: flex; flex-direction: column; gap: var(--oc-space-2xs); }
 .num-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--oc-space-xs); }
 .num-field { display: flex; align-items: center; gap: var(--oc-space-2xs); min-width: 0; }
 .num-input { width: 100%; min-width: 0; height: var(--oc-size-md); padding: 0 var(--oc-space-xs); border: 0; border-radius: var(--oc-radius-control); background: var(--oc-bg-input); appearance: textfield; -moz-appearance: textfield; }

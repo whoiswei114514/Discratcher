@@ -3,7 +3,7 @@
     <div v-if="filterable" ref="trigger" class="trigger typing" :class="{ disabled }">
       <input
         ref="input"
-        class="field"
+        class="typed"
         role="combobox"
         aria-autocomplete="list"
         aria-haspopup="listbox"
@@ -249,17 +249,17 @@ onBeforeUnmount(() => {
 .trigger:hover:not(:disabled) { background-image: linear-gradient(var(--oc-bg-hover), var(--oc-bg-hover)); }
 .typing { cursor: text; }
 .typing.disabled { opacity: var(--oc-opacity-disabled); }
-.field { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; background: transparent; }
-.field:focus-visible { box-shadow: none; }
-.field::placeholder { color: var(--oc-fg-default); }
+.typed { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; background: transparent; }
+.typed:focus-visible { box-shadow: none; }
+.typed::placeholder { color: var(--oc-fg-default); }
 .typing:focus-within { box-shadow: var(--oc-focus-ring); }
-.typing:focus-within .field::placeholder { color: var(--oc-fg-muted); }
+.typing:focus-within .typed::placeholder { color: var(--oc-fg-muted); }
 .trigger:disabled { opacity: var(--oc-opacity-disabled); }
-.open .trigger { box-shadow: var(--oc-focus-ring); }
+.sel.open .trigger { box-shadow: var(--oc-focus-ring); }
 .value { flex: 1; min-width: 0; }
 .empty { color: var(--oc-fg-muted); }
 .chevron { flex: none; color: var(--oc-fg-muted); transition: transform var(--oc-duration-quick) var(--oc-ease); }
-.open .chevron { transform: rotate(180deg); }
+.sel.open .chevron { transform: rotate(180deg); }
 .menu { position: fixed; z-index: var(--oc-z-overlay); padding: var(--oc-space-2xs); overflow-y: auto; background: var(--oc-bg-surface); border: 1px solid var(--oc-border-default); border-radius: var(--oc-radius-control); box-shadow: var(--oc-shadow-md); }
 .option { width: 100%; min-height: var(--oc-size-md); display: flex; align-items: center; gap: var(--oc-space-xs); padding: 0 var(--oc-space-sm); border: 0; border-radius: 4px; background: transparent; text-align: left; }
 .option:disabled { opacity: var(--oc-opacity-disabled); }

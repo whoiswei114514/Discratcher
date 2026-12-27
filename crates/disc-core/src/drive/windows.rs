@@ -7,7 +7,7 @@
 //! command macOS sends over IOKit.
 
 use super::mmc::{GET_CURRENT_PROFILE, READ_DISC_INFORMATION};
-use super::{command_name, mmc, OpticalDriveInfo, TimedDrive, TimedRead};
+use super::{action_name, command_failure, mmc, OpticalDriveInfo, TimedDrive, TimedRead};
 use std::ffi::c_void;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -114,10 +114,12 @@ impl Failure {
     /// The SCSI branch explains the code (see `sense_failure`); a place that already
     /// worded the step itself should not word it again around this text.
     fn text(&self, op: u8) -> String {
-        let name = command_name(op);
         match self.win32 {
-            Some(c) if c == ACCESS_DENIED => format!("{name} 被拒绝：需要以管理员身份运行"),
-            Some(c) => format!("{name} 失败：{}", std::io::Error::from_raw_os_error(c)),
+            Some(c) if c == ACCESS_DENIED => format!("{}被拒绝：需要以管理员身份运行", action_name(op)),
+            Some(c) => {
+                let why = if self.medium_absent() { "光驱中没有光盘，或光驱还没准备好。请放好光盘，稍候重试" } else { super::DRIVE_LOST };
+                command_failure(op, why, &std::io::Error::from_raw_os_error(c).to_string())
+            }
             None => super::sense_failure(op, self.scsi_status, self.sense_key, self.asc, self.ascq),
         }
     }

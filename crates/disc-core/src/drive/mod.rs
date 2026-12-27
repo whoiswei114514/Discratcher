@@ -159,6 +159,19 @@ pub fn check_burnable(id: &str, iso: &str, overwrite_id: Option<&str>) -> Result
     Ok(d.disc)
 }
 
+/// Refuses an erase of anything but a written rewritable disc, on a platform with an erase of its own.
+pub fn check_erasable(id: &str, overwrite_id: Option<&str>) -> Result<(), String> {
+    let d = list_drives_fresh().into_iter().find(|d| d.id == id).ok_or_else(|| format!("找不到光驱 {id}"))?;
+    check_disc(&d, overwrite_id)?;
+    if d.disc != DiscUse::Erasable {
+        return Err("这张光盘是空白的，不需要擦除".into());
+    }
+    if !erases_before_burn() {
+        return Err("这个平台不能单独擦除光盘，刻录时会直接覆盖".into());
+    }
+    Ok(())
+}
+
 fn check_disc(d: &OpticalDriveInfo, overwrite_id: Option<&str>) -> Result<(), String> {
     if d.probing {
         return Err("系统正在读取这张光盘，请稍候".into());
@@ -315,8 +328,8 @@ fn decorate(mut v: Vec<OpticalDriveInfo>) -> Vec<OpticalDriveInfo> {
     v
 }
 
-/// Quick-erases a written rewritable disc before it is burned again. Only
-/// `burn_iso_to_drive` calls it, after the user pressed the burn button. The erase cannot
+/// Quick-erases a written rewritable disc: `burn_iso_to_drive` before it burns one again, and
+/// `erase_disc`, both only when the user, or an assistant they let near discs, asked for it. The erase cannot
 /// be stopped once started; `cancel` only stops waiting for it.
 pub fn erase(id: &str, cancel: &AtomicBool, on_progress: &mut dyn FnMut(burner::BurnProgress)) -> Result<(), String> {
     on_progress(burner::erase_started());
@@ -490,14 +503,46 @@ pub fn derive_write_speeds(
     (speeds, effective_max)
 }
 
-/// The name of an MMC command, for the message when one fails: a sense code alone says
-/// nothing about which step failed.
+/// What a command was doing, in the words a failure opens with. The command's own name
+/// goes behind them with the raw code (see `command_failure`).
+fn action_name(op: u8) -> &'static str {
+    match op {
+        0x00 => "检查光驱状态",
+        0x12 | 0x46 => "读取光驱信息",
+        0x1E => "锁定光驱托盘",
+        0x25 => "读取光盘容量",
+        0x28 | 0xA8 | 0xBE => "读取光盘",
+        0x2A => "写入光盘",
+        0x35 => "完成写入",
+        0x51 | 0x52 | 0xAD => "读取光盘信息",
+        0x53 => "准备写入",
+        0x54 => "校准激光功率",
+        0x55 => "设置光驱",
+        0x5A => "读取光驱设置",
+        0x5B => "封盘",
+        0xAC => "读取光驱速度",
+        0xB6 | 0xBB => "设置光驱转速",
+        _ => "光驱操作",
+    }
+}
+
+/// A failed command as the page shows it: the step, what went wrong and what to do, then
+/// the command's name and the raw detail, so a report still says exactly what failed.
+pub fn command_failure(op: u8, why: &str, raw: &str) -> String {
+    format!("{}失败：{why}（{}，{raw}）", action_name(op), command_name(op))
+}
+
+/// The answer to a command that never reached the drive, or whose reply never came back.
+pub const DRIVE_LOST: &str = "光驱没有响应，连接可能已中断。请重新插拔光驱后重试（USB 光驱可换一个 USB 口）";
+
+/// The name of an MMC command, for the raw code behind a failure message.
 pub fn command_name(op: u8) -> &'static str {
     match op {
         0x00 => "TEST UNIT READY",
         0x12 => "INQUIRY",
         0x1E => "PREVENT ALLOW MEDIUM REMOVAL",
         0x25 => "READ CAPACITY",
+        0x28 => "READ(10)",
         0x2A => "WRITE(10)",
         0x35 => "SYNCHRONIZE CACHE",
         0x46 => "GET CONFIGURATION",
@@ -543,14 +588,55 @@ pub fn sense_explanation(sense_key: u8, asc: u8, ascq: u8) -> Option<&'static st
     })
 }
 
-/// A failed command as the page shows it: the step, what the drive said, and the raw
-/// code kept behind it, so a report still carries the code a developer needs.
+/// What an IMAPI2 error code means and what to do about it: the Windows counterpart of
+/// `sense_explanation`. Any call of a burn or an erase can raise these, so the words claim
+/// neither that writing began nor that it did not. None leaves Windows' own text to speak.
+/// Codes: <https://learn.microsoft.com/windows/win32/imapi/imapi-return-values>
+#[cfg(any(target_os = "windows", test))]
+fn imapi_explanation(code: u32) -> Option<&'static str> {
+    Some(match code {
+        0xC0AA_0007 => "刻好的数据没有通过校验，这张盘可能读不出来。请降低刻录速度或换一张盘再试",
+        0xC0AA_0202 => "光驱中没有光盘，请放入光盘后重试",
+        0xC0AA_0203 | 0xC0AA_0406 | 0x80AA_0904 | 0xC0AA_0909 => "光驱不支持在这张光盘上进行此操作，请换一张空白光盘再试",
+        0xC0AA_0204 => "光盘放反了，请翻面后重试",
+        0xC0AA_0205 => "光驱还没准备好，请稍候重试",
+        0xC0AA_0206 => "光盘正在格式化，请等它完成后重试",
+        0xC0AA_0207 => "光驱正忙，可能还在完成上一次写入，请稍候重试",
+        0xC0AA_0209 => "这张光盘有写保护，请换一张空白光盘",
+        0xC0AA_020B => "光驱暂时无法使用所需的功能，请重新放入光盘再试；仍失败请换一张盘或换一台光驱",
+        0xC0AA_020D => "光驱长时间没有响应，请重新插拔光驱后重试（USB 光驱可换一个 USB 口）",
+        0xC0AA_020F => "光盘与光驱支持的速度不匹配，请换一个刻录速度或换一张盘再试",
+        0xC0AA_0210 => "光驱正被其他程序占用，请关闭其他刻录软件后重试",
+        0xC0AA_0300 => "数据没有及时送到光驱，写入中断。请关闭其他占用磁盘的程序，降低刻录速度后换一张盘再试",
+        0xC0AA_0301 => "光驱报告了无法恢复的错误。请换一张空白光盘、降低刻录速度再试；仍失败请重新插拔光驱（USB 光驱可换一个 USB 口）或换一台光驱",
+        0xC0AA_0402 => "这张光盘目前的状态不能写入，可能是之前刻录失败留下的。请换一张全新的空白光盘；可擦写光盘请先擦除",
+        0xC0AA_0404 => "镜像比光盘的剩余空间大，请换一张容量更大的空白光盘",
+        0xC0AA_0405 => "这张光盘不是空白的，请换一张空白光盘",
+        0xC0AA_0407 | 0xC0AA_090A => "这台光驱不支持此操作，请换一台光驱再试",
+        0x80AA_0905..=0x80AA_0907 => "光驱没能擦除这张光盘，请重新放入光盘再试；仍失败请换一张盘",
+        _ => return None,
+    })
+}
+
+/// For a sense code nobody has an answer for.
+const UNKNOWN_SENSE: &str = "光驱报告了未知错误，请重试；仍失败请换一张盘或换一台光驱";
+
+/// An IMAPI error as the page shows it: our words when there are any, Windows' own text
+/// otherwise, and always the code behind them for a bug report.
+#[cfg(any(target_os = "windows", test))]
+fn imapi_failure(code: u32, windows_text: &str) -> String {
+    // Some drivers raise the feature page refusal as a bare E_FAIL, told apart only by its text.
+    let known = if windows_text.contains("feature page") { 0xC0AA_020B } else { code };
+    match imapi_explanation(known).unwrap_or(windows_text) {
+        "" => format!("Windows 刻录接口返回了未知错误，请重试；仍失败请把这条错误反馈给开发者（0x{code:08X}）"),
+        why => format!("{}（0x{code:08X}）", why.trim_end_matches(['。', '.'])),
+    }
+}
+
+/// A command the drive refused, explained by its sense code.
 pub fn sense_failure(op: u8, status: u8, sense_key: u8, asc: u8, ascq: u8) -> String {
     let raw = format!("SCSI 状态 {status:#04x}，sense {sense_key:02X}/{asc:02X}/{ascq:02X}");
-    match sense_explanation(sense_key, asc, ascq) {
-        Some(why) => format!("{} 失败：{why}（{raw}）", command_name(op)),
-        None => format!("{} 失败：{raw}", command_name(op)),
-    }
+    command_failure(op, sense_explanation(sense_key, asc, ascq).unwrap_or(UNKNOWN_SENSE), &raw)
 }
 
 /// CDB layouts and reply decoding shared by every transport, so the three backends
@@ -1129,15 +1215,32 @@ mod tests {
         // The reported burn failure (WRITE(10), sense 03/0C/00): the disc failed
         // mid-write, and the raw code stays behind the words for a bug report.
         let s = sense_failure(0x2A, 0x02, 0x03, 0x0C, 0x00);
-        assert!(s.starts_with("WRITE(10) 失败：写入过程中光盘出错"), "{s}");
+        assert!(s.starts_with("写入光盘失败：写入过程中光盘出错"), "{s}");
         assert!(s.contains("换一张盘再试"), "{s}");
-        assert!(s.contains("SCSI 状态 0x02，sense 03/0C/00"), "{s}");
+        assert!(s.ends_with("（WRITE(10)，SCSI 状态 0x02，sense 03/0C/00）"), "{s}");
         // A calibration failure never wrote anything, so a retry costs no disc.
         assert!(sense_explanation(3, 0x73, 0x03).unwrap().contains("还没有写入数据"));
         // An unreadable spot on a read is the disc's surface, not the drive's.
         assert!(sense_explanation(3, 0x11, 0).unwrap().contains("读不出来"));
-        // An unknown code is shown raw rather than explained by a guess.
-        assert_eq!(sense_failure(0x2A, 0x02, 0x01, 0x99, 0x99), "WRITE(10) 失败：SCSI 状态 0x02，sense 01/99/99");
+        // An unknown code is called unknown rather than explained by a guess.
+        let s = sense_failure(0xA8, 0x02, 0x01, 0x99, 0x99);
+        assert!(s.starts_with("读取光盘失败：光驱报告了未知错误"), "{s}");
+        assert!(s.ends_with("（READ(12)，SCSI 状态 0x02，sense 01/99/99）"), "{s}");
+    }
+
+    #[test]
+    fn an_imapi_code_says_what_to_do_next() {
+        // Our words replace Windows' text, and the code stays last.
+        let s = imapi_failure(0xC0AA_0301, "写入失败，因为驱动器返回无法恢复的错误信息。");
+        assert!(s.starts_with("光驱报告了无法恢复的错误") && s.ends_with("（0xC0AA0301）"), "{s}");
+        assert!(!s.contains("驱动器返回"), "{s}");
+        assert!(imapi_failure(0xC0AA_0402, "").contains("换一张全新的空白光盘"));
+        // A feature page refusal raised without a code of its own keeps the code it came with.
+        let s = imapi_failure(0x8000_4005, "The feature page requested is supported, but is not marked as current.");
+        assert!(s.starts_with("光驱暂时无法使用") && s.ends_with("（0x80004005）"), "{s}");
+        // A code nobody has words for keeps Windows' text, or says it is unknown.
+        assert_eq!(imapi_failure(0x8000_4005, "Something else went wrong."), "Something else went wrong（0x80004005）");
+        assert!(imapi_failure(0x8000_4005, "").contains("未知错误"));
     }
 
     #[test]

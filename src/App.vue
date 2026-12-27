@@ -4,28 +4,31 @@
     <div class="body">
       <nav class="rail" :aria-label="t('nav.label')" data-tooltip-placement="right" data-tooltip-group>
         <TransitionGroup name="rail-item">
-          <button v-for="n in nav" :key="n.id" type="button" :class="{ on: n.id === s.view }" :aria-label="n.label" :aria-current="n.id === s.view ? 'page' : undefined" :data-tooltip="n.label" @click="s.view = n.id">
+          <button v-for="n in nav" :key="n.id" type="button" :data-tutorial="`rail.${n.id}`" :class="{ on: n.id === s.view }" :aria-label="n.label" :aria-current="n.id === s.view ? 'page' : undefined" :data-tooltip="n.label" @click="s.view = n.id">
             <UiIcon :path="n.icon" :size="20" />
           </button>
         </TransitionGroup>
-        <button type="button" class="bottom" :class="{ on: s.view === 'settings' }" :aria-label="t('nav.settings')" :aria-current="s.view === 'settings' ? 'page' : undefined" :data-tooltip="t('nav.settings')" @click="s.view = 'settings'">
-          <UiIcon :path="mdiCogOutline" :size="20" />
-        </button>
+        <div class="foot">
+          <McpDots />
+          <button type="button" :class="{ on: s.view === 'settings' }" :aria-label="t('nav.settings')" :aria-current="s.view === 'settings' ? 'page' : undefined" :data-tooltip="t('nav.settings')" @click="s.view = 'settings'">
+            <UiIcon :path="mdiCogOutline" :size="20" />
+          </button>
+        </div>
       </nav>
       <main class="content">
         <DiscStage />
-        <HomeView v-if="s.view === 'home'" />
-        <ModelsView v-show="s.view === 'models'" />
-        <CalibrateView v-show="s.view === 'calibrate'" />
-        <CarveView v-show="s.view === 'carve'" />
-        <HoloView v-if="holoVisited" v-show="s.view === 'holo'" />
-        <SettingsView v-if="s.view === 'settings'" />
-        <ProcessView v-if="s.view === 'process'" />
+        <Transition name="page"><HomeView v-if="s.view === 'home'" /></Transition>
+        <Transition name="page"><ModelsView v-show="s.view === 'models'" /></Transition>
+        <Transition name="page"><CalibrateView v-show="s.view === 'calibrate'" /></Transition>
+        <Transition name="page"><HoloView v-if="holoVisited" v-show="s.view === 'holo'" /></Transition>
+        <Transition name="page"><SettingsView v-if="s.view === 'settings'" /></Transition>
+        <Transition name="page"><ProcessView v-if="s.view === 'process'" /></Transition>
       </main>
       <DiscPosePanel v-if="poseTuner.open" />
       <ThanksPrompt ref="thanks" />
       <StarPrompt v-if="!thanks?.up" />
     </div>
+    <UiTutorial />
   </div>
 </template>
 
@@ -33,28 +36,35 @@
 import { mdiAlertCircleOutline, mdiBookshelf, mdiCheckCircleOutline, mdiCogOutline, mdiHomeOutline, mdiLaserPointer, mdiProgressPencil, mdiRulerSquareCompass } from '@mdi/js'
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { call, on } from './api'
-import { REFERENCE_DVD_BIT_NM } from './holo/constants'
+import { sizeCm } from './catalog'
+import { previewPreset } from './holo/referenceDiscs'
 import { say, t } from './i18n'
 import { designerWanted, listenForAssistant } from './mcp'
+import McpDots from './components/McpDots.vue'
 import DiscStage from './components/DiscStage.vue'
 import TitleBar from './components/TitleBar.vue'
 import StarPrompt from './components/StarPrompt.vue'
 import ThanksPrompt from './components/ThanksPrompt.vue'
+import UiTutorial from './components/UiTutorial.vue'
 import { poseTuner } from './discPose'
 import UiIcon from './components/UiIcon.vue'
 import { useProcess } from './stores/process'
 import { useStudio, type BridgeImportPayload, type BridgeSceneCommand, type View } from './stores/studio'
+import { starAsk } from './starPrompt'
+import { useTutorialHost } from './tutorial/host'
 import { startUpdater } from './updater'
 import { reloadUserLocales } from './userLocales'
 import CalibrateView from './views/CalibrateView.vue'
-import CarveView from './views/CarveView.vue'
 import HomeView from './views/HomeView.vue'
 import ModelsView from './views/ModelsView.vue'
 import ProcessView from './views/ProcessView.vue'
 import SettingsView from './views/SettingsView.vue'
 
 // Lazy-loaded so Three.js is split into its own chunk and never slows app startup.
-const HoloView = defineAsyncComponent(() => import('./views/HoloView.vue'))
+const loadHolo = () => import('./views/HoloView.vue')
+const HoloView = defineAsyncComponent(loadHolo)
+/** Fetched this long after startup, so the first visit does not wait for it, ms. */
+const HOLO_FETCH_MS = 1500
 // The decorative disc's pose tuner: loaded only once someone opens it.
 const DiscPosePanel = defineAsyncComponent(() => import('./components/DiscPosePanel.vue'))
 
@@ -67,6 +77,7 @@ const s = useStudio()
 const process = useProcess()
 const thanks = ref<InstanceType<typeof ThanksPrompt> | null>(null)
 const holoVisited = ref(s.view === 'holo')
+useTutorialHost(() => !!thanks.value?.up || !!starAsk.value)
 watch(
   () => s.view,
   (v) => {
@@ -78,8 +89,8 @@ watch(designerWanted, (wanted) => (holoVisited.value ||= wanted))
 // The hologram designer's codebook takes seconds to work out for each disc: done now, in the
 // background, the first preview has it ready.
 watch(
-  () => (s.preset && s.preset.media !== 'cd' ? s.preset.channelBitLengthNm : REFERENCE_DVD_BIT_NM),
-  (nm) => void call('holo_prepare', { channelBitLengthNm: nm }).catch(() => {}),
+  () => previewPreset(s.preset, s.preset ? sizeCm(s.preset) : 12),
+  (preset) => void call('holo_prepare', { preset }).catch(() => {}),
   { immediate: true },
 )
 // A job has a page of its own in the rail: it joins when the page opens, stays while the
@@ -129,6 +140,7 @@ onMounted(async () => {
   process.listen()
   listenForAssistant()
   void startUpdater()
+  window.setTimeout(() => void loadHolo().catch(() => {}), HOLO_FETCH_MS)
   const tick = async () => {
     if (!s.job) await s.refreshDrives()
     poll = window.setTimeout(tick, s.drive?.mediaPresent ? DISC_POLL_MS : DRIVE_POLL_MS)
@@ -153,7 +165,8 @@ onBeforeUnmount(() => {
 .rail .rail-item-enter-from, .rail .rail-item-leave-to { min-height: 0; max-height: 0; margin-bottom: 0; opacity: 0; }
 .rail button:hover { background-color: var(--oc-bg-hover); }
 .rail button.on { background-color: var(--oc-bg-active); color: var(--oc-fg-accent); }
-.rail .bottom { margin-top: auto; margin-bottom: 0; }
+.foot { margin-top: auto; }
+.rail .foot > button { margin-bottom: 0; }
 .content { position: relative; flex: 1; min-width: 0; display: flex; background: var(--oc-bg-stage); }
 .content > :not(canvas, .lens) { position: relative; }
 </style>

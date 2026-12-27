@@ -30,6 +30,11 @@ docs/research/CD_GEOMETRY_INVESTIGATION.md): the point where a timed read ends,
 the ladder's starting values, the CIRC delay table used as a test vector and the
 along-track constant. The dark and light bytes for CD are DiscImageStudio's.
 
+Colour and models on a CD (crates/disc-core/src/holo/efm.rs and cd_codebook.rs)
+are written from ECMA-130 and this project's own optics and search. That a CD
+can show diffraction colours at all was known from DiscImageStudio's notes
+(docs/CD_RGBK.md); no code, sequences or numbers were taken from them.
+
 The experimental hologram (crates/disc-core/src/holo/) follows Hans Chiu's public
 posts on choosing byte sequences per sync frame so that a DVD diffracts a picture.
 His "Blue" sequence is transcribed from one of those posts as a test reference.
