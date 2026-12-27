@@ -426,10 +426,14 @@ mod tests {
     /// The page answers every tool listed, and nothing it answers is left unlisted.
     #[test]
     fn the_page_has_every_tool() {
-        let tools_in = |page: &'static str, first: &str| &page[page.find(&format!("  return {{\n    {first}")).expect("the tools")..];
-        let mut made: Vec<&str> = tools_in(include_str!("../../src/holo/aiTools.ts"), "get_design:")
+        fn tools_in<'a>(page: &'a str, first: &str) -> &'a str {
+            &page[page.find(&format!("  return {{\n    {first}")).expect("the tools")..]
+        }
+        let ai_page = include_str!("../../src/holo/aiTools.ts").replace("\r\n", "\n");
+        let disc_page = include_str!("../../src/holo/discTools.ts").replace("\r\n", "\n");
+        let mut made: Vec<&str> = tools_in(&ai_page, "get_design:")
             .lines()
-            .chain(tools_in(include_str!("../../src/holo/discTools.ts"), "async list_calibrations(").lines())
+            .chain(tools_in(&disc_page, "async list_calibrations(").lines())
             .filter_map(|l| l.strip_prefix("    ").filter(|l| !l.starts_with(' ')))
             .filter_map(|l| l.strip_prefix("async ").and_then(|l| l.split_once('(')).or_else(|| l.split_once(": async ")).map(|(name, _)| name))
             .collect();
