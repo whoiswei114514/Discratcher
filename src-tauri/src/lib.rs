@@ -1666,7 +1666,7 @@ fn cleanup_stale_webview_dirs(local_data_dir: &Path) {
         if !p.is_dir() {
             continue;
         }
-        let Some(name) = p.file_name().and_then(|n| n| n.to_str()) else {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         let Some(pid_str) = name.strip_prefix("EBWebView-session-") else {
