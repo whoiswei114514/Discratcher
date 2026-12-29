@@ -235,11 +235,13 @@ Discratcher selects the highest-`priority` enabled plugin declaring `burnBackend
 
 Any enabled plugin can inject controls into Discratcher's Holo Designer UI slots without frontend core edits:
 
-- **`slot` targets**:
+- **`slot` targets** (and optional multi-slot `slots: string[]`, `collapsible?: boolean`, `collapsibleInSlots?: string[]`):
   - `"model"` — inside Model Settings (patches selected `HoloSceneObject`s)
   - `"animation"` — inside Animation/Sequence Settings (patches selected sequence `HoloImage`s)
+  - `"animationFrame"` — inside Animation Settings when a single frame is selected (often paired with `collapsibleInSlots: ["animationFrame"]`)
   - `"picture"` — inside Picture/Image Settings (patches selected still `HoloImage`s)
   - `"sceneLighting"` — inside Scene Lighting Settings (patches `lampMm`, `distanceMm`, or custom scene-level fields such as `eyeOffsetMm` / `fiducial`)
+  - `"groupLighting"` — inside a viewing group's own Lighting Settings (often paired with `collapsibleInSlots: ["groupLighting"]`)
   - `"calibration"` — inside Calibration Advanced settings (`CalibrateView.vue`, patches persisted `discratcher.calibration.pluginOptions` passed to `calibrationHook`)
 - **Control `type` values**:
   - `"heading"` (section divider + title, optional `help` tooltip; used for grouping controls inside a panel)

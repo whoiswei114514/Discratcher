@@ -235,11 +235,13 @@ Discratcher 挑选已启用且匹配当前系统（支持 `platforms` 过滤）�
 
 已启用插件可直接向全息设计器检查器注入参数控件，无需修改前端核心代码：
 
-- **可挂载的 `slot` 位置**：
+- **可挂载的 `slot` 位置**（亦支持可选多槽位 `slots: string[]`、`collapsible?: boolean`、`collapsibleInSlots?: string[]`）：
   - `"model"` — 模型设置内部（patch 选中的 `HoloSceneObject`）
   - `"animation"` — 动画／序列设置内部（patch 选中的序列 `HoloImage`）
+  - `"animationFrame"` — 动画单帧选中时的设置内部（常与 `collapsibleInSlots: ["animationFrame"]` 搭配）
   - `"picture"` — 图片设置内部（patch 选中的单张 `HoloImage`）
   - `"sceneLighting"` — 场景光照设置内部（patch `lampMm`、`distanceMm` 或 `eyeOffsetMm`、`fiducial` 等场景级扩展字段）
+  - `"groupLighting"` — 观察组独立光照设置内部（常与 `collapsibleInSlots: ["groupLighting"]` 搭配）
   - `"calibration"` — 标定高级设置内部（`CalibrateView.vue`，写入持久化 `discratcher.calibration.pluginOptions` 并传入 `calibrationHook`）
 - **支持的控件 `type`**：
   - `"heading"`（分组分隔线与标题，支持 `help` 提示）

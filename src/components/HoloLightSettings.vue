@@ -11,7 +11,7 @@
   <PluginUiPanels
     v-if="pluginTarget && s.uiPanels.length"
     :panels="s.uiPanels"
-    slot="sceneLighting"
+    :slot="pluginSlot ?? 'sceneLighting'"
     :target="pluginTarget"
     @step="$emit('step')"
     @edit="$emit('edit')"
@@ -47,7 +47,7 @@ import UiDialog from './UiDialog.vue'
 import UiSelect, { type UiSelectOption } from './UiSelect.vue'
 import UiSlider from './UiSlider.vue'
 
-const props = defineProps<{ light: LightControls; pluginTarget?: Record<string, unknown> }>()
+const props = defineProps<{ light: LightControls; pluginTarget?: Record<string, unknown>; pluginSlot?: string }>()
 defineEmits<{ step: []; edit: []; patch: [patch: Record<string, unknown>] }>()
 
 const s = useStudio()

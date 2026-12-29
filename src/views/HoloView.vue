@@ -67,7 +67,7 @@
       <!-- The settings of what is picked, or of the group's own light, beside the disc in edit and preview alike. -->
       <Transition name="fade">
       <HoloSettingsPanel v-if="panelName !== null" :name="panelName" :resets="!ownLightOpen && (!!selectedCrop || !!selectedModel)" @reset="selectedCrop ? cropSettings?.reset() : resetModel()" @close="closePanel">
-        <HoloLightSettings v-if="ownLightOpen" :light="light.group" :plugin-target="groupLightingTarget" @step="pushHistory" @edit="beginControlEdit" @patch="patchGroupLighting" />
+        <HoloLightSettings v-if="ownLightOpen" :light="light.group" plugin-slot="groupLighting" :plugin-target="groupLightingTarget" @step="pushHistory" @edit="beginControlEdit" @patch="patchGroupLighting" />
         <HoloCropSettings v-else-if="selectedCrop" ref="cropSettings" :crop="selectedCrop" @step="pushHistory" @edit="beginControlEdit" @changed="syncPickedCrops" @replace="replaceSelectedMaskImage" />
         <HoloModelSettings v-else-if="selectedModel" v-model:exact="modelExact" v-model:matrix-open="matrixOpen" :models="pickedModels" :neutral="neutralNow" @step="pushHistory" @edit="beginControlEdit" @neutral="setNeutral" />
         <HoloTextSettings v-else-if="selectedImage?.text" :image="selectedImage" :text="selectedImage.text" :outer-mm="radii.outer" :mid-mm="midMm" @step="pushHistory" @edit="beginControlEdit" @draw="changeText" @colour="setPicturesColour" @exposure="setPicturesExposure" />
@@ -2576,6 +2576,12 @@ async function handleSceneCommand(cmd: BridgeSceneCommand) {
       if (typeof cmd.name === 'string') q.name = cmd.name
       if (typeof cmd.neutral === 'number' && Number.isFinite(cmd.neutral)) q.neutral = Math.max(0, cmd.neutral)
       if (cmd.spin === true) q.spin = true
+      if (Array.isArray(cmd.lampMm) && cmd.lampMm.length === 3 && cmd.lampMm.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+        q.lampMm = [...cmd.lampMm] as Vec3
+      }
+      if (typeof cmd.distanceMm === 'number' && Number.isFinite(cmd.distanceMm)) {
+        q.distanceMm = Math.round(Math.min(600, Math.max(150, cmd.distanceMm)))
+      }
       const idx =
         typeof cmd.index === 'number' && Number.isFinite(cmd.index)
           ? Math.max(0, Math.min(scene.value.positions.length, Math.round(cmd.index)))
@@ -2627,6 +2633,15 @@ async function handleSceneCommand(cmd: BridgeSceneCommand) {
         delete target.neutral
       } else if (typeof cmd.neutral === 'number' && Number.isFinite(cmd.neutral)) {
         target.neutral = Math.max(0, cmd.neutral)
+      }
+      if (cmd.lampMm === null) {
+        delete target.lampMm
+        delete target.distanceMm
+      } else if (Array.isArray(cmd.lampMm) && cmd.lampMm.length === 3 && cmd.lampMm.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+        target.lampMm = [...cmd.lampMm] as Vec3
+      }
+      if (typeof cmd.distanceMm === 'number' && Number.isFinite(cmd.distanceMm) && target.lampMm) {
+        target.distanceMm = Math.round(Math.min(600, Math.max(150, cmd.distanceMm)))
       }
       return
     }

@@ -185,10 +185,16 @@ fn default_priority() -> i32 {
 #[serde(rename_all = "camelCase")]
 pub struct PluginUiPanelSpec {
     pub slot: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<String>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub title_zh: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsible: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsible_in_slots: Vec<String>,
     #[serde(default)]
     pub controls: Vec<Value>,
 }
@@ -201,8 +207,14 @@ pub struct UiPanelInfo {
     pub plugin_name_zh: Option<String>,
     pub priority: i32,
     pub slot: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<String>,
     pub title: Option<String>,
     pub title_zh: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsible: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsible_in_slots: Vec<String>,
     pub controls: Vec<Value>,
 }
 
@@ -2188,8 +2200,11 @@ pub fn list_ui_panels(app: &AppHandle) -> Vec<UiPanelInfo> {
                 plugin_name_zh: manifest.name_zh.clone(),
                 priority: prio,
                 slot: panel.slot,
+                slots: panel.slots,
                 title: panel.title,
                 title_zh: panel.title_zh,
+                collapsible: panel.collapsible,
+                collapsible_in_slots: panel.collapsible_in_slots,
                 controls: panel.controls,
             });
         }

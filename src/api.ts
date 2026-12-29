@@ -142,8 +142,11 @@ export interface PluginUiPanelSpec {
   pluginNameZh?: string | null
   priority: number
   slot: string
+  slots?: string[]
   title?: string | null
   titleZh?: string | null
+  collapsible?: boolean
+  collapsibleInSlots?: string[]
   controls: Record<string, unknown>[]
 }
 

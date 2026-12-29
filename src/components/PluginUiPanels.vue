@@ -3,8 +3,8 @@ import { computed } from 'vue'
 import { mdiInformationOutline } from '@mdi/js'
 import { locale } from '../i18n'
 import type { PluginUiPanelSpec } from '../api'
+import UiAdvanced from './UiAdvanced.vue'
 import UiIcon from './UiIcon.vue'
-import UiSegmented from './UiSegmented.vue'
 import UiSelect, { type UiSelectOption } from './UiSelect.vue'
 import UiSlider from './UiSlider.vue'
 import UiSwitch from './UiSwitch.vue'
@@ -66,8 +66,21 @@ const emit = defineEmits<{
 const isZh = computed(() => locale.value.toLowerCase().startsWith('zh'))
 
 const matchedPanels = computed(() =>
-  props.panels.filter((p) => p.slot === props.slot && Array.isArray(p.controls) && p.controls.length > 0),
+  props.panels.filter((p) => {
+    const matchesSlot = p.slot === props.slot || (Array.isArray(p.slots) && p.slots.includes(props.slot))
+    return matchesSlot && Array.isArray(p.controls) && p.controls.length > 0
+  }),
 )
+
+function isPanelCollapsible(panel: PluginUiPanelSpec): boolean {
+  return Boolean(
+    panel.collapsible || (Array.isArray(panel.collapsibleInSlots) && panel.collapsibleInSlots.includes(props.slot)),
+  )
+}
+
+function panelTitle(panel: PluginUiPanelSpec): string {
+  return pickText(panel.title || panel.pluginName, panel.titleZh || panel.pluginNameZh || undefined)
+}
 
 function pickText(en?: string, zh?: string): string {
   if (isZh.value && zh) return zh
@@ -176,8 +189,160 @@ function isPresetActive(btn: PresetButtonSpec, allControls: UiControlSpec[]): bo
 </script>
 
 <template>
-  <template v-for="panel in matchedPanels" :key="`${panel.pluginId}:${panel.slot}`">
-    <div class="plugin-ui-panel">
+  <template v-for="panel in matchedPanels" :key="`${panel.pluginId}:${slot}:${panel.slot}`">
+    <UiAdvanced v-if="isPanelCollapsible(panel)" :label="panelTitle(panel)">
+      <div class="plugin-ui-panel">
+        <template v-for="ctrl in (panel.controls as unknown as UiControlSpec[])" :key="ctrl.field">
+          <template v-if="isControlVisible(ctrl, panel.controls as unknown as UiControlSpec[])">
+            <div v-if="ctrl.type === 'heading'" class="row plugin-ui-heading">
+              <span class="grow small plugin-ui-heading-label">{{ pickText(ctrl.label, ctrl.labelZh) }}</span>
+              <span
+                v-if="pickText(ctrl.help, ctrl.helpZh)"
+                class="muted info-tip"
+                tabindex="0"
+                :aria-label="pickText(ctrl.help, ctrl.helpZh)"
+                :data-tooltip="pickText(ctrl.help, ctrl.helpZh)"
+              >
+                <UiIcon :path="mdiInformationOutline" :size="15" />
+              </span>
+            </div>
+
+            <div v-else-if="ctrl.type === 'toggle'" class="row plugin-ui-row">
+              <span class="grow small muted">{{ pickText(ctrl.label, ctrl.labelZh) }}</span>
+              <span
+                v-if="pickText(ctrl.help, ctrl.helpZh)"
+                class="muted info-tip"
+                tabindex="0"
+                :aria-label="pickText(ctrl.help, ctrl.helpZh)"
+                :data-tooltip="pickText(ctrl.help, ctrl.helpZh)"
+              >
+                <UiIcon :path="mdiInformationOutline" :size="15" />
+              </span>
+              <UiSwitch
+                :model-value="Boolean(readValue(ctrl))"
+                :disabled="disabled"
+                :aria-label="pickText(ctrl.label, ctrl.labelZh)"
+                @update:model-value="updateField(ctrl.field, $event)"
+              />
+            </div>
+
+            <div v-else-if="ctrl.type === 'segmented'" class="field plugin-ui-field">
+              <div class="row">
+                <span class="grow small muted">{{ pickText(ctrl.label, ctrl.labelZh) }}</span>
+                <span
+                  v-if="optionHelpOf(ctrl) || pickText(ctrl.help, ctrl.helpZh)"
+                  class="muted info-tip"
+                  tabindex="0"
+                  :aria-label="optionHelpOf(ctrl) || pickText(ctrl.help, ctrl.helpZh)"
+                  :data-tooltip="optionHelpOf(ctrl) || pickText(ctrl.help, ctrl.helpZh)"
+                >
+                  <UiIcon :path="mdiInformationOutline" :size="15" />
+                </span>
+              </div>
+              <div
+                class="plugin-seg"
+                :class="{ wrap: shouldWrapSegmented(ctrl) }"
+                role="radiogroup"
+                :aria-disabled="disabled || undefined"
+              >
+                <button
+                  v-for="o in selectOptionsOf(ctrl)"
+                  :key="o.value"
+                  type="button"
+                  role="radio"
+                  :aria-checked="o.value === encodeOption(readValue(ctrl))"
+                  :class="{ on: o.value === encodeOption(readValue(ctrl)) }"
+                  :disabled="disabled"
+                  :data-tooltip="shouldWrapSegmented(ctrl) ? undefined : o.label"
+                  :data-tooltip-overflow="shouldWrapSegmented(ctrl) ? undefined : true"
+                  @click="updateField(ctrl.field, decodeOption(ctrl, o.value))"
+                >{{ o.label }}</button>
+              </div>
+            </div>
+
+            <div v-else-if="ctrl.type === 'select'" class="field plugin-ui-field">
+              <div class="row">
+                <span class="grow small muted">{{ pickText(ctrl.label, ctrl.labelZh) }}</span>
+                <span
+                  v-if="optionHelpOf(ctrl) || pickText(ctrl.help, ctrl.helpZh)"
+                  class="muted info-tip"
+                  tabindex="0"
+                  :aria-label="optionHelpOf(ctrl) || pickText(ctrl.help, ctrl.helpZh)"
+                  :data-tooltip="optionHelpOf(ctrl) || pickText(ctrl.help, ctrl.helpZh)"
+                >
+                  <UiIcon :path="mdiInformationOutline" :size="15" />
+                </span>
+              </div>
+              <UiSelect
+                :model-value="encodeOption(readValue(ctrl))"
+                :label="pickText(ctrl.label, ctrl.labelZh)"
+                :options="selectOptionsOf(ctrl)"
+                :disabled="disabled"
+                @update:model-value="updateField(ctrl.field, decodeOption(ctrl, $event))"
+              />
+            </div>
+
+            <UiSlider
+              v-else-if="ctrl.type === 'slider'"
+              :model-value="Number(readValue(ctrl) ?? ctrl.min ?? 0)"
+              :label="pickText(ctrl.label, ctrl.labelZh)"
+              :min="ctrl.min ?? 0"
+              :max="ctrl.max ?? 10"
+              :step="ctrl.step ?? 0.1"
+              :disabled="disabled"
+              :format="(v: number) => formatSlider(ctrl, v)"
+              @pointerdown="emit('edit')"
+              @update:model-value="updateContinuousField(ctrl.field, $event)"
+            />
+
+            <div v-else-if="ctrl.type === 'vec2'" class="field plugin-ui-field">
+              <div class="row">
+                <span class="grow small muted">{{ pickText(ctrl.label, ctrl.labelZh) }}</span>
+              </div>
+              <UiSlider
+                :model-value="vec2Value(ctrl)[0]"
+                label="X"
+                :min="ctrl.min ?? -150"
+                :max="ctrl.max ?? 150"
+                :step="ctrl.step ?? 1"
+                :format="(v: number) => formatSlider(ctrl, v)"
+                @pointerdown="emit('edit')"
+                @update:model-value="updateVec2Axis(ctrl, 0, $event)"
+              />
+              <UiSlider
+                :model-value="vec2Value(ctrl)[1]"
+                label="Y"
+                :min="ctrl.min ?? -150"
+                :max="ctrl.max ?? 150"
+                :step="ctrl.step ?? 1"
+                :format="(v: number) => formatSlider(ctrl, v)"
+                @pointerdown="emit('edit')"
+                @update:model-value="updateVec2Axis(ctrl, 1, $event)"
+              />
+            </div>
+
+            <div v-else-if="ctrl.type === 'presetButtons'" class="field plugin-ui-field">
+              <div class="row">
+                <span class="grow small muted">{{ pickText(ctrl.label, ctrl.labelZh) }}</span>
+              </div>
+              <div class="plugin-preset-row">
+                <UiButton
+                  v-for="btn in (ctrl.buttons ?? [])"
+                  :key="btn.id"
+                  :variant="isPresetActive(btn, panel.controls as unknown as UiControlSpec[]) ? 'solid' : 'soft'"
+                  :disabled="disabled"
+                  @click="applyPresetPatch(btn.patch)"
+                >
+                  {{ pickText(btn.label, btn.labelZh) }}
+                </UiButton>
+              </div>
+            </div>
+          </template>
+        </template>
+      </div>
+    </UiAdvanced>
+
+    <div v-else class="plugin-ui-panel">
       <template v-for="ctrl in (panel.controls as unknown as UiControlSpec[])" :key="ctrl.field">
         <template v-if="isControlVisible(ctrl, panel.controls as unknown as UiControlSpec[])">
           <div v-if="ctrl.type === 'heading'" class="row plugin-ui-heading">
@@ -225,13 +390,25 @@ function isPresetActive(btn: PresetButtonSpec, allControls: UiControlSpec[]): bo
                 <UiIcon :path="mdiInformationOutline" :size="15" />
               </span>
             </div>
-            <UiSegmented
-              :model-value="encodeOption(readValue(ctrl))"
-              :options="selectOptionsOf(ctrl)"
-              :wrap="shouldWrapSegmented(ctrl)"
-              :disabled="disabled"
-              @update:model-value="updateField(ctrl.field, decodeOption(ctrl, $event))"
-            />
+            <div
+              class="plugin-seg"
+              :class="{ wrap: shouldWrapSegmented(ctrl) }"
+              role="radiogroup"
+              :aria-disabled="disabled || undefined"
+            >
+              <button
+                v-for="o in selectOptionsOf(ctrl)"
+                :key="o.value"
+                type="button"
+                role="radio"
+                :aria-checked="o.value === encodeOption(readValue(ctrl))"
+                :class="{ on: o.value === encodeOption(readValue(ctrl)) }"
+                :disabled="disabled"
+                :data-tooltip="shouldWrapSegmented(ctrl) ? undefined : o.label"
+                :data-tooltip-overflow="shouldWrapSegmented(ctrl) ? undefined : true"
+                @click="updateField(ctrl.field, decodeOption(ctrl, o.value))"
+              >{{ o.label }}</button>
+            </div>
           </div>
 
           <div v-else-if="ctrl.type === 'select'" class="field plugin-ui-field">
@@ -325,6 +502,7 @@ function isPresetActive(btn: PresetButtonSpec, allControls: UiControlSpec[]): bo
   min-width: 0;
   width: 100%;
   max-width: 100%;
+  box-sizing: border-box;
 }
 .plugin-ui-row,
 .plugin-ui-field {
@@ -333,6 +511,7 @@ function isPresetActive(btn: PresetButtonSpec, allControls: UiControlSpec[]): bo
   gap: 4px;
   min-width: 0;
   width: 100%;
+  max-width: 100%;
 }
 .plugin-ui-field > .row {
   min-width: 0;
@@ -349,6 +528,77 @@ function isPresetActive(btn: PresetButtonSpec, allControls: UiControlSpec[]): bo
   min-width: 0;
   overflow-wrap: anywhere;
   line-height: 1.35;
+}
+.plugin-seg {
+  display: flex;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 2px;
+  gap: 2px;
+  background: var(--oc-seg-track);
+  border-radius: var(--oc-radius-control);
+}
+.plugin-seg button {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--oc-fg-muted);
+  font-size: var(--oc-text-sm);
+}
+.plugin-seg.wrap button {
+  height: auto;
+  min-height: 26px;
+  padding: 4px 6px;
+  white-space: normal;
+  line-height: 1.25;
+  overflow: visible;
+  text-overflow: clip;
+  word-break: break-word;
+}
+.plugin-seg button:hover:not(:disabled) {
+  background-image: linear-gradient(var(--oc-bg-hover), var(--oc-bg-hover));
+}
+.plugin-seg button.on {
+  background: var(--oc-seg-on);
+  box-shadow: var(--oc-seg-on-shadow);
+  color: var(--oc-fg-default);
+}
+.plugin-seg button:disabled {
+  opacity: var(--oc-opacity-disabled);
+  cursor: default;
+}
+.plugin-ui-panel :deep(.sl) {
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+}
+.plugin-ui-panel :deep(.sl .head) {
+  align-items: baseline;
+  gap: var(--oc-space-xs);
+  min-width: 0;
+}
+.plugin-ui-panel :deep(.sl .head > :first-child) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.plugin-ui-panel :deep(.sl .head > .mono) {
+  flex: none;
+  white-space: nowrap;
+}
+.plugin-ui-panel :deep(.sel),
+.plugin-ui-panel :deep(.sel-btn) {
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
 }
 .info-tip {
   flex: none;

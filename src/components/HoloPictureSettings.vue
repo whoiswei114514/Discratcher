@@ -17,11 +17,20 @@
           <UiSlider :model-value="relief.frames" :label="t('video.frames')" :min="5" :max="MAX_ANIMATION_FRAMES" :step="1" :format="(n) => String(n)" @update:model-value="$emit('relief', { frames: $event })" />
         </UiAdvanced>
       </div>
+      <PluginUiPanels
+        v-if="s.uiPanels.length"
+        :panels="s.uiPanels"
+        slot="animation"
+        :target="(image as unknown as Record<string, unknown>)"
+        @step="$emit('step')"
+        @edit="$emit('edit')"
+        @patch="$emit('patch', $event)"
+      />
     </template>
     <PluginUiPanels
-      v-if="s.uiPanels.length"
+      v-if="frame !== null && s.uiPanels.length"
       :panels="s.uiPanels"
-      slot="animation"
+      slot="animationFrame"
       :target="(image as unknown as Record<string, unknown>)"
       @step="$emit('step')"
       @edit="$emit('edit')"
@@ -119,5 +128,5 @@ const colours = computed(() => [
 </script>
 
 <style scoped>
-.part { display: flex; flex-direction: column; gap: var(--oc-space-md); min-width: 0; }
+.part { display: flex; flex-direction: column; gap: var(--oc-space-md); }
 </style>
