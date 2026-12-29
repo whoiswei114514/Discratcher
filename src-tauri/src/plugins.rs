@@ -183,44 +183,6 @@ fn default_priority() -> i32 {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct PluginViewportEditorSpec {
-    pub id: String,
-    pub entry: String,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub title_zh: Option<String>,
-    #[serde(default = "default_viewport_target")]
-    pub target: String,
-    #[serde(default)]
-    pub active_when: Option<Value>,
-    #[serde(default)]
-    pub options: Option<Value>,
-}
-
-fn default_viewport_target() -> String {
-    "animation".to_string()
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ViewportEditorInfo {
-    pub plugin_id: String,
-    pub plugin_version: String,
-    pub plugin_name: String,
-    pub plugin_name_zh: Option<String>,
-    pub priority: i32,
-    pub id: String,
-    pub entry: String,
-    pub title: Option<String>,
-    pub title_zh: Option<String>,
-    pub target: String,
-    pub active_when: Option<Value>,
-    pub options: Option<Value>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
 pub struct PluginUiPanelSpec {
     pub slot: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
