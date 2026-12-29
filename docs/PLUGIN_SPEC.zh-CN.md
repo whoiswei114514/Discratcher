@@ -443,31 +443,33 @@ Discratcher 启动后会写入服务发现文件：`%APPDATA%\dev.popcornboom.di
 
 ---
 
-## 8. 声明式视口编辑器（`viewportEditors`）
+## 8. 沙盒化插件视口编辑器（`viewportEditors`）
 
-声明 `"viewportEditors"` 能力的插件可在 `discratcher-plugin.json` 中注册交互式 2D 舞台编辑器，当当前选中对象满足 `activeWhen` 条件时自动接管编辑视口：
+声明 `"viewportEditors"` 能力的插件可在插件包内自带独立的 HTML/CSS/JS 舞台编辑器（如 `ui/sector-editor.html`）。Discratcher 主程序会以严格限定在 `<pluginsDir>/<id>/` 内的只读方式读取（上限 2 MiB、仅限 `.html`/`.htm`），并挂载在沙盒 `<iframe sandbox="allow-scripts" :srcdoc>` 中，宿主不含任何特定领域的画布实现：
 
 ```json
 "viewportEditors": [
   {
     "id": "sector-layout",
-    "kind": "sectorLayout2d",
+    "entry": "ui/sector-editor.html",
     "title": "Sector Layout Editor (Top-Down)",
     "titleZh": "圆盘扇区俯视展开编辑",
     "target": "animation",
     "activeWhen": { "field": "multiplex", "equals": "sectors" },
-    "offsetField": "sectorOffsetDeg",
-    "options": {
-      "allowLinkAll": true,
-      "allowLockX": true,
-      "clampToSector": true,
-      "defaultLinkAll": false,
-      "defaultLockX": false
-    }
+    "options": { "offsetField": "sectorOffsetDeg" }
   }
 ]
 ```
 
-- **`target`**：当前支持 `"animation"`（匹配多帧动画 `SceneImage`）。
-- **`activeWhen`**：复用 `uiPanels` 的 `visibleWhen` 规则语法（`field`、`equals`、`notEquals`、`in`、`all`）。
-- **`kind: "sectorLayout2d"`**：渲染俯视 HiDPI 画布，与求解器严格对齐环形扇区裁切、长宽比 `cover` 满铺缩放与 `offsetField` 起始偏移角，支持单张扇区边界内拖拽、单张/联动全部切换、锁定切向 `X` 轴仅调径向 `Y` 轴、`Ctrl+滚轮` 缩放、`Alt+滚轮` 旋转及一键切回 3D 视角。
+- **宿主 → 插件 `postMessage` 事件**：
+  - `discratcher:viewport:assets`：`{ thumbnails: { [path]: dataUrl } }`（增量推送）
+  - `discratcher:viewport:state`：`{ spec, locale, theme, panelOpen, radii, lampMm, position, image, frames, selectedFrame }`
+- **插件 → 宿主 `postMessage` 事件**（校验 `e.source === iframe.contentWindow`）：
+  - `discratcher:viewport:ready`：通知宿主已就绪，触发首屏资源与状态推送
+  - `discratcher:viewport:step`：记录一次 Undo 撤销快照
+  - `discratcher:viewport:selectFrame`：`{ frameIndex: number | null }`
+  - `discratcher:viewport:updateFrames`：`{ updates: [{ index, patch }] }`（仅允许 `x`、`y`、`size`、`stretchX`、`stretchY`、`rotationDeg`、`invert`、`contrast`、`brightness` 并做安全范围夹紧）
+  - `discratcher:viewport:patchItem`：`{ patch }`（自动剔除 `id`、`kind`、`path`、`frames`、`frameId` 保留键）
+  - `discratcher:viewport:bypass`：临时切回内置 3D 视口
+
+此后修改或新增任何 2D 视口编辑器都**只需更新插件本身**，无需再次重新编译或覆盖 `discratcher.exe`。

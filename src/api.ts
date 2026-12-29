@@ -154,20 +154,21 @@ export const pluginUiPanels = () => call<PluginUiPanelSpec[]>('plugin_ui_panels'
 
 export interface PluginViewportEditorSpec {
   pluginId: string
+  pluginVersion: string
   pluginName: string
   pluginNameZh?: string | null
   priority: number
   id: string
-  kind: string
+  entry: string
   title?: string | null
   titleZh?: string | null
   target: string
   activeWhen?: Record<string, unknown> | null
-  offsetField?: string | null
   options?: Record<string, unknown> | null
 }
 
 export const pluginViewportEditors = () => call<PluginViewportEditorSpec[]>('plugin_viewport_editors')
+export const pluginReadUiAsset = (id: string, entry: string) => call<string>('plugin_read_ui_asset', { id, entry })
 
 /** A design folder to open. */
 export async function pickDesign(): Promise<string | null> {

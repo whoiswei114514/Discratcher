@@ -185,7 +185,7 @@ fn default_priority() -> i32 {
 #[serde(rename_all = "camelCase")]
 pub struct PluginViewportEditorSpec {
     pub id: String,
-    pub kind: String,
+    pub entry: String,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -194,8 +194,6 @@ pub struct PluginViewportEditorSpec {
     pub target: String,
     #[serde(default)]
     pub active_when: Option<Value>,
-    #[serde(default)]
-    pub offset_field: Option<String>,
     #[serde(default)]
     pub options: Option<Value>,
 }
@@ -208,16 +206,16 @@ fn default_viewport_target() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct ViewportEditorInfo {
     pub plugin_id: String,
+    pub plugin_version: String,
     pub plugin_name: String,
     pub plugin_name_zh: Option<String>,
     pub priority: i32,
     pub id: String,
-    pub kind: String,
+    pub entry: String,
     pub title: Option<String>,
     pub title_zh: Option<String>,
     pub target: String,
     pub active_when: Option<Value>,
-    pub offset_field: Option<String>,
     pub options: Option<Value>,
 }
 
@@ -262,7 +260,7 @@ pub struct UiPanelInfo {
 #[serde(rename_all = "camelCase")]
 pub struct PluginViewportEditorSpec {
     pub id: String,
-    pub kind: String,
+    pub entry: String,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -271,8 +269,6 @@ pub struct PluginViewportEditorSpec {
     pub target: String,
     #[serde(default)]
     pub active_when: Option<Value>,
-    #[serde(default)]
-    pub offset_field: Option<String>,
     #[serde(default)]
     pub options: Option<Value>,
 }
@@ -285,16 +281,16 @@ fn default_viewport_target() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct ViewportEditorInfo {
     pub plugin_id: String,
+    pub plugin_version: String,
     pub plugin_name: String,
     pub plugin_name_zh: Option<String>,
     pub priority: i32,
     pub id: String,
-    pub kind: String,
+    pub entry: String,
     pub title: Option<String>,
     pub title_zh: Option<String>,
     pub target: String,
     pub active_when: Option<Value>,
-    pub offset_field: Option<String>,
     pub options: Option<Value>,
 }
 
@@ -2325,16 +2321,16 @@ pub fn list_viewport_editors(app: &AppHandle) -> Vec<ViewportEditorInfo> {
         for ed in manifest.viewport_editors {
             out.push(ViewportEditorInfo {
                 plugin_id: manifest.id.clone(),
+                plugin_version: manifest.version.clone(),
                 plugin_name: manifest.name.clone(),
                 plugin_name_zh: manifest.name_zh.clone(),
                 priority: prio,
                 id: ed.id,
-                kind: ed.kind,
+                entry: ed.entry,
                 title: ed.title,
                 title_zh: ed.title_zh,
                 target: ed.target,
                 active_when: ed.active_when,
-                offset_field: ed.offset_field,
                 options: ed.options,
             });
         }
@@ -2346,6 +2342,52 @@ pub fn list_viewport_editors(app: &AppHandle) -> Vec<ViewportEditorInfo> {
             .then_with(|| a.id.cmp(&b.id))
     });
     out
+}
+
+/// Safely read a plugin-provided HTML UI asset (e.g. `ui/sector-editor.html`) confined to
+/// `<pluginsDir>/<id>/`, limited to 2 MiB.
+pub fn read_ui_asset(app: &AppHandle, id: &str, rel_path: &str) -> Result<String, String> {
+    validate_plugin_id(id)?;
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
+        return Err("Invalid plugin UI asset path".into());
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return Err("Plugin UI asset path must be relative".into());
+    }
+    for comp in rel.components() {
+        if matches!(comp, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)) {
+            return Err("Plugin UI asset path escapes plugin directory".into());
+        }
+    }
+    let ext = rel
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "html" && ext != "htm" {
+        return Err("Plugin UI asset must be an .html or .htm file".into());
+    }
+    let plugin_root = plugins_dir(app)?.join(id);
+    let canon_root = std::fs::canonicalize(&plugin_root)
+        .map_err(|e| format!("Plugin directory not found for '{id}': {e}"))?;
+    let canon_file = std::fs::canonicalize(plugin_root.join(rel))
+        .map_err(|e| format!("Plugin UI asset '{trimmed}' not found: {e}"))?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err("Plugin UI asset resolves outside plugin directory".into());
+    }
+    let meta = std::fs::metadata(&canon_file)
+        .map_err(|e| format!("Cannot inspect plugin UI asset '{trimmed}': {e}"))?;
+    if !meta.is_file() {
+        return Err("Plugin UI asset is not a regular file".into());
+    }
+    const MAX_UI_ASSET_BYTES: u64 = 2 * 1024 * 1024;
+    if meta.len() > MAX_UI_ASSET_BYTES {
+        return Err(format!("Plugin UI asset exceeds 2 MiB limit ({} bytes)", meta.len()));
+    }
+    std::fs::read_to_string(&canon_file)
+        .map_err(|e| format!("Failed to read plugin UI asset '{trimmed}': {e}"))
 }
 
 fn spawn_solver_worker(

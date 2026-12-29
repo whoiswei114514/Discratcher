@@ -1528,6 +1528,11 @@ async fn plugin_viewport_editors(app: AppHandle) -> Result<Vec<plugins::Viewport
 }
 
 #[tauri::command]
+async fn plugin_read_ui_asset(app: AppHandle, id: String, entry: String) -> Result<String, String> {
+    blocking(move || plugins::read_ui_asset(&app, &id, &entry)).await
+}
+
+#[tauri::command]
 async fn plugin_refresh_status(app: AppHandle, id: String) -> Result<plugins::PluginInfo, String> {
     blocking(move || plugins::refresh_status(&app, &id)).await
 }
@@ -1829,6 +1834,7 @@ pub fn run() {
             plugins_list,
             plugin_ui_panels,
             plugin_viewport_editors,
+            plugin_read_ui_asset,
             plugin_refresh_status,
             plugin_install_from_url,
             plugin_install_from_path,

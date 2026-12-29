@@ -461,31 +461,33 @@ All five companion plugins are maintained independently under SPDX-compatible li
 
 ---
 
-## 8. Declarative Viewport Editors (`viewportEditors`)
+## 8. Sandboxed Plugin Viewport Editors (`viewportEditors`)
 
-Plugins with the `"viewportEditors"` capability may declare interactive 2D stage editors inside `discratcher-plugin.json` that automatically take over the Edit stage when their `activeWhen` condition matches the selected item:
+Plugins with the `"viewportEditors"` capability may ship self-contained HTML/CSS/JS stage editors (e.g. `ui/sector-editor.html`) inside their plugin package. Discratcher loads the file strictly confined to `<pluginsDir>/<id>/` (max 2 MiB, `.html`/`.htm`) inside a sandboxed `<iframe sandbox="allow-scripts" :srcdoc>` with zero domain-specific code in the host:
 
 ```json
 "viewportEditors": [
   {
     "id": "sector-layout",
-    "kind": "sectorLayout2d",
+    "entry": "ui/sector-editor.html",
     "title": "Sector Layout Editor (Top-Down)",
     "titleZh": "圆盘扇区俯视展开编辑",
     "target": "animation",
     "activeWhen": { "field": "multiplex", "equals": "sectors" },
-    "offsetField": "sectorOffsetDeg",
-    "options": {
-      "allowLinkAll": true,
-      "allowLockX": true,
-      "clampToSector": true,
-      "defaultLinkAll": false,
-      "defaultLockX": false
-    }
+    "options": { "offsetField": "sectorOffsetDeg" }
   }
 ]
 ```
 
-- **`target`**: currently `"animation"` (matches animated `SceneImage` items).
-- **`activeWhen`**: same rule syntax as `uiPanels` `visibleWhen` (`field`, `equals`, `notEquals`, `in`, `all`).
-- **`kind: "sectorLayout2d"`**: renders a top-down HiDPI canvas matching annular sector clipping, aspect-aware `cover` scaling, `offsetField` divider rotation, per-sector drag clamping, `Single` / `Link all` mode toggle, tangent `X`-axis lock (radial `Y`-only adjustment), `Ctrl+Wheel` scaling, `Alt+Wheel` rotation, and quick fallback to the 3D viewport.
+- **Host → Plugin `postMessage` events**:
+  - `discratcher:viewport:assets`: `{ thumbnails: { [path]: dataUrl } }` (incremental)
+  - `discratcher:viewport:state`: `{ spec, locale, theme, panelOpen, radii, lampMm, position, image, frames, selectedFrame }`
+- **Plugin → Host `postMessage` events** (verified against `iframe.contentWindow`):
+  - `discratcher:viewport:ready`: signals ready to receive initial assets and state
+  - `discratcher:viewport:step`: records an Undo history snapshot
+  - `discratcher:viewport:selectFrame`: `{ frameIndex: number | null }`
+  - `discratcher:viewport:updateFrames`: `{ updates: [{ index, patch }] }` (allowlisted `x`, `y`, `size`, `stretchX`, `stretchY`, `rotationDeg`, `invert`, `contrast`, `brightness` clamped safely)
+  - `discratcher:viewport:patchItem`: `{ patch }` (reserved keys `id`, `kind`, `path`, `frames`, `frameId` stripped)
+  - `discratcher:viewport:bypass`: switches back to the built-in 3D viewport
+
+Updating a plugin's `ui/*.html` updates the entire canvas editor with zero changes or rebuilds of `discratcher.exe`.

@@ -149,6 +149,7 @@
           :panel-open="panelName !== null"
           @step="pushHistory"
           @select-frame="onViewportSelectFrame"
+          @patch="patchSelectedPictures"
           @bypass="viewportEditorBypassed = true"
         />
         <div v-if="dropHover" class="drop-scrim">

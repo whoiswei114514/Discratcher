@@ -395,6 +395,8 @@ export async function call(cmd: string, a: Record<string, any>): Promise<unknown
     case 'plugin_viewport_editors':
     case 'plugin_file_importers':
       return []
+    case 'plugin_read_ui_asset':
+      return ''
     case 'plugin_run_action':
       return { ok: true }
     case 'burn_iso_to_drive':
