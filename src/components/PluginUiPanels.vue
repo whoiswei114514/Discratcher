@@ -157,6 +157,12 @@ function formatSlider(c: UiControlSpec, v: number): string {
   return `${v.toFixed(decimals)}${c.unit ?? ''}`
 }
 
+function shouldWrapSegmented(c: UiControlSpec): boolean {
+  const labels = (c.options ?? []).map((o) => pickText(o.label, o.labelZh))
+  const total = labels.reduce((sum, s) => sum + s.length, 0)
+  return total > 10 || labels.some((s) => s.length >= 6)
+}
+
 function isPresetActive(btn: PresetButtonSpec, allControls: UiControlSpec[]): boolean {
   return Object.entries(btn.patch).every(([k, v]) => {
     const raw = props.target[k]
@@ -222,6 +228,7 @@ function isPresetActive(btn: PresetButtonSpec, allControls: UiControlSpec[]): bo
             <UiSegmented
               :model-value="encodeOption(readValue(ctrl))"
               :options="selectOptionsOf(ctrl)"
+              :wrap="shouldWrapSegmented(ctrl)"
               :disabled="disabled"
               @update:model-value="updateField(ctrl.field, decodeOption(ctrl, $event))"
             />
@@ -314,24 +321,50 @@ function isPresetActive(btn: PresetButtonSpec, allControls: UiControlSpec[]): bo
 .plugin-ui-panel {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--oc-space-sm);
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
 }
 .plugin-ui-row,
 .plugin-ui-field {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
+  width: 100%;
+}
+.plugin-ui-field > .row {
+  min-width: 0;
+  align-items: center;
 }
 .plugin-ui-row {
   flex-direction: row;
   align-items: center;
   gap: 8px;
 }
+.plugin-ui-row > .grow,
+.plugin-ui-field > .row > .grow,
+.plugin-ui-heading > .grow {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+.info-tip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  cursor: help;
+}
+.plugin-ui-row :deep(.sw) {
+  flex: none;
+}
 .plugin-ui-heading {
   display: flex;
   flex-direction: row;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   padding-top: 8px;
   margin-top: 4px;
   border-top: 1px solid var(--oc-border-muted);
@@ -344,5 +377,15 @@ function isPresetActive(btn: PresetButtonSpec, allControls: UiControlSpec[]): bo
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
+}
+.plugin-preset-row :deep(.btn) {
+  max-width: 100%;
+  height: auto;
+  min-height: var(--oc-size-md);
+  padding: 4px 10px;
+  white-space: normal;
+  line-height: 1.3;
+  text-align: center;
 }
 </style>

@@ -17,16 +17,16 @@
           <UiSlider :model-value="relief.frames" :label="t('video.frames')" :min="5" :max="MAX_ANIMATION_FRAMES" :step="1" :format="(n) => String(n)" @update:model-value="$emit('relief', { frames: $event })" />
         </UiAdvanced>
       </div>
-      <PluginUiPanels
-        v-if="s.uiPanels.length"
-        :panels="s.uiPanels"
-        slot="animation"
-        :target="(image as unknown as Record<string, unknown>)"
-        @step="$emit('step')"
-        @edit="$emit('edit')"
-        @patch="$emit('patch', $event)"
-      />
     </template>
+    <PluginUiPanels
+      v-if="s.uiPanels.length"
+      :panels="s.uiPanels"
+      slot="animation"
+      :target="(image as unknown as Record<string, unknown>)"
+      @step="$emit('step')"
+      @edit="$emit('edit')"
+      @patch="$emit('patch', $event)"
+    />
   </section>
   <UiButton v-else-if="!spin && images.length < 2" :icon="mdiLayersTripleOutline" :busy="reliefBusy" :data-tooltip="t('depth.hint')" @click="$emit('depth')">{{ t('depth.make') }}</UiButton>
   <UiSegmented v-if="!moving || s.hasPluginCapability('holoSolver')" :model-value="image.colour ? 'colour' : 'mono'" :options="colours" @update:model-value="$emit('colour', $event === 'colour')" />
@@ -119,5 +119,5 @@ const colours = computed(() => [
 </script>
 
 <style scoped>
-.part { display: flex; flex-direction: column; gap: var(--oc-space-md); }
+.part { display: flex; flex-direction: column; gap: var(--oc-space-md); min-width: 0; }
 </style>

@@ -24,7 +24,7 @@
           <span class="mono small muted selectable">
             {{
               bridge?.running
-                ? t('settings.bridgeRunningAt', { port: bridge.port ?? 47821 })
+                ? t('settings.bridgeRunningAt', { url: bridge.bridgeUrl || `http://127.0.0.1:${bridge.port ?? 47821}` })
                 : bridge?.lastError || t('settings.bridgeStopped')
             }}
           </span>

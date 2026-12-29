@@ -66,8 +66,10 @@ const place = computed(() => {
 </script>
 
 <style scoped>
-.sl { display: flex; flex-direction: column; gap: var(--oc-space-2xs); }
-.head { display: flex; justify-content: space-between; }
+.sl { display: flex; flex-direction: column; gap: var(--oc-space-2xs); min-width: 0; width: 100%; }
+.head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--oc-space-xs); min-width: 0; }
+.head > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.head > .mono { flex: none; white-space: nowrap; }
 
 /* The native track is left clear; the rail under it is drawn here so it can swell. */
 .track { position: relative; height: 16px; }

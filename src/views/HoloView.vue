@@ -67,7 +67,7 @@
       <!-- The settings of what is picked, or of the group's own light, beside the disc in edit and preview alike. -->
       <Transition name="fade">
       <HoloSettingsPanel v-if="panelName !== null" :name="panelName" :resets="!ownLightOpen && (!!selectedCrop || !!selectedModel)" @reset="selectedCrop ? cropSettings?.reset() : resetModel()" @close="closePanel">
-        <HoloLightSettings v-if="ownLightOpen" :light="light.group" @edit="beginControlEdit" />
+        <HoloLightSettings v-if="ownLightOpen" :light="light.group" :plugin-target="groupLightingTarget" @step="pushHistory" @edit="beginControlEdit" @patch="patchGroupLighting" />
         <HoloCropSettings v-else-if="selectedCrop" ref="cropSettings" :crop="selectedCrop" @step="pushHistory" @edit="beginControlEdit" @changed="syncPickedCrops" @replace="replaceSelectedMaskImage" />
         <HoloModelSettings v-else-if="selectedModel" v-model:exact="modelExact" v-model:matrix-open="matrixOpen" :models="pickedModels" :neutral="neutralNow" @step="pushHistory" @edit="beginControlEdit" @neutral="setNeutral" />
         <HoloTextSettings v-else-if="selectedImage?.text" :image="selectedImage" :text="selectedImage.text" :outer-mm="radii.outer" :mid-mm="midMm" @step="pushHistory" @edit="beginControlEdit" @draw="changeText" @colour="setPicturesColour" @exposure="setPicturesExposure" />
@@ -1215,6 +1215,12 @@ const lightingTarget = computed<Record<string, unknown>>(() => ({
   distanceMm: light.global.light.value.distanceMm,
 }))
 
+const groupLightingTarget = computed<Record<string, unknown>>(() => ({
+  ...(scene.value as unknown as Record<string, unknown>),
+  lampMm: [...light.group.light.value.lampMm],
+  distanceMm: light.group.light.value.distanceMm,
+}))
+
 function patchSceneLighting(patch: Record<string, unknown>) {
   const raw = scene.value as unknown as Record<string, unknown>
   for (const [k, v] of Object.entries(patch)) {
@@ -1222,6 +1228,22 @@ function patchSceneLighting(patch: Record<string, unknown>) {
       light.global.setLight({ lampMm: [...v] as Vec3 })
     } else if (k === 'distanceMm' && typeof v === 'number' && Number.isFinite(v)) {
       light.global.setDistance(v)
+    } else if (v === undefined || v === null) {
+      delete raw[k]
+    } else {
+      raw[k] = clonePlain(v)
+    }
+  }
+  sceneChanged()
+}
+
+function patchGroupLighting(patch: Record<string, unknown>) {
+  const raw = scene.value as unknown as Record<string, unknown>
+  for (const [k, v] of Object.entries(patch)) {
+    if (k === 'lampMm' && Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+      light.group.setLight({ lampMm: [...v] as Vec3 })
+    } else if (k === 'distanceMm' && typeof v === 'number' && Number.isFinite(v)) {
+      light.group.setDistance(v)
     } else if (v === undefined || v === null) {
       delete raw[k]
     } else {

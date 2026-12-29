@@ -46,13 +46,25 @@ function drag(e: PointerEvent) {
 
 <style scoped>
 /* Kept on the stage: under the toolbar, and clear of the legend and the hints along the bottom. */
-.settings-panel { --at: clamp(var(--oc-space-md) + var(--bar) + 12px, var(--top), 100% - 240px); position: absolute; z-index: 1; top: var(--at); right: clamp(var(--oc-space-md), var(--right), 100% - 280px - var(--oc-space-md)); width: 280px; max-height: calc(100% - var(--at) - 48px); display: flex; flex-direction: column; border-radius: var(--oc-radius-surface); background: var(--oc-bg-glass); box-shadow: var(--oc-glass-edge); backdrop-filter: blur(var(--oc-glass-blur)); }
-/* Seen through while the pointer is elsewhere; whole under it, while a control is held, and while typing or on the keys. */
-.settings-panel { opacity: 0.5; transition: opacity var(--oc-duration) var(--oc-ease); }
-.settings-panel:is(:hover, :active, :has(:focus-visible)) { opacity: 1; }
+.settings-panel {
+  --panel-w: min(320px, calc(100% - 2 * var(--oc-space-md)));
+  --at: clamp(var(--oc-space-md) + var(--bar) + 12px, var(--top), 100% - 240px);
+  position: absolute; z-index: 1; top: var(--at);
+  right: clamp(var(--oc-space-md), var(--right), 100% - var(--panel-w) - var(--oc-space-md));
+  width: var(--panel-w);
+  max-height: calc(100% - var(--at) - 48px);
+  display: flex; flex-direction: column;
+  border-radius: var(--oc-radius-surface);
+  background: var(--oc-bg-glass);
+  box-shadow: var(--oc-glass-edge);
+  backdrop-filter: blur(var(--oc-glass-blur));
+  opacity: 0.84;
+  transition: opacity var(--oc-duration) var(--oc-ease);
+}
+.settings-panel:is(:hover, :active, :focus-within, :has(:focus-visible), :has(.sel.open)) { opacity: 1; }
 header { flex: none; cursor: grab; touch-action: none; user-select: none; padding: var(--oc-space-xs) var(--oc-space-xs) var(--oc-space-xs) var(--oc-space-md); }
 header:active { cursor: grabbing; }
 .name { font-weight: 600; }
-.body { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--oc-space-md); padding: var(--oc-space-2xs) var(--oc-space-md) var(--oc-space-md); }
-.body > :deep(*) { flex: none; }
+.body { min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: var(--oc-space-md); padding: var(--oc-space-2xs) var(--oc-space-md) var(--oc-space-md); }
+.body > :deep(*) { flex: none; min-width: 0; }
 </style>
