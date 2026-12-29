@@ -152,6 +152,23 @@ export interface PluginUiPanelSpec {
 
 export const pluginUiPanels = () => call<PluginUiPanelSpec[]>('plugin_ui_panels')
 
+export interface PluginViewportEditorSpec {
+  pluginId: string
+  pluginName: string
+  pluginNameZh?: string | null
+  priority: number
+  id: string
+  kind: string
+  title?: string | null
+  titleZh?: string | null
+  target: string
+  activeWhen?: Record<string, unknown> | null
+  offsetField?: string | null
+  options?: Record<string, unknown> | null
+}
+
+export const pluginViewportEditors = () => call<PluginViewportEditorSpec[]>('plugin_viewport_editors')
+
 /** A design folder to open. */
 export async function pickDesign(): Promise<string | null> {
   if (mock) return mock.lastDesignDir()

@@ -452,9 +452,40 @@ All five companion plugins are maintained independently under SPDX-compatible li
 
 | Plugin Repository | Hooks Used | Purpose |
 | --- | --- | --- |
-| [`discratcher-holo-solver-plugin`](https://github.com/whoiswei114514/discratcher-holo-solver-plugin) | `holoSolver`, `uiPanels`, `mcp` | Joint multi-frame sequence solver, Uniform & Adaptive Hogel, radial strips, spin solving, optical advisor & headless preview |
+| [`discratcher-holo-solver-plugin`](https://github.com/whoiswei114514/discratcher-holo-solver-plugin) | `holoSolver`, `uiPanels`, `viewportEditors`, `mcp` | Joint multi-frame sequence solver, Uniform & Adaptive Hogel, radial strips, sectors with top-down unfolded editor, spin solving, optical advisor & headless preview |
 | [`discratcher-win-burner-plugin`](https://github.com/whoiswei114514/discratcher-win-burner-plugin) | `burnBackend`, `mcp` | Windows direct-SCSI DVD-R DAO burner (aligned buffers, volume locking, `0x5C` buffer gating, `2,295,104` sector cap) |
 | [`discratcher-calibration-enhancer`](https://github.com/whoiswei114514/discratcher-calibration-enhancer) | `calibrationHook`, `uiPanels`, `customActions`, `mcp` | Toggleable angle correction tuning (`auto`/`force`/`off`, kernel/MAD outlier filter), manual twist & geometry trim, burn safeguards, and retroactive preset refitting |
 | [`discratcher-mcp-plugin`](https://github.com/whoiswei114514/discratcher-mcp-plugin) | `actions.custom`, Local Bridge | Model Context Protocol (MCP) server with zero-merge dynamic discovery of plugin-declared tools, parameters, and resources |
 | [`discratcher-blender-bridge`](https://github.com/whoiswei114514/discratcher-blender-bridge) | `hostApp`, `fileImporters`, `mcp`, Local Bridge | Blender add-on, `.blend` importer & live scene sync |
 | [`discratcher-koikatsu-bridge`](https://github.com/whoiswei114514/discratcher-koikatsu-bridge) | `hostApp`, `mcp`, Local Bridge | Koikatsu Sunshine (`CharaStudio`) BepInEx turntable / sequence export bridge |
+
+---
+
+## 8. Declarative Viewport Editors (`viewportEditors`)
+
+Plugins with the `"viewportEditors"` capability may declare interactive 2D stage editors inside `discratcher-plugin.json` that automatically take over the Edit stage when their `activeWhen` condition matches the selected item:
+
+```json
+"viewportEditors": [
+  {
+    "id": "sector-layout",
+    "kind": "sectorLayout2d",
+    "title": "Sector Layout Editor (Top-Down)",
+    "titleZh": "圆盘扇区俯视展开编辑",
+    "target": "animation",
+    "activeWhen": { "field": "multiplex", "equals": "sectors" },
+    "offsetField": "sectorOffsetDeg",
+    "options": {
+      "allowLinkAll": true,
+      "allowLockX": true,
+      "clampToSector": true,
+      "defaultLinkAll": false,
+      "defaultLockX": false
+    }
+  }
+]
+```
+
+- **`target`**: currently `"animation"` (matches animated `SceneImage` items).
+- **`activeWhen`**: same rule syntax as `uiPanels` `visibleWhen` (`field`, `equals`, `notEquals`, `in`, `all`).
+- **`kind: "sectorLayout2d"`**: renders a top-down HiDPI canvas matching annular sector clipping, aspect-aware `cover` scaling, `offsetField` divider rotation, per-sector drag clamping, `Single` / `Link all` mode toggle, tangent `X`-axis lock (radial `Y`-only adjustment), `Ctrl+Wheel` scaling, `Alt+Wheel` rotation, and quick fallback to the 3D viewport.

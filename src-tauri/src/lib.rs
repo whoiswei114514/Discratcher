@@ -1523,6 +1523,11 @@ async fn plugin_ui_panels(app: AppHandle) -> Result<Vec<plugins::UiPanelInfo>, S
 }
 
 #[tauri::command]
+async fn plugin_viewport_editors(app: AppHandle) -> Result<Vec<plugins::ViewportEditorInfo>, String> {
+    blocking(move || Ok(plugins::list_viewport_editors(&app))).await
+}
+
+#[tauri::command]
 async fn plugin_refresh_status(app: AppHandle, id: String) -> Result<plugins::PluginInfo, String> {
     blocking(move || plugins::refresh_status(&app, &id)).await
 }
@@ -1823,6 +1828,7 @@ pub fn run() {
             bridge_list_sequence_dir,
             plugins_list,
             plugin_ui_panels,
+            plugin_viewport_editors,
             plugin_refresh_status,
             plugin_install_from_url,
             plugin_install_from_path,

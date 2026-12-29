@@ -434,9 +434,40 @@ Discratcher 启动后会写入服务发现文件：`%APPDATA%\dev.popcornboom.di
 
 | 插件仓库 | 使用的扩展接口 | 功能说明 |
 | --- | --- | --- |
-| [`discratcher-holo-solver-plugin`](https://github.com/whoiswei114514/discratcher-holo-solver-plugin) | `holoSolver`、`uiPanels`、`mcp` | 多帧联合求解、Uniform / 自适应 Hogel、径向条纹分区、旋转求解、光学物理顾问与无头渲染预览 |
+| [`discratcher-holo-solver-plugin`](https://github.com/whoiswei114514/discratcher-holo-solver-plugin) | `holoSolver`、`uiPanels`、`viewportEditors`、`mcp` | 多帧联合求解、Uniform / 自适应 Hogel、径向条纹分区、扇区分区俯视展开编辑器、旋转求解、光学物理顾问与无头渲染预览 |
 | [`discratcher-win-burner-plugin`](https://github.com/whoiswei114514/discratcher-win-burner-plugin) | `burnBackend`、`mcp` | Windows 直接 SCSI DVD-R DAO 刻录后端（对齐缓冲区、独占锁卷、`0x5C` 缓冲门控、`2,295,104` 扇区上限） |
 | [`discratcher-calibration-enhancer`](https://github.com/whoiswei114514/discratcher-calibration-enhancer) | `calibrationHook`、`uiPanels`、`customActions`、`mcp` | 标定增强：按需开关角度修正、核宽/异常阶剔除、手动扭曲/几何微调、刻录安全默认值与历史预设回溯重拟合 |
 | [`discratcher-mcp-plugin`](https://github.com/whoiswei114514/discratcher-mcp-plugin) | `actions.custom`、Local Bridge | Model Context Protocol (MCP) 服务端，零合并动态发现插件声明的工具、参数与资源 |
 | [`discratcher-blender-bridge`](https://github.com/whoiswei114514/discratcher-blender-bridge) | `hostApp`、`fileImporters`、`mcp`、Local Bridge | Blender 插件集成、`.blend` 文件直接导入与实时场景同步 |
 | [`discratcher-koikatsu-bridge`](https://github.com/whoiswei114514/discratcher-koikatsu-bridge) | `hostApp`、`mcp`、Local Bridge | 恋活 Sunshine（`CharaStudio`）BepInEx 扩展，一键导出转盘与帧序列 |
+
+---
+
+## 8. 声明式视口编辑器（`viewportEditors`）
+
+声明 `"viewportEditors"` 能力的插件可在 `discratcher-plugin.json` 中注册交互式 2D 舞台编辑器，当当前选中对象满足 `activeWhen` 条件时自动接管编辑视口：
+
+```json
+"viewportEditors": [
+  {
+    "id": "sector-layout",
+    "kind": "sectorLayout2d",
+    "title": "Sector Layout Editor (Top-Down)",
+    "titleZh": "圆盘扇区俯视展开编辑",
+    "target": "animation",
+    "activeWhen": { "field": "multiplex", "equals": "sectors" },
+    "offsetField": "sectorOffsetDeg",
+    "options": {
+      "allowLinkAll": true,
+      "allowLockX": true,
+      "clampToSector": true,
+      "defaultLinkAll": false,
+      "defaultLockX": false
+    }
+  }
+]
+```
+
+- **`target`**：当前支持 `"animation"`（匹配多帧动画 `SceneImage`）。
+- **`activeWhen`**：复用 `uiPanels` 的 `visibleWhen` 规则语法（`field`、`equals`、`notEquals`、`in`、`all`）。
+- **`kind: "sectorLayout2d"`**：渲染俯视 HiDPI 画布，与求解器严格对齐环形扇区裁切、长宽比 `cover` 满铺缩放与 `offsetField` 起始偏移角，支持单张扇区边界内拖拽、单张/联动全部切换、锁定切向 `X` 轴仅调径向 `Y` 轴、`Ctrl+滚轮` 缩放、`Alt+滚轮` 旋转及一键切回 3D 视角。

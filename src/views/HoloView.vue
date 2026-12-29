@@ -102,6 +102,7 @@
       <Transition name="stage">
       <div v-show="shownTab === 'edit'" class="stage-body" data-tutorial="holo.viewport">
         <HoloViewport3D
+          v-show="!showingViewportEditor"
           ref="viewportRef"
           :objects="drawnModels"
           :positions="scene.positions"
@@ -134,15 +135,34 @@
           @transform-start="pushHistory"
           @transform-change="onTransformChange"
         />
+        <PluginViewportEditor
+          v-if="showingViewportEditor && selectedImage && activeViewportEditor"
+          :spec="activeViewportEditor"
+          :image="selectedImage"
+          :position="position"
+          :selected-frame="selectedFrame"
+          :thumbnails="thumbnails"
+          :inner-radius-mm="radii.inner"
+          :data-outer-mm="ring.dataSummary.value?.outerMm"
+          :outer-radius-mm="radii.outer"
+          :lamp-mm="editedLight.light.value.lampMm"
+          :panel-open="panelName !== null"
+          @step="pushHistory"
+          @select-frame="onViewportSelectFrame"
+          @bypass="viewportEditorBypassed = true"
+        />
         <div v-if="dropHover" class="drop-scrim">
           <UiIcon :path="mdiFilePlusOutline" :size="28" />
           <span>{{ t('holo.dropHint') }}</span>
         </div>
         <div v-if="!hasItems && !loadingMesh && !opening && !dropHover" class="hint">{{ t('holo.dropHint') }}</div>
-        <div class="float left small muted gestures edit-gestures">
+        <div v-if="!showingViewportEditor" class="float left small muted gestures edit-gestures">
           <span v-for="g in EDIT_GESTURES" :key="g.text" class="gesture"><UiIcon :path="g.icon" :size="16" />{{ t(g.text) }}</span>
+          <UiButton v-if="activeViewportEditor && viewportEditorBypassed" variant="ghost" @click="viewportEditorBypassed = false">
+            {{ locale.toLowerCase().startsWith('zh') ? (activeViewportEditor.titleZh || activeViewportEditor.title || '返回展开视图') : (activeViewportEditor.title || activeViewportEditor.titleZh || 'Back to unfolded view') }}
+          </UiButton>
         </div>
-        <HoloLegend v-if="zones !== 'crop' || isCropped" class="float" :zones="zones" />
+        <HoloLegend v-if="!showingViewportEditor && (zones !== 'crop' || isCropped)" class="float" :zones="zones" />
       </div>
       </Transition>
 
@@ -226,6 +246,7 @@ import HoloStart from '../components/HoloStart.vue'
 import HoloTextSettings from '../components/HoloTextSettings.vue'
 import HoloTitle from '../components/HoloTitle.vue'
 import HoloViewport3D, { type DiscThing, type GizmoMode } from '../components/HoloViewport3D.vue'
+import PluginViewportEditor from '../components/PluginViewportEditor.vue'
 import UiAccordion from '../components/UiAccordion.vue'
 import UiAdvanced from '../components/UiAdvanced.vue'
 import UiButton from '../components/UiButton.vue'
@@ -309,7 +330,7 @@ import {
 } from '../holo/scene'
 import { hasActiveCrop } from '../holo/cropGlsl'
 import { issueOf, mediaOf, sizeCm } from '../catalog'
-import { t } from '../i18n'
+import { locale, t } from '../i18n'
 import { notifyError, notifySuccess } from '../notices'
 import { useProcess, type BurnPlan, type DiscPicture, type StepContext, type ViewingSetup } from '../stores/process'
 import { COMPOSE_SECONDS } from '../etaModel'
@@ -1200,6 +1221,51 @@ const selectedImageZonesSpin = computed<boolean | undefined>(() => {
   const raw = (img as unknown as Record<string, unknown>).spin
   return raw === true ? true : undefined
 })
+
+function evalActiveWhen(rule: Record<string, unknown> | null | undefined, target: Record<string, unknown>): boolean {
+  if (!rule) return true
+  const all = rule.all
+  if (Array.isArray(all) && all.length > 0) {
+    return all.every((sub) => evalActiveWhen(sub as Record<string, unknown>, target))
+  }
+  const field = typeof rule.field === 'string' ? rule.field : ''
+  if (!field) return true
+  const cur = target[field]
+  if ('equals' in rule && cur !== rule.equals) return false
+  if ('notEquals' in rule && cur === rule.notEquals) return false
+  if (Array.isArray(rule.in) && !rule.in.includes(cur)) return false
+  return true
+}
+
+const activeViewportEditor = computed(() => {
+  const img = selectedImage.value
+  if (!img || !isAnimation(img)) return null
+  const raw = img as unknown as Record<string, unknown>
+  return (
+    s.viewportEditors.find(
+      (ed) => ed.target === 'animation' && evalActiveWhen(ed.activeWhen, raw),
+    ) ?? null
+  )
+})
+
+const viewportEditorBypassed = ref(false)
+watch(
+  () => [activeViewportEditor.value?.pluginId ?? '', activeViewportEditor.value?.id ?? '', selectedImage.value?.id ?? ''].join('|'),
+  () => {
+    viewportEditorBypassed.value = false
+  },
+)
+
+const showingViewportEditor = computed(
+  () => !rendering.value && !!activeViewportEditor.value && !viewportEditorBypassed.value,
+)
+
+function onViewportSelectFrame(k: number | null) {
+  const img = selectedImage.value
+  if (!img) return
+  if (k === null) selectFrame(img.id, null)
+  else pickFrame(img, k)
+}
 
 const sceneEyeOffset = computed<[number, number] | undefined>(() => {
   const raw = (scene.value as unknown as Record<string, unknown>).eyeOffsetMm

@@ -183,6 +183,46 @@ fn default_priority() -> i32 {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct PluginViewportEditorSpec {
+    pub id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub title_zh: Option<String>,
+    #[serde(default = "default_viewport_target")]
+    pub target: String,
+    #[serde(default)]
+    pub active_when: Option<Value>,
+    #[serde(default)]
+    pub offset_field: Option<String>,
+    #[serde(default)]
+    pub options: Option<Value>,
+}
+
+fn default_viewport_target() -> String {
+    "animation".to_string()
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewportEditorInfo {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub plugin_name_zh: Option<String>,
+    pub priority: i32,
+    pub id: String,
+    pub kind: String,
+    pub title: Option<String>,
+    pub title_zh: Option<String>,
+    pub target: String,
+    pub active_when: Option<Value>,
+    pub offset_field: Option<String>,
+    pub options: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct PluginUiPanelSpec {
     pub slot: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -216,6 +256,46 @@ pub struct UiPanelInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collapsible_in_slots: Vec<String>,
     pub controls: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginViewportEditorSpec {
+    pub id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub title_zh: Option<String>,
+    #[serde(default = "default_viewport_target")]
+    pub target: String,
+    #[serde(default)]
+    pub active_when: Option<Value>,
+    #[serde(default)]
+    pub offset_field: Option<String>,
+    #[serde(default)]
+    pub options: Option<Value>,
+}
+
+fn default_viewport_target() -> String {
+    "animation".to_string()
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewportEditorInfo {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub plugin_name_zh: Option<String>,
+    pub priority: i32,
+    pub id: String,
+    pub kind: String,
+    pub title: Option<String>,
+    pub title_zh: Option<String>,
+    pub target: String,
+    pub active_when: Option<Value>,
+    pub offset_field: Option<String>,
+    pub options: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -256,6 +336,8 @@ pub struct PluginManifest {
     pub calibration_hook: Option<PluginCalibrationHookSpec>,
     #[serde(default)]
     pub ui_panels: Vec<PluginUiPanelSpec>,
+    #[serde(default)]
+    pub viewport_editors: Vec<PluginViewportEditorSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<Value>,
 }
@@ -2214,6 +2296,54 @@ pub fn list_ui_panels(app: &AppHandle) -> Vec<UiPanelInfo> {
             .cmp(&a.priority)
             .then_with(|| a.plugin_id.cmp(&b.plugin_id))
             .then_with(|| a.slot.cmp(&b.slot))
+    });
+    out
+}
+
+pub fn list_viewport_editors(app: &AppHandle) -> Vec<ViewportEditorInfo> {
+    let os = current_os();
+    let state = read_state(app);
+    let mut out = Vec::new();
+    for (_, manifest) in read_installed_manifests(app) {
+        let enabled = state
+            .plugins
+            .get(&manifest.id)
+            .map(|e| e.enabled)
+            .unwrap_or(true);
+        if !enabled || !is_platform_supported(&manifest, os) {
+            continue;
+        }
+        let prio = [
+            manifest.holo_solver.as_ref().map(|s| s.priority),
+            manifest.burn_backend.as_ref().map(|s| s.priority),
+            manifest.calibration_hook.as_ref().map(|s| s.priority),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(50);
+        for ed in manifest.viewport_editors {
+            out.push(ViewportEditorInfo {
+                plugin_id: manifest.id.clone(),
+                plugin_name: manifest.name.clone(),
+                plugin_name_zh: manifest.name_zh.clone(),
+                priority: prio,
+                id: ed.id,
+                kind: ed.kind,
+                title: ed.title,
+                title_zh: ed.title_zh,
+                target: ed.target,
+                active_when: ed.active_when,
+                offset_field: ed.offset_field,
+                options: ed.options,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.plugin_id.cmp(&b.plugin_id))
+            .then_with(|| a.id.cmp(&b.id))
     });
     out
 }

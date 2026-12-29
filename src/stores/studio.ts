@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
-import { call, CANCELLED, loadIndex, loadPreset, pluginUiPanels, type PluginUiPanelSpec } from '../api'
+import { call, CANCELLED, loadIndex, loadPreset, pluginUiPanels, pluginViewportEditors, type PluginUiPanelSpec, type PluginViewportEditorSpec } from '../api'
 import { cachedIndex, calibrationsFor, normalizeCode, type CatalogEntry } from '../catalog'
 import { captureDrive, captureJob, recordDiag, recordFailure } from '../diag'
 import { midMismatch } from '../disc'
@@ -176,13 +176,15 @@ export const useStudio = defineStore('studio', () => {
   const pendingBridgeImports = ref<BridgeImportPayload[]>([])
   const pendingSceneCommands = ref<BridgeSceneCommand[]>([])
   const uiPanels = ref<PluginUiPanelSpec[]>([])
+  const viewportEditors = ref<PluginViewportEditorSpec[]>([])
   const pluginCapabilities = ref<string[]>([])
 
   async function refreshPlugins() {
     try {
-      const [list, panels] = await Promise.all([
+      const [list, panels, editors] = await Promise.all([
         call<{ enabled: boolean; platformSupported: boolean; manifest?: { capabilities?: string[] } }[]>('plugins_list', { refreshStatus: false }),
         pluginUiPanels(),
+        pluginViewportEditors(),
       ])
       const caps = new Set<string>()
       for (const p of list ?? []) {
@@ -192,6 +194,7 @@ export const useStudio = defineStore('studio', () => {
       }
       pluginCapabilities.value = [...caps]
       uiPanels.value = panels ?? []
+      viewportEditors.value = editors ?? []
     } catch {
       /* ignore plugin refresh errors in mock/startup */
     }
@@ -453,5 +456,5 @@ export const useStudio = defineStore('studio', () => {
     }
   }
 
-  return { fitting, view, drives, driveStuck, driveBusy, presets, driveKey, presetId, drive, preset, config, designLocation, error, job, holo, calibration, canBack, back, pendingCode, discPreview, thanksOpen, codeFocus, severalDrives, chooseDrive, pendingBridgeImports, pendingSceneCommands, uiPanels, pluginCapabilities, refreshPlugins, hasPluginCapability, keyOf, refreshDrives, refreshPresets, download, eject, markBurned, run }
+  return { fitting, view, drives, driveStuck, driveBusy, presets, driveKey, presetId, drive, preset, config, designLocation, error, job, holo, calibration, canBack, back, pendingCode, discPreview, thanksOpen, codeFocus, severalDrives, chooseDrive, pendingBridgeImports, pendingSceneCommands, uiPanels, viewportEditors, pluginCapabilities, refreshPlugins, hasPluginCapability, keyOf, refreshDrives, refreshPresets, download, eject, markBurned, run }
 })

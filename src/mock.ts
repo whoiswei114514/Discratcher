@@ -392,6 +392,7 @@ export async function call(cmd: string, a: Record<string, any>): Promise<unknown
     case 'bridge_list_sequence_dir': return []
     case 'plugins_list':
     case 'plugin_ui_panels':
+    case 'plugin_viewport_editors':
     case 'plugin_file_importers':
       return []
     case 'plugin_run_action':
