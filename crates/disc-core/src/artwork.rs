@@ -153,23 +153,57 @@ impl Picture {
             return Err("图像是空的".into());
         }
         let img = match max_edge {
-            Some(m) if w.max(h) > m => img.resize(m, m, FilterType::Triangle),
+            Some(m) if w.max(h) > m => {
+                let resized = img.resize(m, m, FilterType::Triangle);
+                drop(img);
+                resized
+            }
             _ => img,
         };
-        Ok(Self::from_rgba(&img.to_rgba8()))
+        Ok(Self::from_dynamic(&img))
     }
 
-    fn from_rgba(rgba: &image::RgbaImage) -> Self {
-        let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+    fn from_dynamic(img: &image::DynamicImage) -> Self {
+        let (w, h) = (img.width() as usize, img.height() as usize);
         let mut luma = Vec::with_capacity(w * h);
         let mut rgb = Vec::with_capacity(w * h);
         let mut alpha = Vec::with_capacity(w * h);
-        for p in rgba.pixels() {
-            let [r, g, b, a] = p.0;
+        let mut push = |[r, g, b, a]: [u8; 4]| {
             // A fully clear pixel has no colour of its own; light keeps its edge from darkening.
             luma.push(if a == 0 { 255 } else { (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32).round() as u8 });
             rgb.push(if a == 0 { [255, 255, 255] } else { [r, g, b] });
             alpha.push(a);
+        };
+        match img {
+            image::DynamicImage::ImageRgb8(buf) => {
+                for p in buf.pixels() {
+                    push([p.0[0], p.0[1], p.0[2], 255]);
+                }
+            }
+            image::DynamicImage::ImageRgba8(buf) => {
+                for p in buf.pixels() {
+                    push(p.0);
+                }
+            }
+            image::DynamicImage::ImageLuma8(buf) => {
+                for p in buf.pixels() {
+                    let y = p.0[0];
+                    push([y, y, y, 255]);
+                }
+            }
+            image::DynamicImage::ImageLumaA8(buf) => {
+                for p in buf.pixels() {
+                    let [y, a] = p.0;
+                    push([y, y, y, a]);
+                }
+            }
+            other => {
+                for y in 0..h {
+                    for x in 0..w {
+                        push(other.get_pixel(x as u32, y as u32).0);
+                    }
+                }
+            }
         }
         Self { width: w, height: h, luma, rgb, alpha }
     }
@@ -582,26 +616,63 @@ pub struct ArtworkAnalysis {
 
 pub const INVERT_SUGGEST_RATIO: f64 = 0.35;
 
+fn scan_luma(img: &image::DynamicImage) -> (u64, bool, u32) {
+    let mut dark = 0u64;
+    let mut has_alpha = false;
+    let mut max_run = 0u32;
+    let mut step = |x: u32, rgba: [u8; 4], run: &mut u32| {
+        if x == 0 {
+            *run = 0;
+        }
+        if rgba[3] < 250 {
+            has_alpha = true;
+        }
+        let y = composite_luma(rgba);
+        dark += (y < 128) as u64;
+        *run = if y < 16 { *run + 1 } else { 0 };
+        max_run = max_run.max(*run);
+    };
+    let mut run = 0u32;
+    match img {
+        image::DynamicImage::ImageRgb8(buf) => {
+            for (x, _, p) in buf.enumerate_pixels() {
+                step(x, [p.0[0], p.0[1], p.0[2], 255], &mut run);
+            }
+        }
+        image::DynamicImage::ImageRgba8(buf) => {
+            for (x, _, p) in buf.enumerate_pixels() {
+                step(x, p.0, &mut run);
+            }
+        }
+        image::DynamicImage::ImageLuma8(buf) => {
+            for (x, _, p) in buf.enumerate_pixels() {
+                let y = p.0[0];
+                step(x, [y, y, y, 255], &mut run);
+            }
+        }
+        image::DynamicImage::ImageLumaA8(buf) => {
+            for (x, _, p) in buf.enumerate_pixels() {
+                let [y, a] = p.0;
+                step(x, [y, y, y, a], &mut run);
+            }
+        }
+        other => {
+            let (w, h) = other.dimensions();
+            for y in 0..h {
+                run = 0;
+                for x in 0..w {
+                    step(x, other.get_pixel(x, y).0, &mut run);
+                }
+            }
+        }
+    }
+    (dark, has_alpha, max_run)
+}
+
 pub fn analyze(path: &Path) -> Result<ArtworkAnalysis, String> {
     let img = open_image(path)?;
     let (width, height) = img.dimensions();
-    let rgba = img.to_rgba8();
-    let mut dark = 0u64;
-    let mut has_alpha = false;
-    let mut run = 0u32;
-    let mut max_run = 0u32;
-    for (x, _, p) in rgba.enumerate_pixels() {
-        if x == 0 {
-            run = 0;
-        }
-        if p.0[3] < 250 {
-            has_alpha = true;
-        }
-        let y = composite_luma(p.0);
-        dark += (y < 128) as u64;
-        run = if y < 16 { run + 1 } else { 0 };
-        max_run = max_run.max(run);
-    }
+    let (dark, has_alpha, max_run) = scan_luma(&img);
     let dark_ratio = dark as f64 / (width as u64 * height as u64).max(1) as f64;
     let encode = |kind: &str, bytes: &[u8]| format!("data:image/{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
     // Only ever smaller: a small picture kept as it is, so pixel art is not smeared by the scaling.
@@ -632,7 +703,13 @@ fn plain_jpeg(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn png_thumbnail(img: image::DynamicImage, small: bool) -> Result<Vec<u8>, String> {
-    let thumb = if small { img } else { img.thumbnail(1024, 1024) }.to_rgba8();
+    let thumb = if small {
+        img.into_rgba8()
+    } else {
+        let scaled = img.thumbnail(1024, 1024);
+        drop(img);
+        scaled.into_rgba8()
+    };
     let mut buf = Vec::new();
     thumb
         .write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)
@@ -918,6 +995,88 @@ pub(crate) mod tests {
         let inv = Composition::load(std::slice::from_ref(&l), None).unwrap();
         assert_eq!(inv.sample_rgb_covered(-0.15, 0.0), Some([0.0, 255.0, 255.0]));
         assert_eq!(inv.sample_rgb_covered(0.15, 0.0), Some([255.0, 255.0, 0.0]));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn analyze_and_load_handle_all_pixel_formats_without_rgba_copy() {
+        let d = tmp("formats");
+
+        // Rgb8: left 3 pixels black, right 1 white (4x2).
+        let rgb_p = d.join("rgb8.png");
+        image::RgbImage::from_fn(4, 2, |x, _| if x < 3 { image::Rgb([0, 0, 0]) } else { image::Rgb([255, 255, 255]) })
+            .save(&rgb_p)
+            .unwrap();
+        let a = analyze(&rgb_p).unwrap();
+        assert_eq!((a.width, a.height, a.has_alpha, a.max_black_run_px), (4, 2, false, 3));
+        assert!((a.dark_ratio - 0.75).abs() < 1e-9);
+        assert!(!a.thumbnail.is_empty());
+        let pic = Picture::load(&rgb_p, None).unwrap();
+        assert_eq!((pic.width, pic.height, pic.luma[0], pic.luma[3], pic.alpha[0]), (4, 2, 0, 255, 255));
+        assert_eq!((pic.rgb[0], pic.rgb[3]), ([0, 0, 0], [255, 255, 255]));
+
+        // Rgba8: (0,0) transparent black -> composites white, (1,0) opaque black, (2,0) opaque white, (3,0) translucent black (a=128).
+        let rgba_p = write_png(&d, "rgba8.png", 4, 1, |x, _| match x {
+            0 => [0, 0, 0, 0],
+            1 => [0, 0, 0, 255],
+            2 => [255, 255, 255, 255],
+            _ => [0, 0, 0, 128],
+        });
+        let a = analyze(&rgba_p).unwrap();
+        assert_eq!((a.width, a.height, a.has_alpha, a.max_black_run_px), (4, 1, true, 1));
+        assert!((a.dark_ratio - 0.5).abs() < 1e-9); // x=1 (0) and x=3 (127) < 128
+        assert!(!a.thumbnail.is_empty());
+        let pic = Picture::load(&rgba_p, None).unwrap();
+        assert_eq!((pic.luma[0], pic.rgb[0], pic.alpha[0]), (255, [255, 255, 255], 0));
+        assert_eq!((pic.luma[1], pic.rgb[1], pic.alpha[1]), (0, [0, 0, 0], 255));
+        assert_eq!((pic.luma[3], pic.rgb[3], pic.alpha[3]), (0, [0, 0, 0], 128));
+
+        // Luma8: left 2 black, right 2 white (4x1).
+        let luma_p = d.join("luma8.png");
+        image::GrayImage::from_fn(4, 1, |x, _| if x < 2 { image::Luma([0]) } else { image::Luma([255]) })
+            .save(&luma_p)
+            .unwrap();
+        let a = analyze(&luma_p).unwrap();
+        assert_eq!((a.width, a.height, a.has_alpha, a.max_black_run_px), (4, 1, false, 2));
+        assert!((a.dark_ratio - 0.5).abs() < 1e-9);
+        assert!(!a.thumbnail.is_empty());
+        let pic = Picture::load(&luma_p, None).unwrap();
+        assert_eq!((pic.luma[0], pic.rgb[0], pic.alpha[0], pic.luma[3]), (0, [0, 0, 0], 255, 255));
+
+        // LumaA8: (0,0) clear black, (1,0) opaque black, (2,0) opaque grey 200, (3,0) opaque white.
+        let lumaa_p = d.join("lumaa8.png");
+        image::GrayAlphaImage::from_fn(4, 1, |x, _| match x {
+            0 => image::LumaA([0, 0]),
+            1 => image::LumaA([0, 255]),
+            2 => image::LumaA([200, 255]),
+            _ => image::LumaA([255, 255]),
+        })
+        .save(&lumaa_p)
+        .unwrap();
+        let a = analyze(&lumaa_p).unwrap();
+        assert_eq!((a.width, a.height, a.has_alpha, a.max_black_run_px), (4, 1, true, 1));
+        assert!((a.dark_ratio - 0.25).abs() < 1e-9);
+        assert!(!a.thumbnail.is_empty());
+        let pic = Picture::load(&lumaa_p, None).unwrap();
+        assert_eq!((pic.luma[0], pic.rgb[0], pic.alpha[0]), (255, [255, 255, 255], 0));
+        assert_eq!((pic.luma[1], pic.rgb[1], pic.alpha[1]), (0, [0, 0, 0], 255));
+        assert_eq!((pic.luma[2], pic.rgb[2], pic.alpha[2]), (200, [200, 200, 200], 255));
+
+        // Rgb16 (fallback branch): left 2 black, right 2 white (4x2).
+        let rgb16_p = d.join("rgb16.png");
+        image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_fn(4, 2, |x, _| {
+            if x < 2 { image::Rgb([0, 0, 0]) } else { image::Rgb([65535, 65535, 65535]) }
+        })
+        .save(&rgb16_p)
+        .unwrap();
+        let a = analyze(&rgb16_p).unwrap();
+        assert_eq!((a.width, a.height, a.has_alpha, a.max_black_run_px), (4, 2, false, 2));
+        assert!((a.dark_ratio - 0.5).abs() < 1e-9);
+        assert!(!a.thumbnail.is_empty());
+        let pic = Picture::load(&rgb16_p, None).unwrap();
+        assert_eq!((pic.width, pic.height, pic.luma[0], pic.luma[2], pic.alpha[0]), (4, 2, 0, 255, 255));
+        assert_eq!((pic.rgb[0], pic.rgb[2]), ([0, 0, 0], [255, 255, 255]));
+
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -901,9 +901,23 @@ watch(() => allImagePaths.value.join('\n'), async (joined) => {
   }
 }, { immediate: true })
 
+const IMAGE_READ_CONCURRENCY = 2
+async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++
+      out[i] = await fn(items[i], i)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return out
+}
+
 /** Read these picture files, keeping their thumbnails. */
 async function readPictures(files: string[]): Promise<ArtworkAnalysis[]> {
-  const read = await Promise.all(files.map((f) => call<ArtworkAnalysis>('analyze_artwork', { imagePath: f })))
+  const read = await mapLimit(files, IMAGE_READ_CONCURRENCY, (f) => call<ArtworkAnalysis>('analyze_artwork', { imagePath: f }))
   files.forEach((f, k) => (pictures.value[f] = read[k]))
   return read
 }
@@ -1879,7 +1893,7 @@ async function applyLoadedScene(loaded: HoloScene, dir: string | null) {
   if (loading.value) loading.value = { done: 1, total: 2 + new Set(models.map((o) => o.path)).size + paths.length }
   const [missing] = await Promise.all([
     ensureMeshesLoaded(models, stepDone),
-    ...paths.map((path) => call<ArtworkAnalysis>('analyze_artwork', { imagePath: path }).then((a) => { read[path] = a }, () => { unread.push(path) }).then(stepDone)),
+    mapLimit(paths, IMAGE_READ_CONCURRENCY, (path) => call<ArtworkAnalysis>('analyze_artwork', { imagePath: path }).then((a) => { read[path] = a }, () => { unread.push(path) }).then(stepDone)),
   ])
   missing.push(...unread)
   pictures.value = { ...pictures.value, ...read }
@@ -2186,12 +2200,14 @@ async function addAnimationFrames(
     const first = frames[0]
     const a0 = optsArg?.firstAnalysis ?? pictures.value[first] ?? (await call<ArtworkAnalysis>('analyze_artwork', { imagePath: first }))
     pictures.value[first] = a0
-    const tailReads = await Promise.all(
-      frames.slice(1).map(async (f) => {
+    const tailReads = await mapLimit(
+      frames.slice(1),
+      IMAGE_READ_CONCURRENCY,
+      async (f) => {
         const a = pictures.value[f] ?? (await call<ArtworkAnalysis>('analyze_artwork', { imagePath: f }))
         pictures.value[f] = a
         return { path: f, a }
-      }),
+      },
     )
     pushHistory()
     const fill = !position.value.items.some(isPicture)
@@ -2388,12 +2404,14 @@ async function handleBridgeImport(payload: BridgeImportPayload) {
       try {
         const oldRows = frameRows(linked.item)
         const oldPaths = oldRows.map((r) => r.path)
-        const analyses = await Promise.all(
-          frames.map(async (f, idx) => {
+        const analyses = await mapLimit(
+          frames,
+          IMAGE_READ_CONCURRENCY,
+          async (f, idx) => {
             const a = (idx === 0 ? analysisPayload : undefined) ?? pictures.value[f] ?? (await call<ArtworkAnalysis>('analyze_artwork', { imagePath: f }))
             pictures.value[f] = a
             return { path: f, a }
-          }),
+          },
         )
         const fallbackTemplate = oldRows[0] ?? makeLayer(frames[0], analyses[0].a, !position.value.items.some(isPicture))
         const nextRows: Layer[] = analyses.map(({ path, a }, idx) => {
@@ -3119,7 +3137,7 @@ const assistant: AiDesigner = {
   readFiles: async (sc) => {
     const missing = await ensureMeshesLoaded(allModels(sc))
     const unread = [...new Set(filesIn(sc.positions).pictures.map((f) => f.path))].filter((path) => !pictures.value[path])
-    await Promise.all(unread.map((path) => readPictures([path]).catch(() => missing.push(path))))
+    await mapLimit(unread, IMAGE_READ_CONCURRENCY, (path) => readPictures([path]).catch(() => missing.push(path)))
     return missing
   },
   replace: (next) => {
