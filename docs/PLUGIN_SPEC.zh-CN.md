@@ -252,7 +252,7 @@ Discratcher 挑选已启用且匹配当前系统（支持 `platforms` 过滤）�
   - `"vec2"`（`[number, number]`，渲染为 X / Y 双滑块）
   - `"presetButtons"`（`buttons: [{ id, label, labelZh?, patch: {...} }]`）
 - **条件显示 `visibleWhen`**：
-  - `"visibleWhen": { "field": "<key>", "equals"?: ..., "notEquals"?: ..., "in"?: [...], "all"?: [...] }` 基于当前对象/场景/选项值（若未定义则取该控件 `default`）进行显隐判断；`all` 支持复合 AND 条件。
+  - `"visibleWhen": { "field": "<key>", "equals"?: ..., "notEquals"?: ..., "in"?: [...], "all"?: [...], "any"?: [...], "not"?: {...} }` 基于当前对象/场景/选项值（若未定义则取该控件 `default`）进行显隐判断；`all` 支持复合 AND，`any` 支持 OR，`not` 支持逻辑取反。
 
 ### C2. `calibrationHook`（标定前后处理扩展）
 

@@ -252,7 +252,7 @@ Any enabled plugin can inject controls into Discratcher's Holo Designer UI slots
   - `"vec2"` (`[number, number]`, renders X / Y sliders)
   - `"presetButtons"` (`buttons: [{ id, label, labelZh?, patch: {...} }]`)
 - **Conditional visibility**:
-  - `"visibleWhen": { "field": "<key>", "equals"?: ..., "notEquals"?: ..., "in"?: [...], "all"?: [...] }` evaluates against the live item/scene/option value or that control's `default`. `all` combines nested rules with logical AND.
+  - `"visibleWhen": { "field": "<key>", "equals"?: ..., "notEquals"?: ..., "in"?: [...], "all"?: [...], "any"?: [...], "not"?: {...} }` evaluates against the live item/scene/option value or that control's `default`. `all` combines nested rules with logical AND, `any` with logical OR, and `not` negates a nested rule.
 
 ### C2. `calibrationHook` (Pre-Burn & Post-Measure Calibration Extension)
 

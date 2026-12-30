@@ -31,6 +31,8 @@ interface VisibleWhenRule {
   notEquals?: unknown
   in?: unknown[]
   all?: VisibleWhenRule[]
+  any?: VisibleWhenRule[]
+  not?: VisibleWhenRule
 }
 
 interface UiControlSpec {
@@ -92,8 +94,14 @@ function defaultOfField(allControls: UiControlSpec[], field: string): unknown {
 }
 
 function evalRule(rule: VisibleWhenRule, allControls: UiControlSpec[]): boolean {
-  if (Array.isArray(rule.all) && rule.all.length > 0) {
-    return rule.all.every((sub) => evalRule(sub, allControls))
+  if (Array.isArray(rule.all) && rule.all.length > 0 && !rule.all.every((sub) => evalRule(sub, allControls))) {
+    return false
+  }
+  if (Array.isArray(rule.any) && rule.any.length > 0 && !rule.any.some((sub) => evalRule(sub, allControls))) {
+    return false
+  }
+  if (rule.not && evalRule(rule.not, allControls)) {
+    return false
   }
   if (!rule.field) return true
   const raw = props.target[rule.field]

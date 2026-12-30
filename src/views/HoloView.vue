@@ -152,6 +152,11 @@
           @patch="patchSelectedPictures"
           @bypass="viewportEditorBypassed = true"
         />
+        <div v-if="!showingViewportEditor && activeViewportEditor && viewportEditorBypassed" class="viewport-return">
+          <UiButton variant="solid" @click="viewportEditorBypassed = false">
+            {{ locale.toLowerCase().startsWith('zh') ? `返回${activeViewportEditor.titleZh || activeViewportEditor.title || '展开视图'}` : `Back to ${activeViewportEditor.title || activeViewportEditor.titleZh || 'unfolded view'}` }}
+          </UiButton>
+        </div>
         <div v-if="dropHover" class="drop-scrim">
           <UiIcon :path="mdiFilePlusOutline" :size="28" />
           <span>{{ t('holo.dropHint') }}</span>
@@ -159,9 +164,6 @@
         <div v-if="!hasItems && !loadingMesh && !opening && !dropHover" class="hint">{{ t('holo.dropHint') }}</div>
         <div v-if="!showingViewportEditor" class="float left small muted gestures edit-gestures">
           <span v-for="g in EDIT_GESTURES" :key="g.text" class="gesture"><UiIcon :path="g.icon" :size="16" />{{ t(g.text) }}</span>
-          <UiButton v-if="activeViewportEditor && viewportEditorBypassed" variant="ghost" @click="viewportEditorBypassed = false">
-            {{ locale.toLowerCase().startsWith('zh') ? (activeViewportEditor.titleZh || activeViewportEditor.title || '返回展开视图') : (activeViewportEditor.title || activeViewportEditor.titleZh || 'Back to unfolded view') }}
-          </UiButton>
         </div>
         <HoloLegend v-if="!showingViewportEditor && (zones !== 'crop' || isCropped)" class="float" :zones="zones" />
       </div>
@@ -1240,8 +1242,15 @@ const selectedImageZonesSpin = computed<boolean | undefined>(() => {
 function evalActiveWhen(rule: Record<string, unknown> | null | undefined, target: Record<string, unknown>): boolean {
   if (!rule) return true
   const all = rule.all
-  if (Array.isArray(all) && all.length > 0) {
-    return all.every((sub) => evalActiveWhen(sub as Record<string, unknown>, target))
+  if (Array.isArray(all) && all.length > 0 && !all.every((sub) => evalActiveWhen(sub as Record<string, unknown>, target))) {
+    return false
+  }
+  const any = rule.any
+  if (Array.isArray(any) && any.length > 0 && !any.some((sub) => evalActiveWhen(sub as Record<string, unknown>, target))) {
+    return false
+  }
+  if (rule.not && typeof rule.not === 'object' && evalActiveWhen(rule.not as Record<string, unknown>, target)) {
+    return false
   }
   const field = typeof rule.field === 'string' ? rule.field : ''
   if (!field) return true
@@ -3390,4 +3399,5 @@ onBeforeUnmount(() => {
 /* Beside the axes in the corner. */
 .float.left.edit-gestures { left: 96px; flex-wrap: wrap; max-width: calc(100% - 96px - 260px); }
 .gesture { display: inline-flex; align-items: center; gap: var(--oc-space-2xs); }
+.viewport-return { position: absolute; left: 50%; bottom: calc(var(--oc-space-lg) + 28px); transform: translateX(-50%); z-index: 2; pointer-events: auto; }
 </style>
