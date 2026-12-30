@@ -3259,13 +3259,21 @@ watch(tab, async (to) => {
   const turn = lookTurn.value - position.value.phiDeg
   const view = viewportRef.value
   if (to === 'preview') {
-    await view?.faceOn(turn, SWING_MS)
+    if (!showingViewportEditor.value) {
+      await view?.faceOn(turn, SWING_MS)
+    }
     if (tab.value === 'preview') shownTab.value = 'preview'
   } else {
-    await view?.faceOn(turn, 0)
+    if (!showingViewportEditor.value) {
+      await view?.faceOn(turn, 0)
+    }
     shownTab.value = 'edit'
-    // Once the preview has faded out.
-    window.setTimeout(() => { if (tab.value === 'edit') void viewportRef.value?.faceOff(SWING_MS) }, 200)
+    if (!showingViewportEditor.value) {
+      // Once the preview has faded out.
+      window.setTimeout(() => {
+        if (tab.value === 'edit' && !showingViewportEditor.value) void viewportRef.value?.faceOff(SWING_MS)
+      }, 200)
+    }
   }
 })
 
