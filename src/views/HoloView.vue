@@ -967,7 +967,7 @@ async function addImagePaths(files: string[]) {
 /** Adds one picture showing `frames` in turn as the disc tilts; `first` is what was read of the first. */
 function addAnimation(q: HoloPosition, name: string, frames: (Pick<Layer, 'path' | 'width' | 'height'> & { name?: string })[], first: ArtworkAnalysis) {
   pushHistory()
-  const img: HoloImage = { ...makeLayer(frames[0].path, first, !q.items.some(isPicture)), name, invert: false, kind: 'picture', colour: false }
+  const img: HoloImage = { ...makeLayer(frames[0].path, first, !q.items.some(isPicture)), name, invert: false, kind: 'picture', colour: s.hasPluginCapability('holoSolver') }
   const [lead] = frameRows(img)
   setFrames(img, frames.map((f) => ({ ...lead, ...f, id: crypto.randomUUID() })))
   q.items.unshift(img)
